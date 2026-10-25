@@ -133,6 +133,8 @@
 | TASK-117 | [Run duplicate WikiLink browser regressions in default Playwright CI](tasks/archive/TASK-117.md) | Done | 2026-10-25 |
 | TASK-118 | [Phase C plan TASK-016: Define versioned custom-template store and validation](tasks/archive/TASK-118.md) | Done | 2026-10-25 |
 
+| TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
+
 ## Active
 
 ## Pending review
@@ -198,6 +200,8 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 | TASK-101 (local hook integration) | `02acf03` | 2026-10-20 |
 | TASK-101 (hosted hook evidence) | `158344c` | 2026-10-20 |
 
+| TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
+
 ## Active
 
 ## Batch commit records
@@ -258,3 +262,4 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 ### Log
 - 2026-10-19 — User requested clearing unfinished tasks ahead of a major refactor; cancelled TASK-023–TASK-083 and updated the review summary.
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
+
