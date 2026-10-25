@@ -11,6 +11,7 @@ use crate::repositories::ports::{
     ArchiveRepository, CollectionRepository, DocumentRepository, FilesystemRepository,
     LinkRepository, MetadataRepository, NoteLinkFileIdentity, SettingsRepository,
 };
+use crate::repositories::templates::TemplateRepository;
 use crate::safety_error::SafetyError;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ pub struct AppServices {
     pub filesystem: Arc<dyn FilesystemRepository>,
     pub metadata: Option<Arc<dyn MetadataRepository>>,
     pub app: Option<tauri::AppHandle>,
+    pub templates: Arc<TemplateRepository>,
 }
 
 impl AppServices {
@@ -41,6 +43,7 @@ impl AppServices {
         let archive = Arc::new(ArchiveAdapter::new(app));
         let documents = Arc::new(DocumentFileRepository);
         let settings = Arc::new(AppSettingsRepository::new(app));
+        let templates = Arc::new(TemplateRepository::from_app(app)?);
         let links = Arc::new(SqliteMetadataLinkRepository::new(&collections_dir));
         let filesystem = Arc::new(AppFilesystemRepository::new(app));
         Ok(Self {
@@ -52,6 +55,7 @@ impl AppServices {
             filesystem,
             metadata: Some(sqlite_metadata),
             app: Some(app.clone()),
+            templates,
         })
     }
 
@@ -72,6 +76,10 @@ impl AppServices {
             filesystem,
             metadata: None,
             app: None,
+            templates: Arc::new(
+                TemplateRepository::in_memory()
+                    .expect("in-memory custom template repository should initialize"),
+            ),
         }
     }
 }
@@ -207,6 +215,78 @@ pub fn load_settings(services: &AppServices) -> Settings {
 
 pub fn save_settings(services: &AppServices, settings: Settings) -> Result<(), String> {
     services.settings.save(settings)
+}
+
+pub fn list_custom_templates(
+    services: &AppServices,
+) -> Result<Vec<crate::repositories::templates::CustomTemplate>, String> {
+    services.templates.list()
+}
+
+pub fn create_custom_template(
+    services: &AppServices,
+    name: String,
+    content: String,
+) -> Result<crate::repositories::templates::CreateTemplateResult, String> {
+    services.templates.create(name, content)
+}
+
+pub fn update_custom_template(
+    services: &AppServices,
+    id: &str,
+    expected_revision: u64,
+    content: String,
+) -> Result<crate::repositories::templates::WriteTemplateResult, String> {
+    services.templates.update(id, expected_revision, content)
+}
+
+pub fn overwrite_custom_template(
+    services: &AppServices,
+    target_id: &str,
+    expected_revision: u64,
+    content: String,
+    confirmed: bool,
+) -> Result<crate::repositories::templates::WriteTemplateResult, String> {
+    services
+        .templates
+        .overwrite(target_id, expected_revision, content, confirmed)
+}
+
+pub fn rename_custom_template(
+    services: &AppServices,
+    id: &str,
+    expected_revision: u64,
+    new_name: String,
+) -> Result<crate::repositories::templates::RenameTemplateResult, String> {
+    services.templates.rename(id, expected_revision, new_name)
+}
+
+pub fn replace_custom_template_from_rename(
+    services: &AppServices,
+    source_id: &str,
+    expected_source_revision: u64,
+    target_id: &str,
+    expected_target_revision: u64,
+    confirmed_name: &str,
+    confirmed: bool,
+) -> Result<crate::repositories::templates::ReplaceTemplateResult, String> {
+    services.templates.replace_from_rename(
+        source_id,
+        expected_source_revision,
+        target_id,
+        expected_target_revision,
+        confirmed_name,
+        confirmed,
+    )
+}
+
+pub fn delete_custom_template(
+    services: &AppServices,
+    id: &str,
+    expected_revision: u64,
+    confirmed: bool,
+) -> Result<crate::repositories::templates::DeleteTemplateResult, String> {
+    services.templates.delete(id, expected_revision, confirmed)
 }
 
 pub fn read_folder_children(services: &AppServices, path: String) -> Result<Vec<FsEntry>, String> {

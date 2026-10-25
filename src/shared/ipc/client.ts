@@ -53,6 +53,43 @@ export interface ContentSearchPage {
   skippedFiles: number;
 }
 
+export interface CustomTemplate {
+  id: string;
+  name: string;
+  content: string;
+  revision: number;
+}
+
+export type CreateTemplateResult =
+  | { kind: "created"; template: CustomTemplate }
+  | { kind: "conflict"; existing: CustomTemplate };
+
+export type WriteTemplateResult =
+  | { kind: "updated"; template: CustomTemplate }
+  | { kind: "stale"; current: CustomTemplate }
+  | { kind: "notFound"; id: string }
+  | { kind: "confirmationRequired" };
+
+export type RenameTemplateResult =
+  | { kind: "renamed"; template: CustomTemplate }
+  | { kind: "conflict"; source: CustomTemplate; target: CustomTemplate }
+  | { kind: "stale"; current: CustomTemplate }
+  | { kind: "notFound"; id: string };
+
+export type ReplaceTemplateResult =
+  | { kind: "replaced"; template: CustomTemplate }
+  | { kind: "confirmationRequired" }
+  | { kind: "staleSource"; current: CustomTemplate }
+  | { kind: "staleTarget"; current: CustomTemplate }
+  | { kind: "sourceNotFound"; id: string }
+  | { kind: "targetNotFound"; id: string };
+
+export type DeleteTemplateResult =
+  | { kind: "deleted"; id: string }
+  | { kind: "confirmationRequired" }
+  | { kind: "stale"; current: CustomTemplate }
+  | { kind: "notFound"; id: string };
+
 type EmptyArgs = undefined;
 
 export interface CommandMap {
@@ -62,6 +99,13 @@ export interface CommandMap {
   delete_collection: { args: { id: string }; result: void };
   load_settings: { args: EmptyArgs; result: Settings };
   save_settings: { args: { settings: Settings; recoveryConfirmed?: boolean }; result: string | null };
+  list_custom_templates: { args: EmptyArgs; result: CustomTemplate[] };
+  create_custom_template: { args: { name: string; content: string }; result: CreateTemplateResult };
+  update_custom_template: { args: { id: string; expectedRevision: number; content: string }; result: WriteTemplateResult };
+  overwrite_custom_template: { args: { targetId: string; expectedRevision: number; content: string; confirmed: boolean }; result: WriteTemplateResult };
+  rename_custom_template: { args: { id: string; expectedRevision: number; newName: string }; result: RenameTemplateResult };
+  replace_custom_template_from_rename: { args: { sourceId: string; expectedSourceRevision: number; targetId: string; expectedTargetRevision: number; confirmedName: string; confirmed: boolean }; result: ReplaceTemplateResult };
+  delete_custom_template: { args: { id: string; expectedRevision: number; confirmed: boolean }; result: DeleteTemplateResult };
   read_folder_children: { args: { path: string }; result: FsEntry[] };
   add_entry: { args: { collectionId: string; parentPath: number[]; entry: Entry }; result: void };
   remove_entry: { args: { collectionId: string; entryId: string }; result: Entry };

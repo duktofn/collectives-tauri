@@ -641,6 +641,138 @@ export const IPC_METADATA_COMMANDS = [
       }
     ],
     "result": "FileSnapshot"
+  },
+  {
+    "name": "list_custom_templates",
+    "handler": "ipc::commands::settings::list_custom_templates",
+    "args": [],
+    "result": "CustomTemplate[]"
+  },
+  {
+    "name": "create_custom_template",
+    "handler": "ipc::commands::settings::create_custom_template",
+    "args": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "content",
+        "type": "string"
+      }
+    ],
+    "result": "CreateTemplateResult"
+  },
+  {
+    "name": "update_custom_template",
+    "handler": "ipc::commands::settings::update_custom_template",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "content",
+        "type": "string"
+      }
+    ],
+    "result": "WriteTemplateResult"
+  },
+  {
+    "name": "overwrite_custom_template",
+    "handler": "ipc::commands::settings::overwrite_custom_template",
+    "args": [
+      {
+        "name": "targetId",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "content",
+        "type": "string"
+      },
+      {
+        "name": "confirmed",
+        "type": "boolean"
+      }
+    ],
+    "result": "WriteTemplateResult"
+  },
+  {
+    "name": "rename_custom_template",
+    "handler": "ipc::commands::settings::rename_custom_template",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "newName",
+        "type": "string"
+      }
+    ],
+    "result": "RenameTemplateResult"
+  },
+  {
+    "name": "replace_custom_template_from_rename",
+    "handler": "ipc::commands::settings::replace_custom_template_from_rename",
+    "args": [
+      {
+        "name": "sourceId",
+        "type": "string"
+      },
+      {
+        "name": "expectedSourceRevision",
+        "type": "number"
+      },
+      {
+        "name": "targetId",
+        "type": "string"
+      },
+      {
+        "name": "expectedTargetRevision",
+        "type": "number"
+      },
+      {
+        "name": "confirmedName",
+        "type": "string"
+      },
+      {
+        "name": "confirmed",
+        "type": "boolean"
+      }
+    ],
+    "result": "ReplaceTemplateResult"
+  },
+  {
+    "name": "delete_custom_template",
+    "handler": "ipc::commands::settings::delete_custom_template",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "confirmed",
+        "type": "boolean"
+      }
+    ],
+    "result": "DeleteTemplateResult"
   }
 ] as const;
 export type IpcCommandName = typeof IPC_COMMANDS[number]['name'];

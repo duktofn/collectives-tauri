@@ -191,6 +191,34 @@ pub const IPC_METADATA_COMMANDS: &[CommandMetadata] = &[
         name: "read_folderref_snapshot",
         handler: "ipc::commands::documents::read_folderref_snapshot",
     },
+    CommandMetadata {
+        name: "list_custom_templates",
+        handler: "ipc::commands::settings::list_custom_templates",
+    },
+    CommandMetadata {
+        name: "create_custom_template",
+        handler: "ipc::commands::settings::create_custom_template",
+    },
+    CommandMetadata {
+        name: "update_custom_template",
+        handler: "ipc::commands::settings::update_custom_template",
+    },
+    CommandMetadata {
+        name: "overwrite_custom_template",
+        handler: "ipc::commands::settings::overwrite_custom_template",
+    },
+    CommandMetadata {
+        name: "rename_custom_template",
+        handler: "ipc::commands::settings::rename_custom_template",
+    },
+    CommandMetadata {
+        name: "replace_custom_template_from_rename",
+        handler: "ipc::commands::settings::replace_custom_template_from_rename",
+    },
+    CommandMetadata {
+        name: "delete_custom_template",
+        handler: "ipc::commands::settings::delete_custom_template",
+    },
 ];
 
 #[macro_export]
@@ -242,6 +270,13 @@ macro_rules! generated_ipc_handler {
             ipc::commands::filesystem::sync_collection_watches,
             ipc::commands::metadata::reconcile_collection_snapshot,
             ipc::commands::documents::read_folderref_snapshot,
+            ipc::commands::settings::list_custom_templates,
+            ipc::commands::settings::create_custom_template,
+            ipc::commands::settings::update_custom_template,
+            ipc::commands::settings::overwrite_custom_template,
+            ipc::commands::settings::rename_custom_template,
+            ipc::commands::settings::replace_custom_template_from_rename,
+            ipc::commands::settings::delete_custom_template,
         ]
     };
 }
