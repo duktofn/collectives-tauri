@@ -143,6 +143,8 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 
 ## Commit log
 
+- TASK-120: `a5c45ec` (2026-10-26), global Custom Templates editor/Settings integration; feature acceptance passed, seven baseline heading browser failures documented.
+
 - TASK-119: `7802758` (2026-10-26), custom-template storage re-audit; no corrective backend change needed.
 
 - TASK-118: a699802 (2026-10-25), versioned global custom-template repository and typed revision-checked IPC; see its archive.

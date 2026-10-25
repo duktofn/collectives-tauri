@@ -1,7 +1,7 @@
 ## TASK-120 — Phase C plan TASK-017: Template editor and Settings workflow
 
 **State:** Done
-**Current Step:** Complete — feature acceptance verified; focused commit pending.
+**Current Step:** Complete — feature acceptance verified; implementation committed as a5c45ec.
 
 ### Description
 Implement the Custom Templates UX from plan TASK-017, using the audited TASK-118 backend.
@@ -45,3 +45,4 @@ Implement the Custom Templates UX from plan TASK-017, using the audited TASK-118
 
 - 2026-10-26 — Final audit added bounded parser-context verification for late fenced blocks; all 360 unit tests, focused browsers and rebuilt native restart validation passed. Feature complete with pre-existing heading gate limitation recorded.
 - 2026-10-26 — Final whitespace check: remove trailing blank lines from the two new source/test files before recording the implementation commit.
+- 2026-10-26 — Focused implementation commit `a5c45ec`; archived with feature verification complete and the pre-existing browser gate limitation retained.
