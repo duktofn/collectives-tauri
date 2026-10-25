@@ -12,6 +12,7 @@ for (const theme of ['dark', 'light']) {
     await expect(settings.locator('.theme-panel-tabs [role="tab"]')).toHaveText([
       'Appearance',
       'Behavior',
+      'Templates',
     ]);
     await expect(settings.getByRole('tab', { name: 'Shortcuts', exact: true })).toHaveCount(0);
     await expect(settings.getByText('Files & Storage', { exact: true })).toHaveCount(0);

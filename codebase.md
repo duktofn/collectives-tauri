@@ -1,6 +1,6 @@
 # Codebase Context
-Last Updated: 2026-10-25
-Last Reviewed Commit: 94d6219
+Last Updated: 2026-10-26
+Last Reviewed Commit: 7802758
 
 The editor and settings sections describe the current code-block and typography-control implementation. Source code takes precedence. Backend descriptions summarize existing boundaries; this session did not audit backend behavior.
 
@@ -73,7 +73,11 @@ Markdown parsing adds the local table extension and Lezer Strikethrough. Text-so
 `NoteLinkContext` is created for the EditorView and supplies current collection, source selection/session identity, link-index search, multi-candidate resolution, preview reads, cache access and navigation requests. `WikilinkDecorationPlugin`, autocomplete and preview use that context rather than collection/editor stores directly. `NoteLinkCandidates` in the App layer handles duplicate-name choices; unique targets pass through the existing navigation and FolderRef readiness flows, while missing and incomplete scans retain their separate outcomes. Candidate resolution checks all exact indexed files and bounded metadata-only FolderRef traversal before validating matching text snapshots (DEC-019).
 
 ## Settings UI
-`components/theme/ThemePanel.tsx` owns a local settings draft, validation, Apply/reset, and pending-operation locks. Its top-level categories are Appearance and Behavior; Appearance contains Theme and Typography sections. `SettingsSelect` supplies the shared dropdown behavior. `SettingsNumberInput` wraps native number inputs for Line height and Font scale with themed minus/plus buttons, positive minimum bounds, and decimal increments; it reports changes to ThemePanel's draft and inherits the form fieldset's disabled state.
+`components/theme/ThemePanel.tsx` owns a local settings draft, validation, Apply/reset, and pending-operation locks. Its top-level categories are Appearance, Behavior and Templates; Appearance contains Theme and Typography sections. `SettingsSelect` supplies the shared dropdown behavior. `SettingsNumberInput` wraps native number inputs for Line height and Font scale with themed minus/plus buttons, positive minimum bounds, and decimal increments; it reports changes to ThemePanel's draft and inherits the form fieldset's disabled state.
+
+`theme/TemplateManager.tsx` owns global template CRUD and revision-bound overwrite, rename-replacement and permanent-delete confirmation dialogs. `EditorSurface.tsx` captures a nonempty source selection for its Save selection action without changing the document. The Templates panel persists immediately through `features/templates/application.ts`; Settings operations participate in its pending/close lease.
+
+`slash-template-autocomplete.ts` supplies separate builtin and custom completion sources through the trusted registry. Custom `/template:name` matching is case-insensitive, reads the global library and revalidates candidate identity/revision on acceptance, rejecting changed documents, selections and sessions. `editorCommands.ts::insertCustomTemplate` inserts literal source with isolated history and writable/code-context guards; it ensures parsing reaches the insertion point within 30 ms and refuses insertion if the context is unavailable.
 
 ## Stores and workflow coordination
 `features/editor/documentSession.ts::createDocumentSession` owns open path/content, dirty/mode/file-kind state, generations/revisions, version tokens, the serialized save queue/barrier, conflicts and recovery lifecycle. `stores/editor.ts` exposes one session as `editorStore` and injects UI selection. Each session has independent request/queue/content-reader state; `sessionKey` identifies the current view lifetime. Editor owns the CodeMirror view and resets its history on a new session key.
@@ -83,6 +87,7 @@ Markdown parsing adds the local table extension and Lezer Strikethrough. Text-so
 `operationLease.ts` registers pending work so close handling waits for archive/settings operations. Workflow components compose dialogs and callback boundaries. Common modal components own portal stacking, focus wrapping, Escape handling, and focus restoration.
 
 ## Backend persistence
+`repositories/templates.rs::TemplateRepository` owns a separate application-global SQLite schema v1 (`custom-templates.sqlite`), stable IDs and revision-CAS CRUD. Immediate transactions enforce normalized-name uniqueness and atomic rename replacement; IPC returns typed conflict/stale/confirmation outcomes. Existing settings are separate.
 `AppServices` is managed Tauri state and directly calls repository ports. Production adapters are composed in `AppServices::from_app`; tests can use `from_repositories`.
 
 `SqliteMetadataRepository` implements collection/metadata repository behavior over `metadata-v1.sqlite`. Legacy collection JSON remains available for compatibility and migration. `MigrationService` stages and verifies migration output and maintains durable recovery/state markers. The revisioned mutation protocol includes expected revisions, mutation IDs, changes, bounded feed cursors, and snapshot fallback.

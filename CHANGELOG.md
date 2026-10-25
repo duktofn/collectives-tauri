@@ -1,0 +1,109 @@
+# Changelog
+
+## [Unreleased]
+
+**Version:** Unreleased
+**Release date:** TBD
+
+### Major changes
+
+- None yet.
+
+### Feature changes
+- Save selected Markdown as a global custom template, manage templates in Settings, and insert literal content with case-insensitive `/template:name` suggestions and single-step Undo/Redo.
+- Confirm template replacement, conflicting renames and permanent deletion; reject stale confirmations without overwriting newer changes.
+- Resolve a unique WikiLink target directly; show matching paths in a keyboard-accessible chooser when several notes share a name, with a cancel option.
+- Include matching Markdown notes from nested groups and collapsed FolderRefs.
+- Show heading hash markers while editing a heading in Write mode, with Bold or Semi Bold text for all heading levels.
+- Use the new Collectives logo in the title bar, welcome screen and Windows application icons, with reduced padding for a larger icon appearance.
+
+- Added themed minus/plus controls for Line height and Font scale, with direct typing and keyboard adjustment.
+- Removed the Shortcuts section from Settings.
+- Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
+
+### Bug fixes
+- Show an error rather than offering partial WikiLink choices when a bounded candidate scan cannot complete.
+- Improve editing responsiveness in Markdown notes containing many tables and code blocks.
+- Hide application-owned temporary files and backups from folder listings and filesystem change notifications.
+- Keep drafts when their parent folder disappears and clean temporary files after failed saves.
+- Require explicit disk-version checks for document writes.
+- Treat committed saves as successful when backup cleanup fails, with a dismissible warning.
+- Read mode prevents list continuation and table edits after switching from Write mode.
+- Folder file highlighting follows the currently open document.
+- Newly named Markdown picker files are created before being added to a collection.
+- Typing a closing formatting marker no longer creates an extra pair when its opener is unmatched.
+
+- Fixed Quick Open reverting to the previous note instead of opening the selected result.
+- Improved code block spacing with more room below the content and a plain lowercase language label inset from the top-right corner.
+- Fixed invisible empty bold formatting in Write mode. Bold, italic, strikethrough, and inline code now show editable Markdown delimiters while the cursor is inside, allowing normal typing and navigation past formatting boundaries, including in lists.
+- Fixed bold, italic, and strikethrough losing their active preview when typing spaces before the closing markers. Leaving the formatted text now keeps those spaces outside the markers so the Markdown stays valid.
+- Fixed Enter moving closing formatting markers into the next line or list item. Enter at the end of formatted text now finishes the formatting first, and empty formatting can be exited normally.
+
+## [0.4.0]
+
+**Version:** 0.4.0
+**Release date:** 2026-10-17
+
+### Major changes
+
+- Refreshed Settings navigation and controls for a simpler, more consistent configuration experience.
+
+### Feature changes
+
+- Disabled browser DevTools and View Source shortcuts and native browser context menus in packaged builds, while retaining application menus and editing shortcuts.
+- Reorganized Settings: Behavior is now a top-level tab, note layout is under Behavior, and custom font management is part of Appearance → Typography.
+- Removed Files & Storage and its unsupported-file visibility preference.
+- Unified all Settings dropdowns with the theme picker, including keyboard navigation and selected-option indicators.
+- Replaced line height and font scale sliders with numeric inputs, and standardized Settings labels and typography.
+- Added transitions when switching Settings tabs, with support for reduced motion.
+
+### Bug fixes
+
+- Fixed excessive space below Markdown dividers by removing extra padding and centering the rule within its line.
+- Fixed intermittent Markdown heading rendering failures while typing, opening or switching files, and changing editor modes. Formatting now refreshes when background parsing completes.
+
+## [0.3.0]
+
+**Version:** 0.3.0
+**Release date:** 2026-10-16
+
+Changes since version 0.2.1.
+
+### Major changes
+
+- Rebuilt Appearance around Theme, Typography, Behavior, and Fonts, with interface, note, and code colors managed together in each theme.
+- Introduced a custom theme library with Save new, Replace, duplicate palette detection, and protection against overwriting built-in themes.
+- Refreshed the workspace with a theme-aware window frame, floating editor mode controls, softer panel borders, and improved sidebar behavior.
+
+### Feature changes
+
+- Added 18 theme presets: Pastel Dark, Pastel Light, Cerulean, Blues, Sicily, Ice & Butter, Desert Nights, Viola, Luigi, Cove, Pinheiro, Holst, Embers, Luna, Sunset, Violet Dusk, Ocean, and Marple.
+- Added independent interface, note, and syntax color controls with resets for each group, including annotation, attribute, decorator, macro, and preprocessor colors.
+- Added Java, C#, C++, Rust, and Python syntax previews.
+- Added matching-word highlights with separate Code and Markdown settings.
+- Added centered content columns with adjustable width and a full-width layout, including code/source views.
+- Added sidebar hover reveal along the full left edge, an option to disable it, and opening/closing animations for the sidebar and reference panel.
+- Added theme-aware window controls, window dragging, and double-click maximize/restore.
+- Improved the theme picker with built-in/custom groups, palette previews, and selection indicators.
+- Refined dark theme contrast and the Holst, Ice & Butter, Sicily, Viola, and Cove palettes; Blues now uses a dark background.
+- Extended the editor to align with the bottom of the sidebar and moved Read, Write, and Source into floating icon controls.
+- Replaced the saved-status label with an unsaved-change dot beside the file name.
+- Moved Heading 1–3, Table, and Chart insertion into the context menu. Chart supports Bar, Line, Area, Pie, and Doughnut; clicking Chart directly inserts a Bar chart.
+- Moved Copy path into the sidebar file menu and added its icon.
+- Made context-menu Search open Search in notes with the selected text prefilled.
+- Kept Copy, Cut, and Paste visible but disabled when unavailable.
+- Added a slimmer 5px editor scrollbar with 24px padding at both ends.
+- Made selected Settings tabs bold.
+- Disabled line wrapping in Code/Source mode and enabled horizontal scrolling.
+- Confirmed table controls operate on the indicated row or column: row + inserts immediately below, row − deletes that row, column + inserts immediately to the right, and column − deletes that column.
+- Added a version-specific changelog.md to each release/<version>/ build folder.
+
+### Bug fixes
+
+- Fixed tables intermittently remaining as raw Markdown in Write mode after file switches while background parsing was still running.
+- Fixed long code lines overflowing their block backgrounds in Read/Write; wrapped lines now stay inside the block and preserve cursor positioning.
+- Fixed dialog loading failures in New Note, Find a note, and Search in notes.
+- Fixed inconsistent sidebar hover reveal and incomplete pointer detection along the left edge.
+- Fixed the sidebar expand button's focus ring being covered by the adjacent toolbar after sidebar toggles and horizontal scrolling in Code/Source mode.
+- Fixed theme picker arrow alignment and dropdown clipping while scrolling.
+- Separated syntax colors from Markdown colors to prevent note color changes from unexpectedly affecting code.

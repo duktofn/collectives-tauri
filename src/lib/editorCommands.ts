@@ -1,4 +1,5 @@
-import { syntaxTree } from '@codemirror/language';
+import { isolateHistory } from '@codemirror/commands';
+import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { EditorView } from '@codemirror/view';
 import type { SyntaxNode } from '@lezer/common';
 
@@ -141,6 +142,23 @@ export function setMarkdownHeading(view: EditorView, level: 1 | 2 | 3): boolean 
     },
     userEvent: 'input.heading',
   });
+  view.focus();
+  return true;
+}
+
+/** Literal custom source: no block padding, placeholders or formatting. */
+export function insertCustomTemplate(view: EditorView, content: string, from: number, to: number): boolean {
+  if (view.state.readOnly || !view.state.facet(EditorView.editable)) return false;
+  const tree = ensureSyntaxTree(view.state, to, 30);
+  if (!tree) return false;
+  let node: SyntaxNode | null = tree.resolveInner(from, 1);
+  while (node) {
+    if (['FencedCode', 'IndentedCode', 'InlineCode'].includes(node.name)) return false;
+    node = node.parent;
+  }
+  const cursor = from + view.state.toText(content).length;
+  view.dispatch({ changes: { from, to, insert: content }, selection: { anchor: cursor },
+    annotations: isolateHistory.of('full'), userEvent: 'input.template' });
   view.focus();
   return true;
 }

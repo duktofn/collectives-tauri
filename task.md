@@ -134,6 +134,7 @@
 | TASK-118 | [Phase C plan TASK-016: Define versioned custom-template store and validation](tasks/archive/TASK-118.md) | Done | 2026-10-25 |
 
 | TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
+| TASK-120 | [Phase C plan TASK-017: Template editor and Settings workflow](tasks/archive/TASK-120.md) | Done | 2026-10-26 |
 
 ## Active
 
@@ -141,6 +142,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-119: `7802758` (2026-10-26), custom-template storage re-audit; no corrective backend change needed.
 
 - TASK-118: a699802 (2026-10-25), versioned global custom-template repository and typed revision-checked IPC; see its archive.
 
@@ -199,8 +202,6 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 | TASK-107 | `02da522` | 2026-10-20 |
 | TASK-101 (local hook integration) | `02acf03` | 2026-10-20 |
 | TASK-101 (hosted hook evidence) | `158344c` | 2026-10-20 |
-
-| TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
 
 ## Active
 
@@ -262,4 +263,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 ### Log
 - 2026-10-19 — User requested clearing unfinished tasks ahead of a major refactor; cancelled TASK-023–TASK-083 and updated the review summary.
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
-

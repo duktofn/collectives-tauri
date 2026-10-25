@@ -82,6 +82,7 @@ test('right click provides only requested actions and heading submenus work with
     page.getByRole('menu', { name: 'Context actions', exact: true }).getByRole('menuitem')
   ).toHaveText([
     'Search in notes',
+    'Save selection as new template',
     'Copy',
     'Cut',
     'Paste',
@@ -107,6 +108,7 @@ test('right click provides only requested actions and heading submenus work with
     page.getByRole('menu', { name: 'Context actions', exact: true }).getByRole('menuitem')
   ).toHaveText([
     'Search in notes',
+    'Save selection as new template',
     'Copy',
     'Cut',
     'Paste',

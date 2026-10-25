@@ -5,7 +5,7 @@ import { blockRefDecorationExtension, blockRefExtension } from "../../lib/cm-ext
 import { chartWidgetExtension } from "../../lib/cm-extensions/chart-widget";
 import { wikilinkCompletionSource } from "../../lib/cm-extensions/wikilink-autocomplete";
 import { wikilinkDecorationExtension } from "../../lib/cm-extensions/wikilink-decoration";
-import { slashTemplateCompletionSource } from "../../lib/cm-extensions/slash-template-autocomplete";
+import { customTemplateCompletionSource, slashTemplateCompletionSource } from "../../lib/cm-extensions/slash-template-autocomplete";
 import {
   installEditorCommandHandlers,
   type MarkdownTemplate,
@@ -90,8 +90,8 @@ const trustedBuiltinEditorContributions: readonly BuiltinEditorContribution[] = 
   {
     id: "fixed-templates",
     completionSources: {
-      "edit-source": [slashTemplateCompletionSource],
-      "edit-render": [slashTemplateCompletionSource],
+      "edit-source": [slashTemplateCompletionSource, customTemplateCompletionSource],
+      "edit-render": [slashTemplateCompletionSource, customTemplateCompletionSource],
     },
   },
   editorCommandContribution,

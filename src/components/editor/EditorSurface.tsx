@@ -1,4 +1,5 @@
-import { createSignal, onCleanup, type JSX } from 'solid-js';
+import { SaveSelectionTemplateDialog } from '../theme/TemplateManager';
+import { Show, createSignal, onCleanup, type JSX } from 'solid-js';
 import { EditorView } from '@codemirror/view';
 import { selectAll } from '@codemirror/commands';
 import { editorStore } from '../../stores/editor';
@@ -24,6 +25,7 @@ export function EditorSurface(props: {
     text: string;
     generation: number;
   } | null>(null);
+  const [templateSelection, setTemplateSelection] = createSignal<string>();
   const [notice, setNotice] = createSignal('');
   const [pasteAvailable, setPasteAvailable] = createSignal<boolean | undefined>();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -146,6 +148,11 @@ export function EditorSurface(props: {
           requestNoteContentSearch(text.replace(/\s+/g, ' ').trim());
         },
       },
+      { label: 'Save selection as new template', disabled: !markdown || view.state.selection.main.empty,
+        onClick: () => {
+          if (!current() || !markdown || view.state.selection.main.empty) return;
+          setTemplateSelection(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to));
+        } },
       { label: 'Copy', disabled: !text, onClick: () => void clipboard(false) },
       {
         label: 'Cut',
@@ -205,6 +212,9 @@ export function EditorSurface(props: {
       }}
     >
       {props.children}
+      <Show when={templateSelection() !== undefined}>
+        <SaveSelectionTemplateDialog content={templateSelection()!} onClose={() => { setTemplateSelection(undefined); props.view()?.focus(); }} />
+      </Show>
       <EditorScrollbar view={props.view} />
       <EditorModeSwitcher />
       {notice() && (

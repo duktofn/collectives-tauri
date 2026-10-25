@@ -1,3 +1,4 @@
+import { TemplateManager } from './TemplateManager';
 import { createSignal, Show, For, createUniqueId, onMount, onCleanup } from 'solid-js';
 import { Settings, CustomFont, ImportedThemeFont } from '../../types';
 import { Icon } from '../common/Icon';
@@ -113,7 +114,7 @@ function stableSettingsKey(value: unknown): string {
 export function ThemePanel(props: ThemePanelProps) {
   const titleId = `theme-panel-title-${createUniqueId()}`;
   const [activeSettingsTab, setActiveSettingsTab] = createSignal<
-    'appearance' | 'behavior'
+    'appearance' | 'behavior' | 'templates'
   >('appearance');
   const [appearanceSection, setAppearanceSection] = createSignal<'Theme' | 'Typography'>('Theme');
   const [baseline, setBaseline] = createSignal<Settings>({ ...props.settings });
@@ -461,7 +462,7 @@ export function ThemePanel(props: ThemePanelProps) {
 
   return (
     <ModalLayer
-      pending={isApplying() || props.isClosing}
+      pending={isApplying() || isLongOperationPending() || props.isClosing}
       isOpen={props.isOpen}
       labelledBy={titleId}
       overlayClass={`theme-panel-backdrop ${props.isClosing ? 'is-closing' : ''}`}
@@ -473,7 +474,7 @@ export function ThemePanel(props: ThemePanelProps) {
         <button
           class="btn-close"
           aria-label="Close settings"
-          disabled={isApplying() || props.isClosing}
+          disabled={isApplying() || isLongOperationPending() || props.isClosing}
           onClick={() => props.onClose()}
         >
           <Icon name="x" size={18} />
@@ -505,6 +506,9 @@ export function ThemePanel(props: ThemePanelProps) {
           >
             Behavior
           </button>
+          <button role="tab" id="settings-tab-templates" aria-controls="settings-templates-panel"
+            aria-selected={activeSettingsTab() === 'templates' ? 'true' : 'false'}
+            classList={{ active: activeSettingsTab() === 'templates' }} onClick={() => setActiveSettingsTab('templates')}>Templates</button>
         </div>
         <Show when={activeSettingsTab()} keyed>
           {(tab) => (
@@ -515,6 +519,7 @@ export function ThemePanel(props: ThemePanelProps) {
               aria-labelledby={`settings-tab-${tab}`}
               aria-busy={isApplying() ? 'true' : 'false'}
             >
+              <Show when={tab === 'templates'}><TemplateManager leaseRegistry={props.operationLeaseRegistry} onPending={setIsLongOperationPending} /></Show>
               <Show when={tab === 'appearance'}>
                 <nav class="appearance-navigation" aria-label="Appearance sections">
                   <For each={['Theme', 'Typography'] as const}>
@@ -936,13 +941,13 @@ export function ThemePanel(props: ThemePanelProps) {
                   </div>
                 </div>
               </Show>
-              <button
+              <Show when={tab !== 'templates'}><button
                 type="button"
                 class="btn btn-secondary btn-full appearance-reset-all"
                 onClick={handleReset}
               >
                 Reset to default settings
-              </button>
+              </button></Show>
             </div>
           )}
         </Show>
@@ -961,7 +966,7 @@ export function ThemePanel(props: ThemePanelProps) {
         <div class="theme-panel-footer-actions">
           <button
             class="btn btn-secondary"
-            disabled={isApplying() || props.isClosing}
+            disabled={isApplying() || isLongOperationPending() || props.isClosing}
             onClick={() => props.onClose()}
           >
             Cancel
