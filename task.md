@@ -144,6 +144,8 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 
 ## Commit log
 
+- TASK-121: `8d54128` (2026-10-26), Quick Notes WAL/CAS storage, bounded recovery journal and safe-close coordinator; Windows gates and scoped native fault/performance evidence passed.
+
 - TASK-120: `a5c45ec` (2026-10-26), global Custom Templates editor/Settings integration; feature acceptance passed, seven baseline heading browser failures documented.
 
 - TASK-119: `7802758` (2026-10-26), custom-template storage re-audit; no corrective backend change needed.

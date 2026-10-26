@@ -1,7 +1,7 @@
 ## TASK-121 — Phase D plan TASK-018: Quick Notes persistence and recovery
 
 **State:** Done
-**Current Step:** Complete — implementation and scoped Windows acceptance verified; focused commit pending.
+**Current Step:** Complete — implementation and scoped Windows acceptance verified; implementation committed as 8d54128.
 
 ### Description
 Implement application-global Quick Notes SQLite WAL persistence, revision-CAS CRUD, immediate bounded frontend recovery journaling, 200 ms native-save debounce and a flush barrier for the forthcoming UI/lifecycle tasks.
@@ -45,3 +45,5 @@ Implement application-global Quick Notes SQLite WAL persistence, revision-CAS CR
 - 2026-10-26 — Final frontend 376/376 and native queued-input-close regression passed. Final coordinator crash recovery passed at 77 ms, scoped p95 33.7/33.6 ms and RSS growth 610,304/1,220,608 bytes. Both paired startup/RAM runs passed; backend all-target tests and Clippy passed. Only Phase 0 smoke artifact validation remains.
 
 - 2026-10-26 — Phase 0 smoke and evidence/provenance audit passed. Task complete within the persistence/recovery foundation scope; UI and actual hide/Quit wiring explicitly handed off to plan tasks 019–021. No push or non-Windows validation.
+
+- 2026-10-26 — Focused implementation commit `8d54128`; archived after Windows and scoped native acceptance. Next plan task is 019; existing paused tasks unchanged.
