@@ -90,6 +90,7 @@ export function EditorSurface(props: {
       !editorStore.state.isReadOnly &&
       !view.state.readOnly &&
       view.state.facet(EditorView.editable);
+    const templateEditable = editable && view === props.view();
     const markdown = editable && view === props.view() && editorStore.state.fileKind === 'markdown';
     const canInsert = markdown && Boolean(buildMarkdownTemplateTransaction(view, 'table'));
     const insert = (kind: 'table' | `chart-${ChartKind}`) => {
@@ -148,9 +149,9 @@ export function EditorSurface(props: {
           requestNoteContentSearch(text.replace(/\s+/g, ' ').trim());
         },
       },
-      { label: 'Save selection as new template', disabled: !markdown || view.state.selection.main.empty,
+      { label: 'Save selection as new template', disabled: !templateEditable || view.state.selection.main.empty,
         onClick: () => {
-          if (!current() || !markdown || view.state.selection.main.empty) return;
+          if (!current() || !templateEditable || view.state.selection.main.empty) return;
           setTemplateSelection(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to));
         } },
       { label: 'Copy', disabled: !text, onClick: () => void clipboard(false) },

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { installWorkspaceMock } from './helpers/workspaceMock';
 
-async function mount(page: Page, content = '**literal**\n\n```js\nalert("${unchanged}")\n```') {
-  await installWorkspaceMock(page, 'dark', false, false, content);
+async function mount(page: Page, content = '**literal**\n\n```js\nalert("${unchanged}")\n```', filename?: string) {
+  await installWorkspaceMock(page, 'dark', false, false, content, undefined, filename ? { [filename]: content } : undefined);
   await page.addInitScript(() => {
     type Template = { id: string; name: string; content: string; revision: number };
     type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -60,7 +60,7 @@ async function openSettings(page: Page) {
 async function create(page: Page, name: string, content: string) {
   await page.getByRole('button', { name: 'New template', exact: true }).click();
   await page.getByLabel('Template name').fill(name);
-  await page.getByLabel('Markdown source', { exact: true }).fill(content);
+  await page.getByLabel('Template source', { exact: true }).fill(content);
   await page.getByRole('button', { name: 'Save template', exact: true }).click();
   await expect(page.locator('.template-list').getByRole('button', { name, exact: true })).toBeVisible();
 }
@@ -109,9 +109,9 @@ test('global library CRUD, collision cancel/confirm and revision stale rejection
   await dialog.getByRole('button', { name: 'Confirm replacement' }).click();
   await expect(page.locator('.template-list button')).toHaveCount(1);
   await page.getByRole('button', { name: 'Meeting', exact: true }).click();
-  await expect(page.getByLabel('Markdown source', { exact: true })).toHaveValue('**source**');
+  await expect(page.getByLabel('Template source', { exact: true })).toHaveValue('**source**');
   await page.getByRole('button', { name: 'New template' }).click();
-  await page.getByLabel('Template name').fill('meeting'); await page.getByLabel('Markdown source', { exact: true }).fill('replacement');
+  await page.getByLabel('Template name').fill('meeting'); await page.getByLabel('Template source', { exact: true }).fill('replacement');
   await page.getByRole('button', { name: 'Save template', exact: true }).click();
   await expect(dialog).toBeVisible();
   await page.evaluate(() => { const items = JSON.parse(sessionStorage.getItem('template-fixture')!); items[0].revision++; items[0].content = 'external'; sessionStorage.setItem('template-fixture', JSON.stringify(items)); });
@@ -123,7 +123,7 @@ test('global library CRUD, collision cancel/confirm and revision stale rejection
   await page.getByRole('button', { name: 'Close settings' }).click();
   await page.reload(); await openSettings(page);
   await page.getByRole('button', { name: 'Meeting', exact: true }).click();
-  await expect(page.getByLabel('Markdown source', { exact: true })).toHaveValue('replacement');
+  await expect(page.getByLabel('Template source', { exact: true })).toHaveValue('replacement');
   await page.getByRole('button', { name: 'Delete template' }).click();
   dialog = page.getByRole('dialog', { name: 'Delete template permanently?' });
   await dialog.getByRole('button', { name: 'Cancel' }).click();
@@ -149,4 +149,32 @@ test('slash suggestions insert literal multiline content with one Undo/Redo and 
   await expect(page.getByRole('option', { name: /heading/ })).toBeVisible();
   await page.keyboard.press('Enter'); await expect(editor).toHaveText('## ');
   await page.screenshot({ path: 'test-results/custom-templates-editor.png' });
+});
+
+
+test('code files save literal selections and offer template names beside builtin slash commands', async ({ page }) => {
+  const code = 'public void Start() {\n    Log("hello");\n}';
+  await mount(page, code, 'Sample.cs');
+  const editor = page.locator('.cm-content');
+  const source = () => editor.evaluate(element => (element as unknown as { cmTile: { root: { view: import('@codemirror/view').EditorView } } }).cmTile.root.view.state.doc.toString());
+  await editor.focus(); await page.keyboard.press('Control+a'); await page.keyboard.press('Shift+F10');
+  await page.getByRole('menuitem', { name: 'Save selection as new template' }).click();
+  await page.getByLabel('Template name').fill('Start Method');
+  await page.getByRole('button', { name: 'Save template', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Save selection as new template', exact: true })).toHaveCount(0);
+  await expect.poll(source).toBe(code);
+  for (const trigger of ['/', '/sta', '/template', '/template:STA', '/template STA']) {
+    await editor.focus(); await page.keyboard.press('Control+a'); await page.keyboard.type(trigger);
+    await expect(page.getByRole('option', { name: /Start Method/ })).toBeVisible();
+    if (trigger === '/') await expect(page.locator('.cm-completionLabel').filter({ hasText: /^\/chart$/ })).toBeVisible();
+    await page.getByRole('option', { name: /Start Method/ }).click();
+    await expect.poll(source).toBe(code);
+    await page.keyboard.press('Control+z'); await expect.poll(source).toBe(trigger);
+    await page.keyboard.press('Control+y'); await expect.poll(source).toBe(code);
+  }
+  await editor.focus(); await page.keyboard.press('Control+a'); await page.keyboard.type('/chart-pie');
+  await expect(page.locator('.cm-completionLabel').filter({ hasText: /^\/chart-pie$/ })).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect.poll(source).toContain('type: pie');
+  await expect(page.locator('.cm-source-editor')).toBeVisible();
 });

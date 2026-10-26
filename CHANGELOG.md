@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Use saved templates in code files and discover them beside slash commands with `/name` or `/template:name`; `/template` also lists saved names.
+- Insert bar, line, area, pie and doughnut chart source through named slash suggestions, including `/chart`.
 - Save selected Markdown as a global custom template, manage templates in Settings, and insert literal content with case-insensitive `/template:name` suggestions and single-step Undo/Redo.
 - Confirm template replacement, conflicting renames and permanent deletion; reject stale confirmations without overwriting newer changes.
 - Resolve a unique WikiLink target directly; show matching paths in a keyboard-accessible chooser when several notes share a name, with a cancel option.

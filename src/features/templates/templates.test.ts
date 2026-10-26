@@ -1,3 +1,4 @@
+import { editorFileKindFacet } from '../../lib/cm-extensions/editor-template-context';
 import { createComponent } from 'solid-js';
 import { fireEvent, render, screen, waitFor, cleanup } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,7 +8,7 @@ import { CompletionContext, type Completion } from '@codemirror/autocomplete';
 import { markdown } from '@codemirror/lang-markdown';
 import { history, undo, redo } from '@codemirror/commands';
 import { TemplateManager } from '../../components/theme/TemplateManager';
-import { customTemplateCompletionSource } from '../../lib/cm-extensions/slash-template-autocomplete';
+import { customTemplateCompletionSource, slashTemplateCompletionSource } from '../../lib/cm-extensions/slash-template-autocomplete';
 import { insertCustomTemplate } from '../../lib/editorCommands';
 import { editorSessionKeyFacet } from '../../lib/cm-extensions/editor-session';
 import type { CustomTemplate } from './application';
@@ -19,9 +20,9 @@ vi.mock('./application', () => api);
 const target: CustomTemplate = { id: 'target', name: 'Meeting', content: '# Old', revision: 3 };
 const source: CustomTemplate = { id: 'source', name: 'Draft', content: '**literal**\n```js\nx()\n```', revision: 2 };
 const views: EditorView[] = [];
-function view(doc: string, readOnly = false) {
+function view(doc: string, readOnly = false, kind: 'markdown' | 'text-source' = 'markdown') {
   const result = new EditorView({ parent: document.body, state: EditorState.create({ doc,
-    selection: { anchor: doc.length }, extensions: [markdown(), history(), editorSessionKeyFacet.of('a'), EditorState.readOnly.of(readOnly)] }) });
+    selection: { anchor: doc.length }, extensions: [editorFileKindFacet.of(kind), markdown(), history(), editorSessionKeyFacet.of('a'), EditorState.readOnly.of(readOnly)] }) });
   views.push(result); return result;
 }
 function manager(selectionContent?: string) {
@@ -126,5 +127,40 @@ describe('literal slash insertion', () => {
     editor.dispatch({ changes: { from: 0, insert: 'changed ' } }); resolve([target]);
     await Promise.resolve();
     expect(editor.state.doc.toString()).toBe('changed /template:meet');
+  });
+});
+
+
+describe('shared named slash menu', () => {
+  it.each(['/', '/MEET', '/template', '/template:', '/template:MEET', '/template MEET'])('lists matching saved names for %s', async trigger => {
+    const editor = view(trigger);
+    const result = await customTemplateCompletionSource(new CompletionContext(editor.state, trigger.length, false));
+    expect(result?.options.map(option => option.displayLabel)).toContain('Meeting');
+    if (trigger === '/') expect(slashTemplateCompletionSource(new CompletionContext(editor.state, 1, false))?.options.map(option => option.label)).toContain('chart');
+  });
+  it('keeps builtin/custom name collisions explicit and supports chart kinds', async () => {
+    api.listCustomTemplates.mockResolvedValue([{ ...target, name: 'chart' }]);
+    const editor = view('/chart'); const context = new CompletionContext(editor.state, 6, false);
+    const builtin = slashTemplateCompletionSource(context)!;
+    expect(builtin.options.map(option => option.label)).toContain('chart-pie');
+    expect(builtin.options[0].label).toBe('chart');
+    expect((await customTemplateCompletionSource(context))!.options[0].label).toBe('template:chart');
+  });
+  it('inserts literal code-file templates even where a Markdown grammar would consider a fence', async () => {
+    const editor = view('```text\n/MEET\n```', false, 'text-source');
+    const result = await customTemplateCompletionSource(new CompletionContext(editor.state, 13, false));
+    expect(result?.options[0].displayLabel).toBe('Meeting');
+    expect(insertCustomTemplate(editor, 'Console.WriteLine("${literal}");', 8, 13)).toBe(true);
+    expect(editor.state.doc.toString()).toBe('```text\nConsole.WriteLine("${literal}");\n```');
+    expect(undo(editor)).toBe(true); expect(editor.state.doc.toString()).toBe('```text\n/MEET\n```');
+  });
+  it('ignores URLs and double-slash comments and keeps code files read-only', async () => {
+    for (const text of ['https://MEET', '//MEET']) {
+      const editor = view(text, false, 'text-source');
+      expect(await customTemplateCompletionSource(new CompletionContext(editor.state, text.length, false))).toBeNull();
+    }
+    const editor = view('/MEET', true, 'text-source');
+    expect(await customTemplateCompletionSource(new CompletionContext(editor.state, 5, false))).toBeNull();
+    expect(insertCustomTemplate(editor, 'bad', 0, 5)).toBe(false);
   });
 });

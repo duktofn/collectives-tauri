@@ -3,8 +3,7 @@ import { listCustomTemplates } from '../../features/templates/application';
 import { editorSessionKeyFacet } from './editor-session';
 import { insertCustomTemplate } from '../editorCommands';
 import type { Completion, CompletionContext } from '@codemirror/autocomplete';
-import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
-import type { SyntaxNode } from '@lezer/common';
+import { canInsertTemplateAt } from './editor-template-context';
 import { buildMarkdownTemplateTransaction, type MarkdownTemplate } from '../editorCommands';
 
 const templates: Array<{ label: string; detail: string; template: MarkdownTemplate }> = [
@@ -12,27 +11,31 @@ const templates: Array<{ label: string; detail: string; template: MarkdownTempla
   { label: 'checklist', detail: 'Insert an unchecked task', template: 'checklist' },
   { label: 'table', detail: 'Insert a two-column table', template: 'table' },
   { label: 'code', detail: 'Insert a fenced code block', template: 'code' },
-  { label: 'chart', detail: 'Insert a chart block', template: 'chart' },
+  { label: 'chart', detail: 'Insert a Markdown chart block', template: 'chart' },
+  ...(['bar', 'line', 'area', 'pie', 'doughnut'] as const).map(kind => ({
+    label: `chart-${kind}`, detail: `Insert a ${kind} chart`, template: `chart-${kind}` as MarkdownTemplate,
+  })),
 ];
 
-export function slashTemplateCompletionSource(context: CompletionContext) {
+function slashQuery(context: CompletionContext) {
   const line = context.state.doc.lineAt(context.pos);
-  const beforeCursor = line.text.slice(0, context.pos - line.from);
-  const match = beforeCursor.match(/(?:^|\s)\/[a-z-]*$/i);
+  const before = line.text.slice(0, context.pos - line.from);
+  // A URL/path or // code comment is not a slash-command trigger.
+  const match = /(?:^|\s)\/(?!\/)([^\r\n]*)$/u.exec(before);
   if (!match) return null;
-  const slashOffset = (match.index ?? 0) + match[0].lastIndexOf('/');
-  const from = line.from + slashOffset;
-  let current: SyntaxNode | null = syntaxTree(context.state).resolveInner(from, -1);
-  while (current) {
-    if (['FencedCode', 'IndentedCode', 'InlineCode'].includes(current.name)) return null;
-    current = current.parent;
-  }
+  const from = line.from + match.index + match[0].indexOf('/');
+  if (!canInsertTemplateAt(context.state, from, context.pos)) return null;
+  return { from, query: match[1].toLowerCase() };
+}
 
-  const query = beforeCursor.slice(slashOffset + 1).toLowerCase();
+export function slashTemplateCompletionSource(context: CompletionContext) {
+  const request = slashQuery(context);
+  if (!request) return null;
+  const { from, query } = request;
   const options: Completion[] = templates
     .filter(({ label }) => label.startsWith(query))
-    .map(({ label, detail, template }) => ({
-      label,
+    .map(({ label, detail, template }, index) => ({
+      label, displayLabel: `/${label}`, boost: 50 - index,
       detail,
       type: 'keyword',
       apply(view, _completion, completionFrom, to) {
@@ -47,25 +50,17 @@ export function slashTemplateCompletionSource(context: CompletionContext) {
 }
 
 export async function customTemplateCompletionSource(context: CompletionContext) {
-  if (context.state.readOnly || !context.state.facet(EditorView.editable)) return null;
-  const line = context.state.doc.lineAt(context.pos);
-  const match = /(?:^|\s)\/template:(.*)$/i.exec(line.text.slice(0, context.pos - line.from));
-  if (!match) return null;
-  const from = line.from + match.index + match[0].indexOf('/');
-  const tree = ensureSyntaxTree(context.state, context.pos, 30);
-  if (!tree) return null;
-  let node: SyntaxNode | null = tree.resolveInner(from, 1);
-  while (node) {
-    if (['FencedCode', 'IndentedCode', 'InlineCode'].includes(node.name)) return null;
-    node = node.parent;
-  }
+  const request = slashQuery(context);
+  if (!request) return null;
+  const { from } = request;
+  const namespace = /^template(?:[:\s]+(.*)|$)/i.exec(request.query);
+  const query = namespace ? namespace[1] ?? '' : request.query;
   const session = context.state.facet(editorSessionKeyFacet);
   try {
     const entries = await listCustomTemplates();
     if (context.aborted) return null;
-    const query = match[1].toLowerCase();
     return { from, filter: false, options: entries.filter(item => item.name.toLowerCase().startsWith(query)).map(item => ({
-      label: `template:${item.name}`, displayLabel: item.name, detail: 'Custom Markdown template', type: 'text',
+      label: `template:${item.name}`, displayLabel: item.name, detail: `Template · /${item.name}`, type: 'text',
       apply(view: EditorView, _completion: Completion, completionFrom: number, to: number) {
         const state = view.state;
         if (state.facet(editorSessionKeyFacet) !== session) return;

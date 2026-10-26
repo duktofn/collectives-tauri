@@ -1,7 +1,6 @@
 import { isolateHistory } from '@codemirror/commands';
-import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
+import { canInsertTemplateAt } from './cm-extensions/editor-template-context';
 import { EditorView } from '@codemirror/view';
-import type { SyntaxNode } from '@lezer/common';
 
 type BaseMarkdownTemplate = 'heading' | 'checklist' | 'table' | 'code' | 'chart';
 export type MarkdownTemplate =
@@ -56,14 +55,9 @@ export function buildMarkdownTemplateTransaction(
   selection: { anchor: number };
   effects: ReturnType<typeof EditorView.scrollIntoView>;
 } | null {
-  if (view.state.readOnly || !view.state.facet(EditorView.editable)) return null;
+  if (!canInsertTemplateAt(view.state, replacementRange.from, replacementRange.to)) return null;
   const chartKind = template.startsWith('chart-') ? template.slice(6) : 'bar';
   const base = template.startsWith('chart-') ? 'chart' : (template as BaseMarkdownTemplate);
-  let current: SyntaxNode | null = syntaxTree(view.state).resolveInner(replacementRange.from, -1);
-  while (current) {
-    if (['FencedCode', 'IndentedCode', 'InlineCode'].includes(current.name)) return null;
-    current = current.parent;
-  }
 
   const templates: Record<BaseMarkdownTemplate, string> = {
     heading: '## ',
@@ -148,14 +142,7 @@ export function setMarkdownHeading(view: EditorView, level: 1 | 2 | 3): boolean 
 
 /** Literal custom source: no block padding, placeholders or formatting. */
 export function insertCustomTemplate(view: EditorView, content: string, from: number, to: number): boolean {
-  if (view.state.readOnly || !view.state.facet(EditorView.editable)) return false;
-  const tree = ensureSyntaxTree(view.state, to, 30);
-  if (!tree) return false;
-  let node: SyntaxNode | null = tree.resolveInner(from, 1);
-  while (node) {
-    if (['FencedCode', 'IndentedCode', 'InlineCode'].includes(node.name)) return false;
-    node = node.parent;
-  }
+  if (!canInsertTemplateAt(view.state, from, to)) return false;
   const cursor = from + view.state.toText(content).length;
   view.dispatch({ changes: { from, to, insert: content }, selection: { anchor: cursor },
     annotations: isolateHistory.of('full'), userEvent: 'input.template' });

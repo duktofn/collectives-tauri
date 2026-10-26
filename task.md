@@ -136,6 +136,9 @@
 | TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
 | TASK-120 | [Phase C plan TASK-017: Template editor and Settings workflow](tasks/archive/TASK-120.md) | Done | 2026-10-26 |
 | TASK-121 | [Phase D plan TASK-018: Quick Notes persistence and recovery](tasks/archive/TASK-121.md) | Done | 2026-10-26 |
+| TASK-122 | [Share slash commands and named templates with code files](tasks/archive/TASK-122.md) | Done | 2026-10-26 |
+| TASK-123 | Show recognizable file-type icons across file navigation | Not Started | 2026-10-26 |
+| TASK-124 | Automatically close brackets and quotes in code files | Not Started | 2026-10-26 |
 
 ## Active
 
@@ -268,3 +271,45 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 ### Log
 - 2026-10-19 — User requested clearing unfinished tasks ahead of a major refactor; cancelled TASK-023–TASK-083 and updated the review summary.
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
+
+
+## TASK-123 — Show recognizable file-type icons across file navigation
+**State:** Not Started
+**Current Step:** Step 1 — Inspect navigation icon consumers after TASK-122 commits.
+### Description
+Use a shared local file-type icon component for collection files, FolderRef children, Quick Open, workspace overview and the active editor header, with recognizable type labels and a generic fallback.
+### Scope
+- Shared file-type presentation, common icon/component styles, tree/search/shell/editor icon consumers and focused checks.
+- Context/task records and English Unreleased changelog.
+### Requirements
+- [ ] File types remain distinguishable in dark/light themes without changing file-opening behavior.
+- [ ] File, folder and broken-reference states preserve their existing meaning and accessibility.
+### Steps
+- [ ] Implement shared type presentation → verify: representative extensions and UI consumers.
+- [ ] Verify, document and commit → verify: focused browser/type/lint checks and task hash.
+### Handoff
+- Next: finish and commit TASK-122 before source edits for this scope.
+### Verification
+Not yet verified.
+### Log
+- 2026-10-26 — Created from the user's explicit file-type icon request.
+
+## TASK-124 — Automatically close brackets and quotes in code files
+**State:** Not Started
+**Current Step:** Step 1 — Inspect installed CodeMirror close-brackets support after TASK-123 commits.
+### Description
+Add code-aware bracket/quote pairing, closing-character overtype and paired Backspace in text-source/code mode through CodeMirror's installed facilities.
+### Scope
+- Code file base extensions and focused code-editing tests; task/context records and English Unreleased changelog.
+### Requirements
+- [ ] Round/square/curly brackets and suitable code quotes close automatically, support wrapping and Undo/Redo.
+- [ ] Paste/composition, operators, read-only views and Markdown delimiter behavior remain correct.
+### Steps
+- [ ] Integrate code bracket support → verify: installed APIs and focused input/history tests.
+- [ ] Verify, document and commit → verify: real code-file browser flows and task hash.
+### Handoff
+- Next: finish and commit TASK-123 before source edits for this scope.
+### Verification
+Not yet verified.
+### Log
+- 2026-10-26 — Created from the user's explicit code-mode bracket pairing request.

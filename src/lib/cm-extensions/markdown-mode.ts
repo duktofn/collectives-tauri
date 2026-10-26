@@ -1,3 +1,4 @@
+import { editorFileKindFacet } from './editor-template-context';
 import { Compartment, Extension, EditorState, Transaction } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { Strikethrough } from "@lezer/markdown";
@@ -54,7 +55,7 @@ export const textSourceEditorExtensions: Extension[] = [
 ];
 
 export function getBaseExtensionsForFile(kind: FileKind | null, path = ''): Extension[] {
-  return kind === "text-source" ? [textSourceEditorExtensions, sourceCodeExtensions(path)] : baseEditorExtensions;
+  return [editorFileKindFacet.of(kind ?? "markdown"), ...(kind === "text-source" ? [textSourceEditorExtensions, sourceCodeExtensions(path)] : baseEditorExtensions)];
 }
 
 export const modeCompartment = new Compartment();
@@ -64,6 +65,7 @@ export function getExtensionsForMode(mode: "view" | "edit-source" | "edit-render
     editorModeFacet.of("edit-source"),
     EditorView.editable.of(mode !== "view"),
     EditorState.readOnly.of(mode === "view"),
+    ...(mode !== "view" && sourceMarkdownAutocomplete ? [sourceMarkdownAutocomplete] : []),
   ];
   switch (mode) {
     case "edit-source":

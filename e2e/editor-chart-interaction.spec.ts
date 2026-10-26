@@ -82,7 +82,7 @@ test('Insert chart creates a visible preview with sample data and an editable so
 test('typing /chart and Enter creates a chart rather than another template', async ({ page }) => {
   await openNote(page);
   await page.keyboard.type('/chart', { delay: 70 });
-  await expect(page.getByRole('option').filter({ hasText: /^chart/ })).toBeVisible();
+  await expect(page.locator('.cm-completionLabel').filter({ hasText: /^\/chart$/ })).toBeVisible();
   await page.keyboard.press('Enter');
   await expect(page.locator('.cm-chart-widget-container')).toHaveCount(1);
   await expectChartData(page, [3, 7, 5]);

@@ -29,6 +29,7 @@
 | DEC-019 | Resolve ambiguous note links with explicit candidates | Accepted | Return every bounded valid match in stable order; use a cancellable keyboard picker for duplicates and reject partial traversal results. | 2026-10-23 |
 | DEC-020 | Install trusted editor contributions statically | Accepted | Assemble built-in extensions and view actions from an internal static registry with an explicit per-view cleanup boundary. | 2026-10-25 |
 | DEC-021 | Quick Notes journal and acknowledgement recovery | Accepted | WAL CAS and operation IDs; replay only proven lineage, bounded draft journal and safe-close barrier. | 2026-10-26 |
+| DEC-022 | Share literal slash templates across Markdown and code files | Accepted | File-kind context preserves Markdown fence guards; named shorthand and namespace coexist with explicit builtin commands. | 2026-10-26 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -330,3 +331,11 @@ Date: 2026-10-26 · Status: Accepted · Related: TASK-121, plan DEC-QN-01–02
 **Alternatives** — Debounce alone loses pre-commit input; blind journal replay can roll back another writer; per-keystroke native fsync adds blocking work to the input path.
 
 **Consequences** — Only journal writes successfully accepted by the storage API are recoverable after a crash. No instantaneous-power-failure guarantee. An unavailable/failed journal is explicitly unsafe; no automatic eviction of unsaved drafts.
+
+
+## DEC-022 — Share literal slash templates across Markdown and code files
+Date: 2026-10-26 · Status: Accepted · Related: TASK-122, user request
+
+**Decision** — Supply the file kind through an EditorState facet. Template insertion is literal in code files and keeps Markdown code-context guards in Markdown files. Offer builtin commands and saved template names in the same slash menu. Direct /name matches saved names case-insensitively; /template and its colon/space namespace list/filter saved templates. Builtin/template name collisions remain separate visible choices; builtin commands sort first, and the template namespace disambiguates reserved names. Chart commands insert their explicit Markdown source when selected in a code file. No command expands without selection/acceptance. Code mode uses the same revision/session/range revalidation and history boundary as Markdown.
+
+**Reason** — The user asks for templates in code mode, direct named slash suggestions, and /chart discovery. File-kind context distinguishes a code file from a Markdown literal fence without relying on grammar node names from unrelated languages.

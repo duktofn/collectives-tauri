@@ -77,7 +77,7 @@ export function TemplateManager(props: { selectionContent?: string; onClose?: ()
     else await stale();
   });
   return <section class="template-manager" aria-label="Custom templates">
-    <p>Global Markdown templates, available in every collection. Changes save immediately. Insert with /template:name.</p>
+    <p>Global templates, available in every collection. Changes save immediately. Insert with /name or /template:name.</p>
     <Show when={error()}><p role="alert">{error()}</p></Show>
     <Show when={notice()}><p role="status">{notice()}</p></Show>
     <fieldset disabled={pending() || Boolean(confirmation())}>
@@ -92,7 +92,7 @@ export function TemplateManager(props: { selectionContent?: string; onClose?: ()
       <label for={`${id}-name`}>Template name</label>
       <input id={`${id}-name`} value={name()} onInput={event => setName(event.currentTarget.value)} />
       <Show when={!selectionSave()} fallback={<pre class="template-preview">{props.selectionContent}</pre>}>
-        <label for={`${id}-content`}>Markdown source</label>
+        <label for={`${id}-content`}>Template source</label>
         <textarea id={`${id}-content`} value={content()} onInput={event => setContent(event.currentTarget.value)} />
       </Show>
       <div class="template-actions">
