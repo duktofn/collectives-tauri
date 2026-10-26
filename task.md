@@ -147,6 +147,8 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 
 ## Commit log
 
+- TASK-124: `03e4bb1` (2026-10-27), native CodeMirror bracket/quote pairing for code files; 399 unit tests and focused browser checks passed.
+
 - TASK-123: `dc3e2ac` (2026-10-26), compact VS Code Seti file icons, upstream dark/light mappings and shipped notices; Windows checks passed.
 
 - TASK-122: `cf59015` (2026-10-26), named slash templates in code/Markdown, chart suggestions and source selection capture; frontend checks passed.

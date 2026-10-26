@@ -1,6 +1,6 @@
 ## TASK-124 — Automatically close brackets and quotes in code files
 **State:** Done
-**Current Step:** Complete — code bracket/quote input verified; focused commit pending.
+**Current Step:** Complete — code bracket/quote input verified; implementation committed as 03e4bb1.
 ### Description
 Add code-aware bracket/quote pairing, closing-character overtype and paired Backspace in text-source/code mode through CodeMirror's installed facilities.
 ### Scope
@@ -21,3 +21,5 @@ Windows: all 399 unit tests passed (62 files), including ten new code-input test
 - 2026-10-27 — TASK-124 uses installed CodeMirror closeBrackets and its keymap. Fourteen focused bracket/Markdown tests and typecheck passed. Browser checks confirmed operator, selection, paste and slash/template compatibility; separate isolated history checks were added to respect native edit grouping.
 
 - 2026-10-27 — Final Windows frontend checks passed; implementation uses installed CodeMirror facilities and requires no dependency changes. All three requested scopes (TASK-122/123/124) are complete. No push.
+
+- 2026-10-27 — Focused implementation commit `03e4bb1`. Windows compiler/runtime: TypeScript 5.6.3, Node v24.20.0, win32. Commit recorded in task.md; working scopes complete.
