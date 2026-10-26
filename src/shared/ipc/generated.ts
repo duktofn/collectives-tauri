@@ -773,6 +773,84 @@ export const IPC_METADATA_COMMANDS = [
       }
     ],
     "result": "DeleteTemplateResult"
+  },
+  {
+    "name": "list_quick_notes",
+    "handler": "ipc::commands::quick_notes::list_quick_notes",
+    "args": [],
+    "result": "QuickNoteSummary[]"
+  },
+  {
+    "name": "read_quick_note",
+    "handler": "ipc::commands::quick_notes::read_quick_note",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      }
+    ],
+    "result": "QuickNote | null"
+  },
+  {
+    "name": "create_quick_note",
+    "handler": "ipc::commands::quick_notes::create_quick_note",
+    "args": [
+      {
+        "name": "title",
+        "type": "string | null"
+      },
+      {
+        "name": "content",
+        "type": "string"
+      }
+    ],
+    "result": "QuickNote"
+  },
+  {
+    "name": "write_quick_note",
+    "handler": "ipc::commands::quick_notes::write_quick_note",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "title",
+        "type": "string | null"
+      },
+      {
+        "name": "content",
+        "type": "string"
+      },
+      {
+        "name": "writeId",
+        "type": "string"
+      }
+    ],
+    "result": "WriteQuickNoteResult"
+  },
+  {
+    "name": "delete_quick_note",
+    "handler": "ipc::commands::quick_notes::delete_quick_note",
+    "args": [
+      {
+        "name": "id",
+        "type": "string"
+      },
+      {
+        "name": "expectedRevision",
+        "type": "number"
+      },
+      {
+        "name": "confirmed",
+        "type": "boolean"
+      }
+    ],
+    "result": "DeleteQuickNoteResult"
   }
 ] as const;
 export type IpcCommandName = typeof IPC_COMMANDS[number]['name'];

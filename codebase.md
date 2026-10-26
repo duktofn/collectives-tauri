@@ -79,6 +79,13 @@ Markdown parsing adds the local table extension and Lezer Strikethrough. Text-so
 
 `slash-template-autocomplete.ts` supplies separate builtin and custom completion sources through the trusted registry. Custom `/template:name` matching is case-insensitive, reads the global library and revalidates candidate identity/revision on acceptance, rejecting changed documents, selections and sessions. `editorCommands.ts::insertCustomTemplate` inserts literal source with isolated history and writable/code-context guards; it ensures parsing reaches the insertion point within 30 ms and refuses insertion if the context is unavailable.
 
+## Quick Notes persistence (plan TASK-018)
+`repositories/quick_notes.rs::QuickNoteRepository` owns a lazy dedicated AppData `quick-notes.sqlite` connection with schema v1, WAL/FULL transactions and serialized revision-CAS CRUD. It persists each write operation ID for idempotent receipt recovery. List returns summaries; read returns content. Recovery updates never create missing/deleted IDs. `AppServices` owns the repository, and the generated Quick Notes IPC commands use blocking workers.
+
+`features/quickNotes/application.ts::createQuickNoteSession` owns one note's accepted draft, 200 ms debounce, native read/write receipts, explicit conflict state and flush/close barrier. `recoveryJournal.ts::RecoveryJournal` writes the latest draft synchronously to a session-specific localStorage key before native debounce, with a durable-base revision and pending-write lineage. A namespace limit of 32 journals never evicts unsaved text or truncates bodies; quota/error states retain editable in-memory text and require durable flush before safe close. Recovered journals may replay only against the exact base or a proven immediately following own commit (DEC-021).
+
+The Quick Notes panel/editor and actual app hide/Quit hooks are subsequent plan tasks 019–021; task 018 exposes their persistence/recovery contract without changing the existing main editor.
+
 ## Stores and workflow coordination
 `features/editor/documentSession.ts::createDocumentSession` owns open path/content, dirty/mode/file-kind state, generations/revisions, version tokens, the serialized save queue/barrier, conflicts and recovery lifecycle. `stores/editor.ts` exposes one session as `editorStore` and injects UI selection. Each session has independent request/queue/content-reader state; `sessionKey` identifies the current view lifetime. Editor owns the CodeMirror view and resets its history on a new session key.
 

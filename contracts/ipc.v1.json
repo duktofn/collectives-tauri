@@ -56,6 +56,12 @@
     {"name":"rename_custom_template","handler":"ipc::commands::settings::rename_custom_template","args":[{"name":"id","type":"string"},{"name":"expectedRevision","type":"number"},{"name":"newName","type":"string"}],"result":"RenameTemplateResult"},
     {"name":"replace_custom_template_from_rename","handler":"ipc::commands::settings::replace_custom_template_from_rename","args":[{"name":"sourceId","type":"string"},{"name":"expectedSourceRevision","type":"number"},{"name":"targetId","type":"string"},{"name":"expectedTargetRevision","type":"number"},{"name":"confirmedName","type":"string"},{"name":"confirmed","type":"boolean"}],"result":"ReplaceTemplateResult"},
     {"name":"delete_custom_template","handler":"ipc::commands::settings::delete_custom_template","args":[{"name":"id","type":"string"},{"name":"expectedRevision","type":"number"},{"name":"confirmed","type":"boolean"}],"result":"DeleteTemplateResult"}
+,
+    {"name":"list_quick_notes","handler":"ipc::commands::quick_notes::list_quick_notes","args":[],"result":"QuickNoteSummary[]"},
+    {"name":"read_quick_note","handler":"ipc::commands::quick_notes::read_quick_note","args":[{"name":"id","type":"string"}],"result":"QuickNote | null"},
+    {"name":"create_quick_note","handler":"ipc::commands::quick_notes::create_quick_note","args":[{"name":"title","type":"string | null"},{"name":"content","type":"string"}],"result":"QuickNote"},
+    {"name":"write_quick_note","handler":"ipc::commands::quick_notes::write_quick_note","args":[{"name":"id","type":"string"},{"name":"expectedRevision","type":"number"},{"name":"title","type":"string | null"},{"name":"content","type":"string"},{"name":"writeId","type":"string"}],"result":"WriteQuickNoteResult"},
+    {"name":"delete_quick_note","handler":"ipc::commands::quick_notes::delete_quick_note","args":[{"name":"id","type":"string"},{"name":"expectedRevision","type":"number"},{"name":"confirmed","type":"boolean"}],"result":"DeleteQuickNoteResult"}
   ],
   "events": [
     {"name":"entry-renamed","payload":{"entryId":"string","oldPath":"string","newPath":"string"}},

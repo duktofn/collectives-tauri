@@ -28,6 +28,7 @@
 | DEC-018 | Reuse parser-owned table models | Accepted | Weak state/tree caches reuse verified table source and map nested offsets; mutation drafts own their arrays. | 2026-10-22 |
 | DEC-019 | Resolve ambiguous note links with explicit candidates | Accepted | Return every bounded valid match in stable order; use a cancellable keyboard picker for duplicates and reject partial traversal results. | 2026-10-23 |
 | DEC-020 | Install trusted editor contributions statically | Accepted | Assemble built-in extensions and view actions from an internal static registry with an explicit per-view cleanup boundary. | 2026-10-25 |
+| DEC-021 | Quick Notes journal and acknowledgement recovery | Accepted | WAL CAS and operation IDs; replay only proven lineage, bounded draft journal and safe-close barrier. | 2026-10-26 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -318,3 +319,14 @@ Date: 2026-10-25 · Status: Accepted · Related: TASK-116, DEC-017, DEC-019
 **Reason** — The requested additions are trusted application features. A static registry provides one lifecycle boundary without creating runtime extension or provider APIs, while retaining the document-session and injected note-link boundaries from DEC-017 and DEC-019.
 
 **Consequences** — `Editor` owns the registry installation for each view. Mode reconfiguration may select extensions but does not register duplicate global handlers. Chart.js remains lazily imported, and existing chart, template, formatting, and note-link contracts remain covered by focused tests.
+
+## DEC-021 — Quick Notes journal and acknowledgement recovery
+Date: 2026-10-26 · Status: Accepted · Related: TASK-121, plan DEC-QN-01–02
+
+**Problem** — A process may terminate before debounce, or after SQLite commit before the frontend receives the receipt. Edits can also arrive while a write is in flight; blind replay could overwrite another session's newer revision.
+
+**Decision** — Use a dedicated SQLite WAL database with FULL synchronous commits and revision-CAS operations. Persist each write's unique operation ID with the note; replay of that same operation is idempotent. Before native dispatch, journal the pending write ID alongside the latest draft and its durable base revision. A draft may replay automatically only against its exact base revision, or the immediately following revision bearing its own pending write ID. Otherwise expose conflict and retain both native and local text. Recovery never creates a missing note; update-only replay cannot resurrect deleted identities. Keep one localStorage snapshot per active coordinator (bounded note count, no body-size truncation); quota failures retain drafts in memory and block safe-close until successful flush. UI and lifecycle consumers must use the exposed state/flush barrier in tasks 019–021.
+
+**Alternatives** — Debounce alone loses pre-commit input; blind journal replay can roll back another writer; per-keystroke native fsync adds blocking work to the input path.
+
+**Consequences** — Only journal writes successfully accepted by the storage API are recoverable after a crash. No instantaneous-power-failure guarantee. An unavailable/failed journal is explicitly unsafe; no automatic eviction of unsaved drafts.

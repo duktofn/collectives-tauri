@@ -33,6 +33,7 @@ pub struct AppServices {
     pub metadata: Option<Arc<dyn MetadataRepository>>,
     pub app: Option<tauri::AppHandle>,
     pub templates: Arc<TemplateRepository>,
+    pub quick_notes: Arc<crate::repositories::quick_notes::QuickNoteRepository>,
 }
 
 impl AppServices {
@@ -56,6 +57,9 @@ impl AppServices {
             metadata: Some(sqlite_metadata),
             app: Some(app.clone()),
             templates,
+            quick_notes: Arc::new(
+                crate::repositories::quick_notes::QuickNoteRepository::from_app(app)?,
+            ),
         })
     }
 
@@ -76,6 +80,10 @@ impl AppServices {
             filesystem,
             metadata: None,
             app: None,
+            quick_notes: Arc::new(
+                crate::repositories::quick_notes::QuickNoteRepository::in_memory()
+                    .expect("test Quick Notes database"),
+            ),
             templates: Arc::new(
                 TemplateRepository::in_memory()
                     .expect("in-memory custom template repository should initialize"),

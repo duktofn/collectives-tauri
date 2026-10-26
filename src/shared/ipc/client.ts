@@ -90,9 +90,19 @@ export type DeleteTemplateResult =
   | { kind: "stale"; current: CustomTemplate }
   | { kind: "notFound"; id: string };
 
+export interface QuickNote { id: string; title: string | null; content: string; revision: number; updatedAt: number; writeId: string }
+export type QuickNoteSummary = Omit<QuickNote, "content" | "writeId">;
+export type WriteQuickNoteResult = { kind: "saved"; note: QuickNote } | { kind: "stale"; current: QuickNote } | { kind: "notFound"; id: string };
+export type DeleteQuickNoteResult = { kind: "deleted"; id: string } | { kind: "stale"; current: QuickNote } | { kind: "notFound"; id: string } | { kind: "confirmationRequired" };
+
 type EmptyArgs = undefined;
 
 export interface CommandMap {
+  list_quick_notes: { args: EmptyArgs; result: QuickNoteSummary[] };
+  read_quick_note: { args: { id: string }; result: QuickNote | null };
+  create_quick_note: { args: { title: string | null; content: string }; result: QuickNote };
+  write_quick_note: { args: { id: string; expectedRevision: number; title: string | null; content: string; writeId: string }; result: WriteQuickNoteResult };
+  delete_quick_note: { args: { id: string; expectedRevision: number; confirmed: boolean }; result: DeleteQuickNoteResult };
   get_collections: { args: EmptyArgs; result: Collection[] };
   create_collection: { args: { name: string }; result: Collection };
   update_collection: { args: { collection: Collection }; result: void };

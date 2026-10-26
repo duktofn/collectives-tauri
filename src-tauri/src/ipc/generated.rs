@@ -219,6 +219,26 @@ pub const IPC_METADATA_COMMANDS: &[CommandMetadata] = &[
         name: "delete_custom_template",
         handler: "ipc::commands::settings::delete_custom_template",
     },
+    CommandMetadata {
+        name: "list_quick_notes",
+        handler: "ipc::commands::quick_notes::list_quick_notes",
+    },
+    CommandMetadata {
+        name: "read_quick_note",
+        handler: "ipc::commands::quick_notes::read_quick_note",
+    },
+    CommandMetadata {
+        name: "create_quick_note",
+        handler: "ipc::commands::quick_notes::create_quick_note",
+    },
+    CommandMetadata {
+        name: "write_quick_note",
+        handler: "ipc::commands::quick_notes::write_quick_note",
+    },
+    CommandMetadata {
+        name: "delete_quick_note",
+        handler: "ipc::commands::quick_notes::delete_quick_note",
+    },
 ];
 
 #[macro_export]
@@ -277,6 +297,11 @@ macro_rules! generated_ipc_handler {
             ipc::commands::settings::rename_custom_template,
             ipc::commands::settings::replace_custom_template_from_rename,
             ipc::commands::settings::delete_custom_template,
+            ipc::commands::quick_notes::list_quick_notes,
+            ipc::commands::quick_notes::read_quick_note,
+            ipc::commands::quick_notes::create_quick_note,
+            ipc::commands::quick_notes::write_quick_note,
+            ipc::commands::quick_notes::delete_quick_note,
         ]
     };
 }

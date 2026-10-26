@@ -5,3 +5,5 @@ pub mod filesystem;
 pub mod links;
 pub mod metadata;
 pub mod settings;
+
+pub mod quick_notes;

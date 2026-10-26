@@ -135,6 +135,7 @@
 
 | TASK-119 | [Re-audit plan TASK-016 custom-template persistence](tasks/archive/TASK-119.md) | Done | 2026-10-26 |
 | TASK-120 | [Phase C plan TASK-017: Template editor and Settings workflow](tasks/archive/TASK-120.md) | Done | 2026-10-26 |
+| TASK-121 | [Phase D plan TASK-018: Quick Notes persistence and recovery](tasks/archive/TASK-121.md) | Done | 2026-10-26 |
 
 ## Active
 
