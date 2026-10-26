@@ -1,3 +1,4 @@
+import { FileTypeIcon } from '../common/FileTypeIcon';
 import { For, Show } from 'solid-js';
 import type { ResolveCandidate } from '../../types';
 import { Icon } from '../common/Icon';
@@ -51,7 +52,7 @@ export function WorkspaceHome(props: WorkspaceHomeProps) {
                 title={note.path}
                 onClick={() => void props.onOpen(note)}
               >
-                <Icon name="file" size={18} />
+                <FileTypeIcon path={note.path} size={18} />
                 <span>
                   <strong>{note.displayName}</strong>
                   <small>{note.path}</small>

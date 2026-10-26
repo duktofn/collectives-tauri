@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Show compact VS Code Seti language and file-format icons in file navigation, Quick Open and the editor header, including Markdown, code, data and configuration files.
 - Use saved templates in code files and discover them beside slash commands with `/name` or `/template:name`; `/template` also lists saved names.
 - Insert bar, line, area, pie and doughnut chart source through named slash suggestions, including `/chart`.
 - Save selected Markdown as a global custom template, manage templates in Settings, and insert literal content with case-insensitive `/template:name` suggestions and single-step Undo/Redo.

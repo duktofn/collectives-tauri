@@ -1,6 +1,6 @@
 # Codebase Context
 Last Updated: 2026-10-26
-Last Reviewed Commit: 8d54128
+Last Reviewed Commit: cf59015
 
 The editor and settings sections describe the current code-block and typography-control implementation. Source code takes precedence. Backend descriptions summarize existing boundaries; this session did not audit backend behavior.
 
@@ -37,6 +37,8 @@ Collectives is a local-first Markdown/text knowledge-management desktop app. Col
 - `contracts/`, `scripts/`: IPC/file-capability manifests, generators, quality checks, release builder.
 - `.githooks/pre-push`, `scripts/git/`: versioned typecheck/lint guard, local installer and real Git push fixture checks (`npm run test:hooks`). `prepare` configures local hooks after dependency installation.
 - `docs/rebuild/`: prior implementation/evidence reports; inspect source before treating reports as current behavior.
+
+`shared/fileTypePresentation.ts` maps file extensions to labels and the bundled VS Code Seti theme definitions and font. `components/common/FileTypeIcon.tsx` renders VS Code Seti glyphs with upstream dark/light associations at 16 px (18 px in search/header) in tree files, FolderRef file children, Quick Open, the overview and editor header; it preserves existing filenames, opening policy, folder icons and broken-reference warnings.
 
 # Architecture
 Frontend dependency direction:

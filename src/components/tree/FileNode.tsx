@@ -1,3 +1,4 @@
+import { FileTypeIcon } from '../common/FileTypeIcon';
 import { createSignal, Show } from "solid-js";
 import { Entry } from "../../types";
 import { collectionsStore } from "../../stores/collections";
@@ -171,7 +172,7 @@ export function FileNode(props: FileNodeProps) {
         title={!isSupported() ? "Unsupported file type: opening is disabled" : isBroken() ? "File not found: " + props.entry.path : props.entry.path}
       >
         <div class="tree-node-icon">
-          <Show when={isBroken()} fallback={<Icon name="file" size={14} />}>
+          <Show when={isBroken()} fallback={<FileTypeIcon path={props.entry.path} />}>
             <Icon name="warning" size={14} />
           </Show>
         </div>

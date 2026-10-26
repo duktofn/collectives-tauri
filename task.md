@@ -137,7 +137,7 @@
 | TASK-120 | [Phase C plan TASK-017: Template editor and Settings workflow](tasks/archive/TASK-120.md) | Done | 2026-10-26 |
 | TASK-121 | [Phase D plan TASK-018: Quick Notes persistence and recovery](tasks/archive/TASK-121.md) | Done | 2026-10-26 |
 | TASK-122 | [Share slash commands and named templates with code files](tasks/archive/TASK-122.md) | Done | 2026-10-26 |
-| TASK-123 | Show recognizable file-type icons across file navigation | Not Started | 2026-10-26 |
+| TASK-123 | [Show recognizable file-type icons across file navigation](tasks/archive/TASK-123.md) | Done | 2026-10-26 |
 | TASK-124 | Automatically close brackets and quotes in code files | Not Started | 2026-10-26 |
 
 ## Active
@@ -146,6 +146,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-122: `cf59015` (2026-10-26), named slash templates in code/Markdown, chart suggestions and source selection capture; frontend checks passed.
 
 - TASK-121: `8d54128` (2026-10-26), Quick Notes WAL/CAS storage, bounded recovery journal and safe-close coordinator; Windows gates and scoped native fault/performance evidence passed.
 
@@ -272,27 +274,6 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 - 2026-10-19 — User requested clearing unfinished tasks ahead of a major refactor; cancelled TASK-023–TASK-083 and updated the review summary.
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
 
-
-## TASK-123 — Show recognizable file-type icons across file navigation
-**State:** Not Started
-**Current Step:** Step 1 — Inspect navigation icon consumers after TASK-122 commits.
-### Description
-Use a shared local file-type icon component for collection files, FolderRef children, Quick Open, workspace overview and the active editor header, with recognizable type labels and a generic fallback.
-### Scope
-- Shared file-type presentation, common icon/component styles, tree/search/shell/editor icon consumers and focused checks.
-- Context/task records and English Unreleased changelog.
-### Requirements
-- [ ] File types remain distinguishable in dark/light themes without changing file-opening behavior.
-- [ ] File, folder and broken-reference states preserve their existing meaning and accessibility.
-### Steps
-- [ ] Implement shared type presentation → verify: representative extensions and UI consumers.
-- [ ] Verify, document and commit → verify: focused browser/type/lint checks and task hash.
-### Handoff
-- Next: finish and commit TASK-122 before source edits for this scope.
-### Verification
-Not yet verified.
-### Log
-- 2026-10-26 — Created from the user's explicit file-type icon request.
 
 ## TASK-124 — Automatically close brackets and quotes in code files
 **State:** Not Started

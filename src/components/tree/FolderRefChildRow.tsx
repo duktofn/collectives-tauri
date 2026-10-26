@@ -1,3 +1,4 @@
+import { FileTypeIcon } from '../common/FileTypeIcon';
 import { createSignal, For, Show } from "solid-js";
 import { FsEntry } from "../../types";
 import { collectionsStore } from "../../stores/collections";
@@ -110,7 +111,7 @@ export function FolderRefChildRow(props: FolderRefChildRowProps) {
         title={!isSupported() ? "Unsupported file type: opening is disabled" : props.item.path}
       >
         <div class="tree-node-icon">
-          <Show when={broken() || readiness()?.status === "broken"} fallback={<Icon name={props.item.isDir ? "folder" : "file"} size={14} />}>
+          <Show when={broken() || readiness()?.status === "broken"} fallback={<Show when={props.item.isDir} fallback={<FileTypeIcon path={props.item.path} />}><Icon name="folder" size={14} /></Show>}>
             <Icon name="warning" size={14} />
           </Show>
         </div>

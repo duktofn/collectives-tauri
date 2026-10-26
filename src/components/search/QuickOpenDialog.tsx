@@ -1,3 +1,4 @@
+import { FileTypeIcon } from '../common/FileTypeIcon';
 import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { createUniqueId } from "solid-js";
 import { searchLinkIndex } from "../../features/links";
@@ -152,7 +153,7 @@ export function QuickOpenDialog(props: QuickOpenDialogProps) {
               onMouseEnter={() => setActiveIndex(index())}
               onClick={() => void selectActive(index())}
             >
-              <Icon name="file" size={18} class="search-result-icon" aria-hidden="true" />
+              <FileTypeIcon path={item.path} size={18} class="search-result-icon" />
               <span class="search-result-copy"><span class="search-dialog-option-name">{item.displayName}</span><span class="search-dialog-option-path">{item.path}</span></span>
               <span class="search-result-enter" aria-hidden="true">↵</span>
             </button>

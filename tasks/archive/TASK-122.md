@@ -1,6 +1,6 @@
 ## TASK-122 — Share slash commands and named templates with code files
 **State:** Done
-**Current Step:** Complete — shared code/Markdown slash workflow verified; focused commit pending.
+**Current Step:** Complete — shared code/Markdown slash workflow verified; implementation committed as cf59015.
 ### Description
 Support saving/inserting custom templates in text-source/code files, and show saved names alongside builtin slash commands. Recognize /name, /template, /template:name and /template name. Include /chart and its chart-kind suggestions.
 ### Scope
@@ -26,3 +26,4 @@ Windows: typecheck, lint, production build and IPC/boundary checks passed. All 3
 
 - 2026-10-26 — TASK-122 shared slash/template implementation passed typecheck, 28 focused unit tests and 24 browser tests (including real code-file selection save, aliases, names, history and chart variants). Full frontend checks running.
 - 2026-10-26 — Completed Windows frontend verification and review; ready for focused commit.
+- 2026-10-26 — Focused implementation commit `cf59015` recorded; continuing TASK-123.

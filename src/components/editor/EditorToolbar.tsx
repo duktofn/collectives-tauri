@@ -1,3 +1,4 @@
+import { FileTypeIcon } from '../common/FileTypeIcon';
 import { createSignal, onCleanup, Show } from 'solid-js';
 import { editorStore } from '../../stores/editor';
 import { uiStore } from '../../stores/ui';
@@ -78,6 +79,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
               </span>
             </Show>
             <span class="editor-file-name" title={editorStore.state.openFilePath ?? ''}>
+              <FileTypeIcon path={editorStore.state.openFilePath ?? ''} size={18} />
               <span class="editor-file-label">{getFileName()}</span>
               <Show
                 when={
