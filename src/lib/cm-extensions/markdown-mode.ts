@@ -1,3 +1,4 @@
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
 import { editorFileKindFacet } from './editor-template-context';
 import { Compartment, Extension, EditorState, Transaction } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
@@ -51,7 +52,8 @@ export const textSourceEditorExtensions: Extension[] = [
   history(),
   drawSelection(),
   indentOnInput(),
-  keymap.of([...defaultKeymap, ...standardKeymap, ...historyKeymap, ...searchKeymap]),
+  closeBrackets(),
+  keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...standardKeymap, ...historyKeymap, ...searchKeymap]),
 ];
 
 export function getBaseExtensionsForFile(kind: FileKind | null, path = ''): Extension[] {

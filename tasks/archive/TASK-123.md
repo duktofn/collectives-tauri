@@ -1,6 +1,6 @@
 ## TASK-123 — Show recognizable file-type icons across file navigation
 **State:** Done
-**Current Step:** Complete — compact VS Code Seti icons verified; focused commit pending.
+**Current Step:** Complete — compact VS Code Seti icons verified; implementation committed as dc3e2ac.
 ### Description
 Use the Seti icon set bundled with VS Code for collection files, FolderRef children, Quick Open, workspace overview and the active editor header. Cover JSON, Markdown and other supported formats; use a generic fallback and ship licensed local assets.
 ### Scope
@@ -23,3 +23,4 @@ Windows typecheck, lint and production build passed; all 389 unit tests passed (
 - 2026-10-26 — TASK-123 user rejected the small file-outline letter marks as hard to read. Revise this active task to recognizable SVG language/format icons, explicitly including JSON, Markdown and other file types; no icon implementation has been committed yet. TASK-124 remains authorized after the icon task.
 - 2026-10-26 — TASK-123 user clarified the desired set is VS Code icons and requested smaller sizing. Replace the uncommitted Material artwork with VS Code's bundled Seti theme, using 16 px tree icons and 18 px Quick Open/header icons; cover language and format associations, including JSON/Markdown.
 - 2026-10-26 — Final Seti design, compact sizes, dark/light associations and Windows/frontend checks passed; continuing TASK-124 after this commit.
+- 2026-10-26 — Focused implementation commit `dc3e2ac` recorded; continuing TASK-124.

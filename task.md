@@ -138,7 +138,7 @@
 | TASK-121 | [Phase D plan TASK-018: Quick Notes persistence and recovery](tasks/archive/TASK-121.md) | Done | 2026-10-26 |
 | TASK-122 | [Share slash commands and named templates with code files](tasks/archive/TASK-122.md) | Done | 2026-10-26 |
 | TASK-123 | [Show recognizable file-type icons across file navigation](tasks/archive/TASK-123.md) | Done | 2026-10-26 |
-| TASK-124 | Automatically close brackets and quotes in code files | Not Started | 2026-10-26 |
+| TASK-124 | [Automatically close brackets and quotes in code files](tasks/archive/TASK-124.md) | Done | 2026-10-27 |
 
 ## Active
 
@@ -146,6 +146,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-123: `dc3e2ac` (2026-10-26), compact VS Code Seti file icons, upstream dark/light mappings and shipped notices; Windows checks passed.
 
 - TASK-122: `cf59015` (2026-10-26), named slash templates in code/Markdown, chart suggestions and source selection capture; frontend checks passed.
 
@@ -273,24 +275,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 ### Log
 - 2026-10-19 — User requested clearing unfinished tasks ahead of a major refactor; cancelled TASK-023–TASK-083 and updated the review summary.
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
-
-
-## TASK-124 — Automatically close brackets and quotes in code files
-**State:** Not Started
-**Current Step:** Step 1 — Inspect installed CodeMirror close-brackets support after TASK-123 commits.
-### Description
-Add code-aware bracket/quote pairing, closing-character overtype and paired Backspace in text-source/code mode through CodeMirror's installed facilities.
-### Scope
-- Code file base extensions and focused code-editing tests; task/context records and English Unreleased changelog.
-### Requirements
-- [ ] Round/square/curly brackets and suitable code quotes close automatically, support wrapping and Undo/Redo.
-- [ ] Paste/composition, operators, read-only views and Markdown delimiter behavior remain correct.
-### Steps
-- [ ] Integrate code bracket support → verify: installed APIs and focused input/history tests.
-- [ ] Verify, document and commit → verify: real code-file browser flows and task hash.
-### Handoff
-- Next: finish and commit TASK-123 before source edits for this scope.
-### Verification
-Not yet verified.
-### Log
-- 2026-10-26 — Created from the user's explicit code-mode bracket pairing request.

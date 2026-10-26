@@ -1,6 +1,6 @@
 # Codebase Context
 Last Updated: 2026-10-26
-Last Reviewed Commit: cf59015
+Last Reviewed Commit: dc3e2ac
 
 The editor and settings sections describe the current code-block and typography-control implementation. Source code takes precedence. Backend descriptions summarize existing boundaries; this session did not audit backend behavior.
 
@@ -55,6 +55,8 @@ Backend dependency direction:
 `components/editor/Editor.tsx` owns one EditorView, mode compartments, store synchronization, selection/navigation, measurement requests, and idle/force autosave. CSS presentation lives in `components/editor/Editor.css` and shared styles.
 
 `features/builtin/editorContributions.ts` is the internal static registry for trusted chart, note-link, block-reference, shared slash-template, and editor-command contributions. It selects extensions and completion sources by mode; `markdown-mode.ts` composes these with the base Markdown support. `Editor.tsx` installs per-view command handlers and disposes them with that view. `editor-session.ts` contributes the current session key to EditorState; chart widgets capture and verify it before edit/delete actions. Template and format commands verify the live view, session, and writable state before applying edits.
+
+Code-file base extensions install CodeMirror `closeBrackets()` and its Backspace keymap before default editing commands. Language data controls bracket/quote pairing and tracked closer overtype; composition and read-only guards remain native CodeMirror behavior. Source presentation already supplies bracket-match highlighting. Markdown retains its separate delimiter rules.
 
 Markdown parsing adds the local table extension and Lezer Strikethrough. Text-source files use separate source-language extensions and a read-only variant for Read mode.
 

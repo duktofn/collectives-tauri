@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Automatically close brackets and language-appropriate quotes in code files, wrap selections and remove empty pairs with Backspace.
 - Show compact VS Code Seti language and file-format icons in file navigation, Quick Open and the editor header, including Markdown, code, data and configuration files.
 - Use saved templates in code files and discover them beside slash commands with `/name` or `/template:name`; `/template` also lists saved names.
 - Insert bar, line, area, pie and doughnut chart source through named slash suggestions, including `/chart`.
