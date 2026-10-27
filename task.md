@@ -150,7 +150,7 @@
 
 | TASK-130 | [Repair collection overview file alignment and visual hierarchy](tasks/archive/TASK-130.md) | Done | 2026-10-27 |
 
-| TASK-131 | Use 12px file-type icons consistently | Done | 2026-10-27 |
+| TASK-131 | [Use 12px file-type icons consistently](tasks/archive/TASK-131.md) | Done | 2026-10-27 |
 
 ## Active
 
@@ -158,6 +158,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-131: `d272534` (2026-10-27), shared 12px file-type icons; focused icon/browser and type/lint/build checks passed.
 
 - TASK-130: `d3ee62c` (2026-10-27), repaired overview icon/text alignment and compact rows; scoped Windows browser/type/lint/build checks passed.
 
@@ -308,23 +310,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 
 
 
-## TASK-131 — Use 12px file-type icons consistently
-**State:** Done
-**Current Step:** Complete — verified; commit pending.
-### Scope
-- FileTypeIcon.tsx/test; QuickOpenDialog.tsx, EditorToolbar.tsx, WorkspaceHome.tsx, workspace-polish.css
-- e2e/workspace-ux.spec.ts; codebase.md (icon-size contract), CHANGELOG.md and task/archive.
-### Requirements
-- [x] All file-type icon slots use 12px, including tree, overview, Quick Open and editor header.
-- [x] Keep recognizable Seti glyphs and adjacent text alignment.
-### Steps
-- [x] Apply default/overrides and overview column → focused icon/browser/type/lint/build checks.
-- [x] Commit and archive.
-### Handoff
-- Base d3ee62c; preserve unrelated .vscode/extensions.json.
-### Verification
-Windows TypeScript 5.6.3 / Node 24.20.0: focused FileTypeIcon test passes; eight hierarchy/Quick Open/overview browser cases pass. Additional geometry assertions in three hierarchy/Quick Open cases confirm 12px slots across the tree, editor header and search results; overview cases measure 12px and preserved text spacing in both themes/viewport widths. Typecheck, zero-warning lint and production build pass. Initial lint traversal raced Playwright test-results cleanup (ENOENT); sequential rerun passed without configuration changes. Screenshot reviewed. Existing Vite bundle warning remains.
-### Log
-- 2026-10-27 — Started from user request to reduce file-type icons to 12px. TASK-130 is committed first.
-
-- 2026-10-27 — Applied shared 12px default, removed 18px overrides and adjusted overview icon column; focused checks passed.
