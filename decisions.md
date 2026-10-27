@@ -32,6 +32,8 @@
 | DEC-022 | Share literal slash templates across Markdown and code files | Accepted | File-kind context preserves Markdown fence guards; named shorthand and namespace coexist with explicit builtin commands. | 2026-10-26 |
 | DEC-023 | Own Quick Notes separately from the main document | Accepted | An app-owned workspace uses isolated source EditorViews, safe transition barriers and explicit recovery/delete review. | 2026-10-27 |
 
+| DEC-024 | Compact resizable Quick Notes geometry | Accepted | Quarter-width/half-height defaults; collapsible library; native companion uses monitor work area when implemented. | 2026-10-27 |
+
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
 
@@ -348,3 +350,14 @@ Date: 2026-10-27 · Status: Accepted · Related: TASK-125, plan DEC-QN-03/05
 **Decision** — The App owns a Quick Notes workspace/controller that opens a modal panel independent of collection selection. Each active note has its own source EditorView and task-018 session; the main editor remains mounted with its content/history/selection. Serialize create/open/rename/delete actions, flush before transitions, and check explicit delete receipts before retiring the session and cleaning matching journals. Preserve recovery entries and expose conflicts or missing-native drafts for explicit review. Summary display titles are derived natively without loading all note bodies into a frontend cache. Extend the existing generic app-close barrier with an additional editor flush callback; tray/hide/global-hotkey behavior remains the separately planned task 021.
 
 **Reason** — Reusing editorStore would mix disk-file and SQLite ownership, while holding a permanent operation lease could deadlock native close. The existing persistence session and explicit close callback keep the newly exposed UI safe without altering the main document lifecycle.
+
+## DEC-024 — Compact resizable Quick Notes geometry
+Date: 2026-10-27 · Status: Accepted · Related: TASK-127, future plan TASK-021
+
+**Problem** — The Quick Notes panel occupies too much of the screen; the user requests a small capture window with grow/shrink controls for both in-app and future companion surfaces.
+
+**Options** — An always-visible sidebar makes browsing immediate but forces a large minimum width; an on-demand library gives typing more room at the cost of one extra click. Fixed pixels are predictable but do not follow screen size; proportional defaults adapt to available space and need minimum/maximum bounds.
+
+**Decision** — Default the in-app panel to 25% of its viewport width and 50% height, bounded by a usable 280×260 minimum and viewport margins. Allow browser-native bottom-right resizing in both directions within those bounds. Show the library on demand and keep New Note/close directly accessible. Each new panel opening starts from the compact default. For the future native companion, use 25% of the current monitor work-area width and 50% height in logical units, with native window resizing and on-screen minimum/bounds. This records the companion requirement; no companion/hotkey is created by TASK-127.
+
+**Reason** — A hidden library preserves typing space at the requested width. Native resize avoids an extra pointer-drag subsystem for an in-app modal; native window resize fits the eventual companion surface. Viewport bounds keep controls reachable when the main app is smaller than the monitor.

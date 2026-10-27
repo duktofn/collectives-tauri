@@ -15,6 +15,7 @@ interface ModalLayerProps {
 }
 
 export function ModalLayer(props: ModalLayerProps) {
+  let pointerStartedInside = false;
   const requestClose = () => { if (!props.pending) props.onClose(); };
   const focusController = createModalFocusController(() => props.isOpen, requestClose);
 
@@ -24,8 +25,10 @@ export function ModalLayer(props: ModalLayerProps) {
         <div
           class={`modal-layer-overlay ${props.overlayClass ?? ""}`}
           data-modal-layer="true"
+          onPointerDown={(event) => { pointerStartedInside = event.target !== event.currentTarget; }}
           onClick={(event) => {
-            if (event.target === event.currentTarget) requestClose();
+            if (event.target === event.currentTarget && !pointerStartedInside) requestClose();
+            pointerStartedInside = false;
           }}
         >
           <div

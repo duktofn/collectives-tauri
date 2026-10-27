@@ -1,3 +1,4 @@
+import { Icon } from '../common/Icon';
 import { createEffect, createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { EditorState, Compartment, Transaction } from '@codemirror/state';
 import { completionStatus } from '@codemirror/autocomplete';
@@ -82,9 +83,9 @@ export function QuickNoteEditor(props: {
     <div class="quick-note-heading">
       <div class="quick-note-title-group"><h3 title={title()}>{title()}</h3><span class="quick-note-save-status" role="status" data-save-state={props.state.status}>{status()}</span></div>
       <div class="quick-note-actions">
-        <button type="button" class="btn btn-text" disabled={props.disabled} onClick={() => { setName(title()); setRenaming(true); }}>Rename</button>
+        <button type="button" class="btn btn-text" aria-label="Rename" title="Rename" disabled={props.disabled} onClick={() => { setName(title()); setRenaming(true); }}><Icon name="edit" size={14} /></button>
         <button type="button" class="btn btn-text" disabled={props.disabled} onClick={props.onSave}>Save now</button>
-        <button type="button" class="btn btn-text" disabled={props.disabled} onClick={props.onDelete}>Delete</button>
+        <button type="button" class="btn btn-text" disabled={props.disabled} aria-label="Delete" title="Delete" onClick={props.onDelete}><Icon name="trash" size={14} /></button>
       </div>
     </div>
     <Show when={renaming()}><form class="quick-note-rename" onSubmit={event => void rename(event)} onKeyDown={event => {
@@ -108,6 +109,6 @@ export function QuickNoteEditor(props: {
     <div class="quick-note-cm" ref={host} onKeyDown={event => {
       if (event.isComposing || event.key === 'Escape' && completionEscape) event.stopPropagation();
     }} />
-    <div class="quick-note-editor-footer">Markdown source · Changes save automatically</div>
+    <div class="quick-note-editor-footer">Drag bottom-right corner to resize</div>
   </div>;
 }

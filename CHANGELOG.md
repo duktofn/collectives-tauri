@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Open Quick Notes in a compact, resizable panel with quarter-width/half-height defaults and an on-demand note library.
 - Capture ideas in a global Quick Notes panel; every opening creates a focused blank note, with an existing-note list, automatic saving, derived titles and manual rename.
 - Review recovered Quick Note drafts and confirm permanent deletion; failed saves keep notes open when closing the panel or application.
 - Automatically close brackets and language-appropriate quotes in code files, wrap selections and remove empty pairs with Backspace.

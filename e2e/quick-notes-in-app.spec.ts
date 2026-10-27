@@ -50,6 +50,10 @@ async function open(page: Page) {
   const editor = dialog.getByRole('textbox', { name: 'Quick Note content' });
   await expect(editor).toBeFocused(); return { dialog, editor };
 }
+async function showLibrary(page: Page) {
+  const toggle = page.getByRole('button', { name: 'Show Quick Notes library' });
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+}
 const nativeNotes = (page: Page) => page.evaluate(key => JSON.parse(sessionStorage.getItem(key) ?? '[]') as Array<{ id: string; title: string | null; content: string; revision: number }>, storeKey);
 const source = (page: Page, selector = '.quick-note-cm .cm-content') => page.locator(selector).evaluate(element =>
   (element as unknown as { cmTile: { root: { view: import('@codemirror/view').EditorView } } }).cmTile.root.view.state.doc.toString());
@@ -72,7 +76,7 @@ for (const theme of ['dark', 'light']) test(`opening creates a focused blank Qui
   await expect(dialog).toHaveCount(0); await expect(page.getByRole('button', { name: 'Quick Notes', exact: true })).toBeFocused();
   const first = (await nativeNotes(page))[0].id;
   await open(page); await expect.poll(() => source(page)).toBe(''); expect((await nativeNotes(page))).toHaveLength(2);
-  await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click(); await expect.poll(() => source(page)).toBe('Changed body');
+  await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click(); await expect.poll(() => source(page)).toBe('Changed body');
 });
 test('Quick Notes work with no collection and preserve the main editor draft/selection/history', async ({ page }) => {
   await mount(page);
@@ -84,7 +88,7 @@ test('Quick Notes work with no collection and preserve the main editor draft/sel
   await main.focus(); await page.keyboard.press('Control+z'); await expect.poll(() => source(page, '.editor-workspace .cm-content')).toBe(mainText);
   await page.reload();
   await open(page); const first = (await nativeNotes(page)).find(note => note.content === 'Quick content')!;
-  await page.locator(`.quick-notes-note[data-note-id="${first.id}"]`).click(); await expect.poll(() => source(page)).toBe('Quick content');
+  await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first.id}"]`).click(); await expect.poll(() => source(page)).toBe('Quick content');
   const commands = await page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands);
   expect(commands).not.toContain('add_entry'); expect(commands).not.toContain('apply_collection_mutation_v2');
 });
@@ -116,7 +120,7 @@ test('failed save keeps the editor open and recovery text survives a reload', as
   await expect(page.getByRole('dialog', { name: 'Quick Notes', exact: true })).toBeVisible();
   await expect(page.locator('.quick-note-save-status')).toContainText('Save failed');
   await page.reload(); await open(page);
-  await page.getByRole('region', { name: 'Recovered Quick Notes' }).getByRole('button').first().click();
+  await showLibrary(page); await page.getByRole('region', { name: 'Recovered Quick Notes' }).getByRole('button').first().click();
   await expect.poll(() => source(page)).toBe('Unsaved recovery 🌱');
   await page.getByRole('button', { name: 'Save now', exact: true }).click();
   await expect.poll(async () => (await nativeNotes(page)).some(note => note.content === 'Unsaved recovery 🌱')).toBe(true);
@@ -129,7 +133,7 @@ test('keyboard dismissal, rapid switching and a compact panel remain usable', as
   await dialog.getByRole('button', { name: 'New Quick Note', exact: true }).click();
   await expect(dialog.getByRole('textbox', { name: 'Quick Note content' })).toBeFocused();
   await page.keyboard.insertText('Second rapid note');
-  await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click();
+  await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click();
   await expect.poll(() => source(page)).toBe('First rapid note');
   expect((await nativeNotes(page)).some(note => note.content === 'Second rapid note')).toBe(true);
   const bounds = await dialog.boundingBox(); expect(bounds!.width).toBeLessThan(820); expect(bounds!.height).toBeLessThan(650);
@@ -147,4 +151,35 @@ test('Escape closes a completion before dismissing the Quick Notes panel', async
   await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
   await expect(dialog).toBeVisible();
   await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0);
+});
+
+for (const theme of ['dark', 'light']) test(`compact default can grow and shrink by dragging in ${theme}`, async ({ page }) => {
+  await mount(page, theme); await page.setViewportSize({ width: 1280, height: 800 });
+  const { dialog, editor } = await open(page);
+  const initial = (await dialog.boundingBox())!;
+  expect(initial.width).toBeCloseTo(320, 0); expect(initial.height).toBeCloseTo(400, 0);
+  await expect(page.getByRole('complementary', { name: 'Quick Notes library' })).toHaveCount(0);
+  await page.keyboard.insertText('Small capture 🌱');
+  await page.screenshot({ path: `artifacts/task127/default-${theme}.png` });
+  const resize = async (dx: number, dy: number) => {
+    const before = (await dialog.boundingBox())!;
+    await page.mouse.move(before.x + before.width - 3, before.y + before.height - 3);
+    await page.mouse.down(); await page.mouse.move(before.x + before.width - 3 + dx, before.y + before.height - 3 + dy, { steps: 12 }); await page.mouse.up();
+    return (await dialog.boundingBox())!;
+  };
+  const large = await resize(200, 150);
+  expect(large.width).toBeGreaterThan(initial.width + 100); expect(large.height).toBeGreaterThan(initial.height + 70);
+  const small = await resize(-160, -100);
+  expect(small.width).toBeLessThan(large.width - 70); expect(small.height).toBeLessThan(large.height - 40);
+  expect(await source(page)).toBe('Small capture 🌱');
+  await page.screenshot({ path: `artifacts/task127/compact-${theme}.png` });
+  await showLibrary(page); await page.locator('.quick-notes-note').first().click(); await expect(editor).toBeFocused();
+  await page.setViewportSize({ width: 360, height: 520 });
+  const narrow = (await dialog.boundingBox())!;
+  expect(narrow.width).toBeLessThanOrEqual(328); expect(narrow.x).toBeGreaterThanOrEqual(0);
+  await expect(dialog.getByRole('button', { name: 'Close Quick Notes' })).toBeInViewport();
+  await page.mouse.click(5, 100); await expect(dialog).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page); const reopened = (await dialog.boundingBox())!;
+  expect(reopened.width).toBeCloseTo(320, 0); expect(reopened.height).toBeCloseTo(400, 0);
 });
