@@ -1,6 +1,6 @@
 # Codebase Context
 Last Updated: 2026-10-27
-Last Reviewed Commit: 6b4dec0
+Last Reviewed Commit: 29e6ded
 
 The editor and settings sections describe the current code-block and typography-control implementation. Source code takes precedence. Backend descriptions summarize existing boundaries; this session did not audit backend behavior.
 
