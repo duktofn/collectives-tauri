@@ -11,7 +11,6 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
   const id = createUniqueId();
   let editorRegion!: HTMLElement;
   const [libraryOpen, setLibraryOpen] = createSignal(false);
-  const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [state, setState] = createSignal(props.workspace.state());
   const [deleting, setDeleting] = createSignal<QuickNote>();
   const [discarding, setDiscarding] = createSignal<'active' | JournalEntry>();
@@ -39,19 +38,16 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
     }
     if (event.key !== 'Escape') return;
     event.preventDefault();
-    if (settingsOpen()) setSettingsOpen(false);
-    else if (libraryOpen()) setLibraryOpen(false);
+    if (libraryOpen()) setLibraryOpen(false);
     else close();
   }}>
     <header class="quick-notes-header"><div class="quick-notes-drag-title" onMouseDown={event => { if (event.button === 0) { event.preventDefault(); props.onDrag(); } }}><img src={appLogo} width="17" height="17" alt="" /><h2 id={`${id}-title`}>Quick Notes</h2><p id={`${id}-description`}>Global companion. Drag the title bar to move; resize the window edges.</p></div>
       <div class="quick-notes-header-actions">
-      <button type="button" class="btn btn-text" aria-label="Show Quick Notes library" aria-expanded={libraryOpen()} aria-controls={`${id}-library`} disabled={blocked()} onClick={() => { setSettingsOpen(false); setLibraryOpen(!libraryOpen()); }}><Icon name="list" size={15} /><span>Notes</span><Show when={state().recoveries.length}><span class="quick-notes-recovery-count">{state().recoveries.length}</span></Show></button>
+      <button type="button" class="btn btn-text" aria-label="Show Quick Notes library" aria-expanded={libraryOpen()} aria-controls={`${id}-library`} disabled={blocked()} onClick={() => { setLibraryOpen(!libraryOpen()); }}><Icon name="list" size={15} /><span>Notes</span><Show when={state().recoveries.length}><span class="quick-notes-recovery-count">{state().recoveries.length}</span></Show></button>
       <button type="button" class="btn btn-text" aria-label="New Quick Note" title="New Quick Note" disabled={blocked()} onClick={() => void pick(() => props.workspace.create())}><Icon name="plus" size={17} /></button>
-      <button type="button" class="btn btn-text" aria-label="Quick Notes settings" aria-expanded={settingsOpen()} onClick={() => { setLibraryOpen(false); setSettingsOpen(!settingsOpen()); }}><Icon name="settings" size={15} /></button>
       <button type="button" class="btn btn-text quick-notes-minimize" aria-label="Minimize Quick Notes" title="Minimize" onClick={props.onMinimize}><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 7h10" stroke="currentColor" /></svg></button>
       <button type="button" class="btn btn-text quick-notes-close" aria-label="Close Quick Notes" disabled={blocked()} onClick={close}><Icon name="close" size={18} /></button></div>
     </header>
-    <Show when={settingsOpen()}><div class="quick-notes-window-settings" role="region" aria-label="Quick Notes window settings">{props.settings}</div></Show>
     <Show when={props.windowError}><p class="quick-note-error" role="alert">{props.windowError}</p></Show>
     <Show when={state().error}><p class="quick-note-error quick-notes-global-error" role="alert">{state().error}</p></Show>
     <Show when={state().recoveryErrors.length}><div class="quick-note-error" role="alert">Some recovery data needs attention. Original data has been kept.<For each={state().recoveryErrors}>{message => <p>{message}</p>}</For></div></Show>
@@ -86,6 +82,7 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
         </Show>
       </main>
     </div>
+    <footer class="quick-notes-footer">{props.settings}</footer>
     <Show when={deleting()}>{note => <ModalLayer isOpen labelledBy={`${id}-delete`} onClose={() => setDeleting(undefined)} contentClass="quick-notes-confirm">
       <h2 id={`${id}-delete`}>Delete Quick Note permanently?</h2><p>“{quickNoteDisplayTitle(note().title, note().content)}” and its recovered drafts will be deleted. This cannot be undone.</p>
       <pre>{note().content}</pre><div><button class="btn btn-secondary" onClick={() => setDeleting(undefined)}>Cancel</button><button class="btn btn-danger" onClick={() => void confirmDelete()}>Delete permanently</button></div>
