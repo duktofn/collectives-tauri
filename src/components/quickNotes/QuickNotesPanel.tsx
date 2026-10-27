@@ -40,10 +40,9 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
     if (libraryOpen()) setLibraryOpen(false);
     else close();
   }}>
-    <header class="quick-notes-header"><div class="quick-notes-drag-title" aria-label="Move Quick Notes" onMouseDown={event => { if (event.button === 0) { event.preventDefault(); props.onDrag(); } }} />
+    <header class="quick-notes-header"><button type="button" class="btn btn-text quick-notes-new" aria-label="New Quick Note" title="New Quick Note" disabled={blocked()} onClick={() => void pick(() => props.workspace.create())}><Icon name="plus" size={17} /></button><div class="quick-notes-drag-title" aria-label="Move Quick Notes" onMouseDown={event => { if (event.button === 0) { event.preventDefault(); props.onDrag(); } }} />
       <div class="quick-notes-header-actions">
       <button type="button" class="btn btn-text" aria-label="Show Quick Notes library" title="Notes" aria-expanded={libraryOpen()} aria-controls={`${id}-library`} disabled={blocked()} onClick={() => { const opening = !libraryOpen(); setLibraryOpen(opening); if (opening) void props.workspace.refresh(); }}><Icon name="list" size={15} /><Show when={state().recoveries.length}><span class="quick-notes-recovery-count">{state().recoveries.length}</span></Show></button>
-      <button type="button" class="btn btn-text" aria-label="New Quick Note" title="New Quick Note" disabled={blocked()} onClick={() => void pick(() => props.workspace.create())}><Icon name="plus" size={17} /></button>
       <button type="button" class="btn btn-text quick-notes-close" aria-label="Close Quick Notes" title="Close" disabled={blocked()} onClick={close}><Icon name="close" size={18} /></button></div>
     </header>
     <Show when={props.windowError}><p class="quick-note-error" role="alert">{props.windowError}</p></Show>
@@ -51,7 +50,6 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
     <Show when={state().recoveryErrors.length}><div class="quick-note-error" role="alert">Some recovery data needs attention. Original data has been kept.<For each={state().recoveryErrors}>{message => <p>{message}</p>}</For></div></Show>
     <div class="quick-notes-layout">
       <Show when={libraryOpen()}><aside id={`${id}-library`} class="quick-notes-list" aria-label="Quick Notes library">
-        <div class="quick-notes-list-heading"><span>Your notes</span></div>
         <nav aria-label="Quick Notes"><For each={state().notes}>{note => <button type="button" class="quick-notes-note" data-note-id={note.id}
           aria-current={state().active?.note.id === note.id ? 'true' : undefined} disabled={blocked()}
           onClick={() => void pick(() => props.workspace.select(note.id))}>
@@ -65,7 +63,7 @@ export function QuickNotesPanel(props: { workspace: QuickNotesWorkspace; onClose
           </button>}</For>
         </section></Show>
       </aside></Show>
-      <main ref={editorRegion} class="quick-notes-content" aria-label="Quick Note editor">
+      <main ref={editorRegion} class="quick-notes-content" classList={{ "is-library-open": libraryOpen() }} inert={libraryOpen()} aria-hidden={libraryOpen() ? true : undefined} aria-label="Quick Note editor">
         <Show when={state().active ? state().activeKey : 0} keyed fallback={<Show when={state().orphan} fallback={<div class="quick-notes-empty"><Icon name="edit" size={28} /><h3>Keep a thought close</h3><p>Create a note or open one from your list. You can come back to it from any collection.</p></div>}>
           {entry => <section class="quick-notes-orphan"><h3>Recovered draft</h3><p>The original saved note is missing. Your recovered text has been kept.</p>
             <textarea aria-label="Recovered Quick Note text" readOnly value={entry().draft.content} />

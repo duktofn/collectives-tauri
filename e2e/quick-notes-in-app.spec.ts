@@ -80,7 +80,7 @@ for (const theme of ['dark', 'light']) test(`opening creates a focused blank Qui
   await dialog.getByRole('textbox', { name: 'Quick Note title' }).fill('');
   await dialog.getByRole('textbox', { name: 'Quick Note title' }).press('Enter');
   await expect(dialog.getByRole('heading', { level: 3, name: 'Changed body', exact: true })).toBeVisible();
-  await page.screenshot({ path: `artifacts/task132/quick-notes-${theme}.png` });
+  await page.screenshot({ path: `artifacts/task133/quick-notes-${theme}.png` });
   await dialog.getByRole('button', { name: 'Close Quick Notes' }).click();
   await expect(dialog).toHaveCount(0);
   const first = (await nativeNotes(page))[0].id;
@@ -176,7 +176,35 @@ for (const theme of ['dark', 'light']) test(`companion fills its own native surf
     return { background: header.backgroundColor, headerBorder: header.borderBottomWidth, footerBorder: footer.borderTopWidth };
   });
   expect(surfaces).toEqual({ background: 'rgba(0, 0, 0, 0)', headerBorder: '0px', footerBorder: '0px' });
+  const plus = dialog.getByRole('button', { name: 'New Quick Note', exact: true });
+  expect((await plus.boundingBox())!.x).toBeLessThan(20);
+  expect(await plus.evaluate(element => getComputedStyle(element).cursor)).toBe('pointer');
+  expect(await dialog.locator('.quick-notes-drag-title').evaluate(element => getComputedStyle(element).cursor)).toBe('grab');
+  expect(await editor.evaluate(element => getComputedStyle(element).cursor)).toBe('text');
   await page.keyboard.insertText('Companion capture 🌱');
+  const caret = dialog.locator('.cm-cursor').first(); await caret.waitFor({ state: 'attached' });
+  const caretStyle = await caret.evaluate(element => {
+    const probe = document.createElement('span'); probe.style.color = 'var(--color-text-primary)'; element.parentElement!.append(probe);
+    const result = { color: getComputedStyle(element).borderLeftColor, expected: getComputedStyle(probe).color, width: parseFloat(getComputedStyle(element).borderLeftWidth) };
+    probe.remove(); return result;
+  });
+  expect(caretStyle.color).toBe(caretStyle.expected); expect(caretStyle.width).toBeGreaterThan(0);
+  await expect(dialog.locator('.quick-note-save-status')).toHaveText('Saved');
+  await page.evaluate(key => {
+    const notes = JSON.parse(sessionStorage.getItem(key)!);
+    const earlier = Array.from({ length: 7 }, (_, index) => ({ id: crypto.randomUUID(), title: null, content: `Quick thought ${index + 1}`, revision: 1, updatedAt: Date.now() - 5000 - index, writeId: crypto.randomUUID() }));
+    sessionStorage.setItem(key, JSON.stringify([...notes, ...earlier]));
+  }, storeKey);
+  await showLibrary(page);
+  const library = page.getByRole('complementary', { name: 'Quick Notes library' });
+  await expect(library.locator('.quick-notes-note')).toHaveCount(8);
+  const libraryBounds = (await library.boundingBox())!;
+  expect(libraryBounds.width).toBeGreaterThan(290); expect(libraryBounds.x).toBeLessThan(3);
+  expect(await library.evaluate(element => getComputedStyle(element).boxShadow)).toBe('none');
+  expect(await library.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(await dialog.evaluate(element => getComputedStyle(element).backgroundColor));
+  await expect(editor).not.toBeVisible();
+  await page.screenshot({ path: `artifacts/task133/library-${theme}.png` });
+  await library.locator('.quick-notes-note').first().click(); await expect(editor).toBeFocused();
   await dialog.locator('.quick-notes-drag-title').hover();
   await page.mouse.down(); await page.mouse.up();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands)).toContain('plugin:window|start_dragging');
@@ -186,7 +214,7 @@ for (const theme of ['dark', 'light']) test(`companion fills its own native surf
   const pinBounds = (await pin.locator('..').boundingBox())!;
   expect(pinBounds.y).toBeGreaterThan(350); expect(pinBounds.x + pinBounds.width).toBeGreaterThan(290);
   await pin.check(); await expect.poll(() => page.evaluate(() => sessionStorage.getItem('qn-topmost'))).toBe('true');
-  await page.screenshot({ path: `artifacts/task132/companion-${theme}.png` });
+  await page.screenshot({ path: `artifacts/task133/companion-${theme}.png` });
   await dialog.getByRole('button', { name: 'Close Quick Notes' }).click(); await expect(dialog).toHaveCount(0);
   await open(page);
   await expect(page.getByRole('checkbox', { name: 'Always on top' })).toBeChecked();

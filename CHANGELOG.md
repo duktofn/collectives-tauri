@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Place New Quick Note at the top left and show the note library as one seamless full-width surface, with clear text and pointer cursors in both themes.
 - Give Quick Notes one continuous surface with fewer controls, automatic saving and a bottom-left Delete action beside subtle save status.
 - Open Quick Notes in a compact, independent companion window with a minimal draggable top area, native resizing, remembered position and an Always on top control always visible at the bottom right.
 - Capture ideas in global Quick Notes; each new companion opening creates a focused blank note, with an existing-note list, automatic saving, derived titles and direct title editing by clicking the name.
