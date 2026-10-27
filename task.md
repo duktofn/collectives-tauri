@@ -142,7 +142,7 @@
 | TASK-125 | [Plan TASK-019: Quick Notes list and in-app editing](tasks/archive/TASK-125.md) | Done | 2026-10-27 |
 | TASK-126 | [Improve slash suggestion appearance and partial template discovery](tasks/archive/TASK-126.md) | Done | 2026-10-27 |
 
-| TASK-127 | Compact resizable Quick Notes | Done | 2026-10-27 |
+| TASK-127 | [Compact resizable Quick Notes](tasks/archive/TASK-127.md) | Done | 2026-10-27 |
 
 ## Active
 
@@ -150,6 +150,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-127: `efc48a1` (2026-10-27), compact resizable Quick Notes with on-demand library; Windows unit/browser/type/lint/build checks passed.
 
 - TASK-126: `2b3bfb3` (2026-10-27), themed slash popup and partial template discovery; 418 unit and 16 focused browser tests passed.
 
@@ -288,32 +290,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 
 
 
-## TASK-127 — Compact resizable Quick Notes
-**State:** Done
-**Current Step:** Complete — verified; implementation commit pending.
-### Description
-Use approximately one-quarter available width and half height for Quick Notes, with user resizing. The existing in-app panel is implemented here; record the same native work-area sizing requirement for the future companion (plan TASK-021), which does not exist yet.
-### Scope
-- src/components/quickNotes/QuickNotesPanel.tsx, QuickNoteEditor.tsx, QuickNotes.css
-- src/components/common/ModalLayer.tsx: supporting backdrop drag-origin guard required by real resize test.
-- e2e/quick-notes-in-app.spec.ts; task/archive, decisions.md, codebase.md, CHANGELOG.md.
-### Related
-- decisions.md → DEC-024.
-### Requirements
-- [x] Compact quarter-width/half-height defaults, bounded to fit small viewports; grow/shrink by dragging.
-- [x] Fresh-note focus, note list/recovery/delete/rename remain reachable at compact size.
-- [x] Record future companion default of quarter monitor work-area width and half height, with native resize.
-### Steps
-- [x] Implement compact layout/resizing → verify real browser geometry and pointer resize.
-- [x] Run focused Quick Notes regressions/type/lint/build, visually inspect dark/light → commit.
-### Handoff
-- Base 0cb04e8; preserve unrelated .vscode/extensions.json. Paused TASK-014/022/086 stay paused.
-- Next: commit verified source, record hash and archive task.
-### Verification
-Windows TypeScript 5.6.3 / Node 24.20.0: typecheck, zero-warning lint and production build pass (existing bundle-size warning). Full unit suite 63 files / 418 tests passed. Browser checks: 27 existing template/Quick Notes/workspace cases passed; two new dark/light pointer-resize cases passed after correcting test backdrop coordinates and restoring desktop viewport before launcher reopen. Default discovery lists all 10 Quick Notes cases. Real drag grows/shrinks, retains text, avoids accidental backdrop dismissal, supports ordinary backdrop close, fits 360×520 and resets to 320×400 at 1280×800 on reopen. Dark/light default/resized screenshots visually reviewed under artifacts/task127. No native companion, Rust changes, hosted CI or other-platform result claimed.
-### Log
-- 2026-10-27 — Created from user compact/resizable sizing request; future companion sizing recorded without expanding into plan TASK-021 implementation.
-
-- 2026-10-27 — Pointer resize reproduced unintended backdrop dismissal after release outside the old bounds; extend ModalLayer scope to require a backdrop-origin click for dismissal, preserving ordinary clicks.
-
-- 2026-10-27 — Compact defaults, corner resizing, on-demand library and backdrop drag safety verified. Future companion sizing recorded in DEC-024.
