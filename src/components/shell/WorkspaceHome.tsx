@@ -44,7 +44,7 @@ export function WorkspaceHome(props: WorkspaceHomeProps) {
             <Icon name="folder" size={16} />
             Notes in this collection
           </h2>
-          <For each={props.notes.slice(0, 5)}>
+          <div class="workspace-home-note-list"><For each={props.notes.slice(0, 5)}>
             {(note) => (
               <button
                 type="button"
@@ -53,14 +53,14 @@ export function WorkspaceHome(props: WorkspaceHomeProps) {
                 onClick={() => void props.onOpen(note)}
               >
                 <FileTypeIcon path={note.path} size={18} />
-                <span>
+                <span class="workspace-home-note-copy">
                   <strong>{note.displayName}</strong>
                   <small>{note.path}</small>
                 </span>
                 <Icon name="chevron-right" size={16} />
               </button>
             )}
-          </For>
+          </For></div>
         </div>
       </Show>
       <p class="workspace-home-tip">

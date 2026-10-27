@@ -210,6 +210,39 @@ test('collection overview opens a note without recent or pinned features', async
   await expect(page.locator('.editor-file-name')).toHaveText('Research and references');
 });
 
+for (const theme of ['dark', 'light']) for (const width of [1280, 820]) {
+  test(`collection overview keeps icons beside long filenames in ${theme} at ${width}px`, async ({ page }) => {
+    const longName = 'A very long document title that should stay on one line without pushing the file icon away from its text.md';
+    await installWorkspaceMock(page, theme, false, true, undefined, undefined, {
+      'AGENTS.md': '# Instructions', 'codebase.md': '# Codebase',
+      'decisions.md': '# Decisions', [longName]: '# Long title', 'changelog.md': '# Changelog',
+    });
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto('/e2e/workspace.html');
+    const rows = page.locator('.workspace-home-note');
+    await expect(rows).toHaveCount(5);
+    for (const row of await rows.all()) {
+      const bounds = (await row.boundingBox())!;
+      const icon = (await row.locator('.file-type-icon').boundingBox())!;
+      const copy = (await row.locator('.workspace-home-note-copy').boundingBox())!;
+      const arrow = (await row.locator('svg').boundingBox())!;
+      expect(icon.width).toBeCloseTo(18, 0);
+      expect(copy.x - icon.x - icon.width).toBeGreaterThanOrEqual(8);
+      expect(copy.x - icon.x - icon.width).toBeLessThanOrEqual(16);
+      expect(copy.x - bounds.x).toBeLessThan(55);
+      expect(bounds.x + bounds.width - arrow.x - arrow.width).toBeLessThan(20);
+      expect(bounds.height).toBeLessThanOrEqual(76);
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+    }
+    const longRow = rows.filter({ hasText: longName.replace(/\.md$/, '') });
+    await expect(longRow).toHaveCount(1);
+    expect(await longRow.locator('strong').evaluate(element => getComputedStyle(element).textOverflow)).toBe('ellipsis');
+    await page.screenshot({ path: `artifacts/task130/overview-${theme}-${width}.png` });
+    await rows.nth(1).focus(); await page.keyboard.press('Enter');
+    await expect(page.locator('.editor-file-name')).toContainText('codebase');
+  });
+}
+
 test('collection can be renamed in the picker with validation', async ({ page }) => {
   await installWorkspaceMock(page);
   await page.goto('/e2e/workspace.html');

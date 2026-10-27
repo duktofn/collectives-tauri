@@ -552,9 +552,9 @@
 }
 
 .workspace-home {
-  width: min(100%, 760px);
+  width: min(100%, 680px);
   margin: auto;
-  padding: 24px 8px;
+  padding: 24px 12px;
 }
 .workspace-eyebrow {
   display: block;
@@ -563,9 +563,9 @@
   color: var(--ds-accent);
 }
 .workspace-home-heading h1 {
-  margin: 12px 0;
-  font-size: clamp(24px, 3vw, 32px);
-  font-weight: 650;
+  margin: 8px 0 10px;
+  font-size: clamp(24px, 3vw, 30px);
+  font-weight: 600;
   letter-spacing: -0.6px;
   overflow-wrap: anywhere;
 }
@@ -577,7 +577,7 @@
 .workspace-home-actions {
   display: flex;
   gap: 12px;
-  margin: 24px 0 32px;
+  margin: 20px 0 28px;
   flex-wrap: wrap;
 }
 .workspace-home-actions .btn {
@@ -593,12 +593,20 @@
   font-size: 13px;
   font-weight: 550;
 }
+.workspace-home-note-list {
+  overflow: hidden;
+  border: 1px solid var(--ds-border);
+  border-radius: 10px;
+  background: var(--ds-surface);
+}
 .workspace-home-note {
   width: 100%;
-  display: flex;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 16px;
   align-items: center;
-  gap: 14px;
-  padding: 14px 12px;
+  gap: 12px;
+  min-height: 64px;
+  padding: 12px 14px;
   border: 0;
   border-bottom: 1px solid var(--ds-border);
   background: transparent;
@@ -608,11 +616,11 @@
 }
 .workspace-home-note:hover {
   background: var(--ds-surface-hover);
-  border-radius: 6px;
 }
-.workspace-home-note > span {
+.workspace-home-note:last-child { border-bottom: 0; }
+.workspace-home-note:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ds-accent); }
+.workspace-home-note-copy {
   display: flex;
-  flex: 1;
   flex-direction: column;
   min-width: 0;
   gap: 4px;
@@ -620,7 +628,7 @@
 .workspace-home-note strong {
   color: var(--ds-text-primary);
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 550;
 }
 .workspace-home-note small {
   font-size: 12px;
