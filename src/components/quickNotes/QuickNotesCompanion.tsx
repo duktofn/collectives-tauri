@@ -68,7 +68,6 @@ export function QuickNotesCompanion() {
   };
   return <QuickNotesPanel workspace={workspace} onClose={() => void close()}
     onDrag={() => { void nativeWindow.startDragging().catch(cause => setError(String(cause))); }}
-    onMinimize={() => { void nativeWindow.minimize().catch(cause => setError(String(cause))); }}
     settings={<label class="quick-notes-pin-setting"><input type="checkbox" checked={topmost()} disabled={pending()} onChange={event => void changeTopmost(event.currentTarget.checked)} />Always on top</label>}
     windowError={error()} />;
 }

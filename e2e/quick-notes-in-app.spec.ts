@@ -74,11 +74,13 @@ for (const theme of ['dark', 'light']) test(`opening creates a focused blank Qui
   await page.getByRole('textbox', { name: 'Quick Note title' }).press('Enter');
   await expect(dialog.getByRole('heading', { level: 3, name: 'Manual title', exact: true })).toBeVisible();
   await editor.focus(); await page.keyboard.press('Control+a'); await page.keyboard.insertText('Changed body');
-  await dialog.getByRole('button', { name: 'Save now', exact: true }).click();
+  await editor.focus(); await page.keyboard.press('Control+s');
   await expect.poll(async () => (await nativeNotes(page))[0].title).toBe('Manual title');
-  await dialog.getByRole('button', { name: 'Use first line as title' }).click();
+  await dialog.getByRole('heading', { level: 3 }).getByRole('button').click();
+  await dialog.getByRole('textbox', { name: 'Quick Note title' }).fill('');
+  await dialog.getByRole('textbox', { name: 'Quick Note title' }).press('Enter');
   await expect(dialog.getByRole('heading', { level: 3, name: 'Changed body', exact: true })).toBeVisible();
-  await page.screenshot({ path: `artifacts/task129/quick-notes-${theme}.png` });
+  await page.screenshot({ path: `artifacts/task132/quick-notes-${theme}.png` });
   await dialog.getByRole('button', { name: 'Close Quick Notes' }).click();
   await expect(dialog).toHaveCount(0);
   const first = (await nativeNotes(page))[0].id;
@@ -125,7 +127,7 @@ test('failed save keeps the editor open and recovery text survives a reload', as
   await open(page);
   await showLibrary(page); await page.getByRole('region', { name: 'Recovered Quick Notes' }).getByRole('button').first().click();
   await expect.poll(() => source(page)).toBe('Unsaved recovery 🌱');
-  await page.getByRole('button', { name: 'Save now', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Quick Note content' }).focus(); await page.keyboard.press('Control+s');
   await expect.poll(async () => (await nativeNotes(page)).some(note => note.content === 'Unsaved recovery 🌱')).toBe(true);
 });
 
@@ -161,8 +163,21 @@ for (const theme of ['dark', 'light']) test(`companion fills its own native surf
   const { dialog, editor } = await open(page);
   const bounds = (await dialog.boundingBox())!;
   expect(bounds.width).toBeCloseTo(320, 0); expect(bounds.height).toBeCloseTo(400, 0);
+  await expect(dialog.locator('.quick-notes-header img')).toHaveCount(0);
+  await expect(dialog.getByRole('heading', { name: 'Quick Notes', exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Save now', exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Minimize Quick Notes' })).toHaveCount(0);
+  await expect(dialog.locator('.quick-notes-header button')).toHaveCount(3);
+  const deleteBounds = (await dialog.getByRole('button', { name: 'Delete', exact: true }).boundingBox())!;
+  expect(deleteBounds.x).toBeLessThan(25); expect(deleteBounds.y).toBeGreaterThan(350);
+  const surfaces = await dialog.evaluate(element => {
+    const header = getComputedStyle(element.querySelector('.quick-notes-header')!);
+    const footer = getComputedStyle(element.querySelector('.quick-notes-footer')!);
+    return { background: header.backgroundColor, headerBorder: header.borderBottomWidth, footerBorder: footer.borderTopWidth };
+  });
+  expect(surfaces).toEqual({ background: 'rgba(0, 0, 0, 0)', headerBorder: '0px', footerBorder: '0px' });
   await page.keyboard.insertText('Companion capture 🌱');
-  await dialog.getByRole('heading', { level: 2, name: 'Quick Notes' }).hover();
+  await dialog.locator('.quick-notes-drag-title').hover();
   await page.mouse.down(); await page.mouse.up();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands)).toContain('plugin:window|start_dragging');
   const pin = page.getByRole('checkbox', { name: 'Always on top' });
@@ -171,7 +186,7 @@ for (const theme of ['dark', 'light']) test(`companion fills its own native surf
   const pinBounds = (await pin.locator('..').boundingBox())!;
   expect(pinBounds.y).toBeGreaterThan(350); expect(pinBounds.x + pinBounds.width).toBeGreaterThan(290);
   await pin.check(); await expect.poll(() => page.evaluate(() => sessionStorage.getItem('qn-topmost'))).toBe('true');
-  await page.screenshot({ path: `artifacts/task129/companion-${theme}.png` });
+  await page.screenshot({ path: `artifacts/task132/companion-${theme}.png` });
   await dialog.getByRole('button', { name: 'Close Quick Notes' }).click(); await expect(dialog).toHaveCount(0);
   await open(page);
   await expect(page.getByRole('checkbox', { name: 'Always on top' })).toBeChecked();
@@ -190,7 +205,7 @@ test('failed native pin change rolls the checkbox back without persisting a new 
 
 test('inline title Escape cancels, blur saves once and an empty name restores the derived title', async ({ page }) => {
   await mount(page); const { dialog, editor } = await open(page);
-  await page.keyboard.insertText('Derived title'); await dialog.getByRole('button', { name: 'Save now', exact: true }).click();
+  await page.keyboard.insertText('Derived title');
   await expect(dialog.locator('.quick-note-save-status')).toContainText('Saved');
   const titleButton = () => dialog.getByRole('heading', { level: 3 }).getByRole('button');
   await titleButton().focus(); await page.keyboard.press('Enter');

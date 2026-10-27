@@ -10,7 +10,8 @@
 - None yet.
 
 ### Feature changes
-- Open Quick Notes in a compact, independent companion window with a custom movable titlebar, native resizing, remembered position and an Always on top control always visible at the bottom right.
+- Give Quick Notes one continuous surface with fewer controls, automatic saving and a bottom-left Delete action beside subtle save status.
+- Open Quick Notes in a compact, independent companion window with a minimal draggable top area, native resizing, remembered position and an Always on top control always visible at the bottom right.
 - Capture ideas in global Quick Notes; each new companion opening creates a focused blank note, with an existing-note list, automatic saving, derived titles and direct title editing by clicking the name.
 - Review recovered Quick Note drafts and confirm permanent deletion; failed saves keep the companion open when closing it.
 - Automatically close brackets and language-appropriate quotes in code files, wrap selections and remove empty pairs with Backspace.
