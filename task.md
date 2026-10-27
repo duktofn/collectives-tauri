@@ -146,7 +146,7 @@
 
 | TASK-128 | [Always use a movable Quick Notes companion with pin setting](tasks/archive/TASK-128.md) | Done | 2026-10-27 |
 
-| TASK-129 | Direct Quick Note title editing and visible bottom pin control | Done | 2026-10-27 |
+| TASK-129 | [Direct Quick Note title editing and visible bottom pin control](tasks/archive/TASK-129.md) | Done | 2026-10-27 |
 
 ## Active
 
@@ -154,6 +154,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-129: `78d8a55` (2026-10-27), click-to-edit note title and always-visible bottom-right pin; 12 browser cases and type/lint/build pass.
 
 - TASK-128: `6b4dec0` (2026-10-27), native Quick Notes companion with custom movable bar, pin setting and remembered position; Windows native/30 browser/418 unit checks passed.
 
@@ -298,24 +300,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 
 
 
-## TASK-129 — Direct Quick Note title editing and visible bottom pin control
-**State:** Done
-**Current Step:** Complete — UI verified; commit pending.
-### Scope
-- src/components/quickNotes/QuickNoteEditor.tsx, QuickNotesPanel.tsx, QuickNotes.css
-- e2e/quick-notes-in-app.spec.ts; task/archive, CHANGELOG.md, codebase.md.
-### Requirements
-- [x] Clicking the displayed title edits it in place; Enter/blur save, Escape cancels without closing companion.
-- [x] Always on top remains visible at bottom right; remove settings popup/button.
-- [x] Existing persistence/failure/keyboard behavior passes. Global shortcut question answered: not implemented.
-### Steps
-- [x] Implement UI → focused browser checks/screenshots.
-- [x] Type/lint/build and focused regressions → commit and archive.
-### Handoff
-- Base 17a4850. Preserve unrelated .vscode/extensions.json; next edit compact title/footer and focused specs.
-### Verification
-Windows TypeScript 5.6.3 / Node 24.20.0: typecheck, zero-warning lint and production frontend build pass. All 12 Quick Notes browser cases pass, including Enter/blur save, one native rename write, Escape cancel, composition Escape containment, empty title fallback, visible bottom-right pin geometry, persistence and failed-pin rollback. The inline-title case was rerun after composition handling. Dark/light screenshots visually reviewed under artifacts/task129. No native gateway, capability or Rust change; existing large-chunk build warning remains. Global shortcut is not implemented.
-### Log
-- 2026-10-27 — Started from explicit UI refinements; global shortcut is a status question, not a request to implement it.
-
-- 2026-10-27 — Implemented click-to-edit title and persistent visible footer pin; verified focused browser workflows/screenshots. No global shortcut added in this UI task.
