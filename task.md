@@ -140,7 +140,7 @@
 | TASK-123 | [Show recognizable file-type icons across file navigation](tasks/archive/TASK-123.md) | Done | 2026-10-26 |
 | TASK-124 | [Automatically close brackets and quotes in code files](tasks/archive/TASK-124.md) | Done | 2026-10-27 |
 | TASK-125 | [Plan TASK-019: Quick Notes list and in-app editing](tasks/archive/TASK-125.md) | Done | 2026-10-27 |
-| TASK-126 | Improve slash suggestion appearance and partial template discovery | Done | 2026-10-27 |
+| TASK-126 | [Improve slash suggestion appearance and partial template discovery](tasks/archive/TASK-126.md) | Done | 2026-10-27 |
 
 ## Active
 
@@ -148,6 +148,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-126: `2b3bfb3` (2026-10-27), themed slash popup and partial template discovery; 418 unit and 16 focused browser tests passed.
 
 - TASK-125: `f3f7927` (2026-10-27), global focused Quick Notes UI; 19 browser checks and native restart/fault/close/recovery checks passed.
 
@@ -283,28 +285,3 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
 
 
-## TASK-126 — Improve slash suggestion appearance and partial template discovery
-**State:** Done
-**Current Step:** Complete — scoped verification passed; commit pending.
-### Description
-Match the completion popup to the app theme, improve contrast/spacing and remove cluttered italic details. Partial /tem… namespace input should offer templates immediately, alongside direct saved-name prefixes; preserve keyboard acceptance and current chart/template behavior.
-### Scope
-- Slash completion query/options, completion appearance and focused dark/light/browser tests; task/changelog records.
-### Requirements
-- [x] Screenshot-reported dark/white mismatch, faint text and italic detail clutter are resolved in both themes.
-- [x] Bare slash, partial namespace and partial saved names show suggestions without waiting for a complete command.
-### Steps
-- [x] Reproduce and implement → verify: actual popup screenshots and prefix tests.
-- [x] Verify and commit → verify: focused browser/type/lint checks and task hash.
-### Handoff
-- Base: f3f7927. TASK-125 complete/committed; implement prefix matching and shared completion appearance.
-### Verification
-Windows: full frontend 418/418 tests (63 files); focused template tests 26/26. Typecheck, zero-warning lint and production build pass. Default browser discovery includes 8 custom-template cases; 16/16 custom-template + Quick Notes browser cases pass. Four dark/light × Markdown/code popup cases verify partial prefixes, computed theme colors, normal detail type, readable font/row spacing and keyboard chart acceptance. Screenshots visually reviewed at artifacts/task126/slash-*.png; existing large-bundle warning and seven baseline heading browser failures remain outside scope. No Rust change in this task.
-### Log
-- 2026-10-27 — Created from screenshot feedback and partial-template discovery report; queued after task 019 by explicit user instruction.
-
-- 2026-10-27 — User clarified task-019 opening behavior: each closed→open panel transition creates a new blank durable note and focuses its editor; existing notes remain in the list. Screenshot/prefix fixes remain queued as TASK-126 after task 019.
-
-- 2026-10-27 — TASK-125 committed as f3f7927; started TASK-126, covering shared completion CSS/registration and existing template unit/browser specs.
-
-- 2026-10-27 — Implemented prefix discovery and shared themed popup; corrected style specificity after screenshot review. Confirmed font/row spacing and all scoped tests; ready for focused commit.
