@@ -139,8 +139,8 @@
 | TASK-122 | [Share slash commands and named templates with code files](tasks/archive/TASK-122.md) | Done | 2026-10-26 |
 | TASK-123 | [Show recognizable file-type icons across file navigation](tasks/archive/TASK-123.md) | Done | 2026-10-26 |
 | TASK-124 | [Automatically close brackets and quotes in code files](tasks/archive/TASK-124.md) | Done | 2026-10-27 |
-| TASK-125 | Plan TASK-019: Quick Notes list and in-app editing | Done | 2026-10-27 |
-| TASK-126 | Improve slash suggestion appearance and partial template discovery | Not Started | 2026-10-27 |
+| TASK-125 | [Plan TASK-019: Quick Notes list and in-app editing](tasks/archive/TASK-125.md) | Done | 2026-10-27 |
+| TASK-126 | Improve slash suggestion appearance and partial template discovery | Done | 2026-10-27 |
 
 ## Active
 
@@ -148,6 +148,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-125: `f3f7927` (2026-10-27), global focused Quick Notes UI; 19 browser checks and native restart/fault/close/recovery checks passed.
 
 - TASK-124: `03e4bb1` (2026-10-27), native CodeMirror bracket/quote pairing for code files; 399 unit tests and focused browser checks passed.
 
@@ -281,52 +283,28 @@ Close the old rebuild plan’s unfinished proposals in preparation for a major r
 - 2026-10-19 — Commit `06a3cfc` records the cancellation and review updates.
 
 
-## TASK-125 — Plan TASK-019: Quick Notes list and in-app editing
-**State:** Done
-**Current Step:** Complete — verified on Windows; commit pending.
-### Description
-Expose the task-018 persistence/recovery foundation as a global Quick Notes panel with create/list/open/edit, derived/manual titles, visible save safety and confirmed revision-checked deletion. Preserve the main document editor and collection independence.
-### Scope
-- Plan TASK-019 App/header, QuickNotes application/recovery, repository and new panel/editor/CSS/browser files.
-- Necessary supporting changes: QuickNoteSummary displayTitle in the typed IPC client; frontend/native tests; current AppLifecycleWorkflow close barrier hook so a newly editable Quick Note cannot be dropped by the existing window close path; default browser test discovery.
-- Task/context/decision records, English Unreleased changelog, docs/rebuild and isolated artifacts/task125 evidence.
-### Requirements
-- [x] Every panel opening creates a fresh blank note and focuses the editor immediately; global list/create/read/edit independent from collections; first nonempty line or Untitled, with persistent manual title override.
-- [x] Immediate journal/debounced native save, safe switching/closing, recovery/conflict review and explicit unsafe/error state.
-- [x] Delete only after confirmation/current revision, with matching journal cleanup after committed deletion and no recovery resurrection.
-- [x] Main editor content/selection/history remain intact; keyboard/accessible UI and Windows/browser/native acceptance pass.
-### Steps
-- [x] Step 1 — Controller, titles and standalone source editor → verify: focused unit/native tests and typecheck.
-- [x] Step 2 — Wire panel/header/current close barrier and recovery/deletion UI → verify: real browser workflows and failure cases.
-- [x] Step 3 — Native restart/audit, required Windows gates and commit → verify: scoped evidence and recorded commit hash.
-### Handoff
-- Branch: codex/phase-b-08-11; next: commit this verified scope, then TASK-126.
-- Blockers: none. User explicitly requested completing task 019 before TASK-126.
-### Verification
-Windows Rust 1.99.0 x86_64-pc-windows-msvc: Cargo all-targets, Clippy warnings denied, Quick Notes storage 10/10. Frontend 412/412, typecheck/lint/contracts/build pass. Browser 19/19 (8 Quick Notes + 11 workspace), default discovery 8/8. Native isolated UI/restart/SQLite-fault window-close veto/retry and pre-debounce crash recovery (123ms) pass. See docs/rebuild/quick-notes-ui-audit-2026-10-27.md. Existing seven heading browser failures remain outside scope; no hosted CI/other platform claims.
-### Log
-- 2026-10-27 — Started at user request. Preserve paused 014/022/086; previously established heading browser limitations remain outside scope.
-
-- 2026-10-27 — Completed UI, journal/review/delete safety, main-editor isolation and native close integration; all scoped Windows checks passed. Tab focus containment and completion Escape verified.
-
 ## TASK-126 — Improve slash suggestion appearance and partial template discovery
-**State:** Not Started
-**Current Step:** Step 1 — Reproduce after TASK-125 commits.
+**State:** Done
+**Current Step:** Complete — scoped verification passed; commit pending.
 ### Description
 Match the completion popup to the app theme, improve contrast/spacing and remove cluttered italic details. Partial /tem… namespace input should offer templates immediately, alongside direct saved-name prefixes; preserve keyboard acceptance and current chart/template behavior.
 ### Scope
 - Slash completion query/options, completion appearance and focused dark/light/browser tests; task/changelog records.
 ### Requirements
-- [ ] Screenshot-reported dark/white mismatch, faint text and italic detail clutter are resolved in both themes.
-- [ ] Bare slash, partial namespace and partial saved names show suggestions without waiting for a complete command.
+- [x] Screenshot-reported dark/white mismatch, faint text and italic detail clutter are resolved in both themes.
+- [x] Bare slash, partial namespace and partial saved names show suggestions without waiting for a complete command.
 ### Steps
-- [ ] Reproduce and implement → verify: actual popup screenshots and prefix tests.
-- [ ] Verify and commit → verify: focused browser/type/lint checks and task hash.
+- [x] Reproduce and implement → verify: actual popup screenshots and prefix tests.
+- [x] Verify and commit → verify: focused browser/type/lint checks and task hash.
 ### Handoff
-- Next: complete and commit TASK-125 first, as the user requested.
+- Base: f3f7927. TASK-125 complete/committed; implement prefix matching and shared completion appearance.
 ### Verification
-Not yet verified.
+Windows: full frontend 418/418 tests (63 files); focused template tests 26/26. Typecheck, zero-warning lint and production build pass. Default browser discovery includes 8 custom-template cases; 16/16 custom-template + Quick Notes browser cases pass. Four dark/light × Markdown/code popup cases verify partial prefixes, computed theme colors, normal detail type, readable font/row spacing and keyboard chart acceptance. Screenshots visually reviewed at artifacts/task126/slash-*.png; existing large-bundle warning and seven baseline heading browser failures remain outside scope. No Rust change in this task.
 ### Log
 - 2026-10-27 — Created from screenshot feedback and partial-template discovery report; queued after task 019 by explicit user instruction.
 
 - 2026-10-27 — User clarified task-019 opening behavior: each closed→open panel transition creates a new blank durable note and focuses its editor; existing notes remain in the list. Screenshot/prefix fixes remain queued as TASK-126 after task 019.
+
+- 2026-10-27 — TASK-125 committed as f3f7927; started TASK-126, covering shared completion CSS/registration and existing template unit/browser specs.
+
+- 2026-10-27 — Implemented prefix discovery and shared themed popup; corrected style specificity after screenshot review. Confirmed font/row spacing and all scoped tests; ready for focused commit.

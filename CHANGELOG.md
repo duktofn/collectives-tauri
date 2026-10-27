@@ -28,6 +28,7 @@
 - Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
 
 ### Bug fixes
+- Match slash suggestions to light and dark themes with readable labels and descriptions; show saved templates while typing `/t`, `/tem` and other partial template commands in Markdown and code files.
 - Show an error rather than offering partial WikiLink choices when a bounded candidate scan cannot complete.
 - Improve editing responsiveness in Markdown notes containing many tables and code blocks.
 - Hide application-owned temporary files and backups from folder listings and filesystem change notifications.

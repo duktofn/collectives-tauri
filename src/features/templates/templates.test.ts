@@ -132,7 +132,7 @@ describe('literal slash insertion', () => {
 
 
 describe('shared named slash menu', () => {
-  it.each(['/', '/MEET', '/template', '/template:', '/template:MEET', '/template MEET'])('lists matching saved names for %s', async trigger => {
+  it.each(['/', '/t', '/te', '/TEM', '/templ', '/templa', '/templat', '/MEET', '/template', '/template:', '/template:MEET', '/template MEET'])('lists matching saved names for %s', async trigger => {
     const editor = view(trigger);
     const result = await customTemplateCompletionSource(new CompletionContext(editor.state, trigger.length, false));
     expect(result?.options.map(option => option.displayLabel)).toContain('Meeting');

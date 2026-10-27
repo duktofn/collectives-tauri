@@ -54,13 +54,15 @@ export async function customTemplateCompletionSource(context: CompletionContext)
   if (!request) return null;
   const { from } = request;
   const namespace = /^template(?:[:\s]+(.*)|$)/i.exec(request.query);
-  const query = namespace ? namespace[1] ?? '' : request.query;
+  // A partially typed namespace discovers saved names as well as direct prefixes.
+  const namespacePrefix = 'template'.startsWith(request.query);
+  const query = namespace ? namespace[1] ?? '' : namespacePrefix ? '' : request.query;
   const session = context.state.facet(editorSessionKeyFacet);
   try {
     const entries = await listCustomTemplates();
     if (context.aborted) return null;
     return { from, filter: false, options: entries.filter(item => item.name.toLowerCase().startsWith(query)).map(item => ({
-      label: `template:${item.name}`, displayLabel: item.name, detail: `Template · /${item.name}`, type: 'text',
+      label: `template:${item.name}`, displayLabel: item.name, detail: 'Saved template', type: 'text',
       apply(view: EditorView, _completion: Completion, completionFrom: number, to: number) {
         const state = view.state;
         if (state.facet(editorSessionKeyFacet) !== session) return;

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { installWorkspaceMock } from './helpers/workspaceMock';
 
-async function mount(page: Page, content = '**literal**\n\n```js\nalert("${unchanged}")\n```', filename?: string) {
-  await installWorkspaceMock(page, 'dark', false, false, content, undefined, filename ? { [filename]: content } : undefined);
+async function mount(page: Page, content = '**literal**\n\n```js\nalert("${unchanged}")\n```', filename?: string, theme: 'dark' | 'light' = 'dark') {
+  await installWorkspaceMock(page, theme, false, false, content, undefined, filename ? { [filename]: content } : undefined);
   await page.addInitScript(() => {
     type Template = { id: string; name: string; content: string; revision: number };
     type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -163,7 +163,7 @@ test('code files save literal selections and offer template names beside builtin
   await page.getByRole('button', { name: 'Save template', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Save selection as new template', exact: true })).toHaveCount(0);
   await expect.poll(source).toBe(code);
-  for (const trigger of ['/', '/sta', '/template', '/template:STA', '/template STA']) {
+  for (const trigger of ['/', '/sta', '/t', '/TEM', '/templ', '/template', '/template:STA', '/template STA']) {
     await editor.focus(); await page.keyboard.press('Control+a'); await page.keyboard.type(trigger);
     await expect(page.getByRole('option', { name: /Start Method/ })).toBeVisible();
     if (trigger === '/') await expect(page.locator('.cm-completionLabel').filter({ hasText: /^\/chart$/ })).toBeVisible();
@@ -178,3 +178,42 @@ test('code files save literal selections and offer template names beside builtin
   await expect.poll(source).toContain('type: pie');
   await expect(page.locator('.cm-source-editor')).toBeVisible();
 });
+
+for (const theme of ['dark', 'light'] as const) for (const filename of ['Note.md', 'Sample.cs']) {
+  test(`slash popup follows ${theme} theme and discovers partial templates in ${filename}`, async ({ page }) => {
+    await mount(page, '', filename, theme);
+    await openSettings(page); await create(page, 'Meeting Notes', 'Template body');
+    await page.getByRole('button', { name: 'Close settings' }).click();
+    const editor = page.locator('.editor-workspace .cm-content');
+    for (const trigger of ['/', '/t', '/tem', '/TEMPL', '/template', '/mee', '/template mee']) {
+      await editor.click(); await expect(editor).toBeFocused();
+      await page.keyboard.press('Control+a'); await page.keyboard.type(trigger, { delay: 25 });
+      await expect(page.getByRole('option', { name: /Meeting Notes/ })).toBeVisible();
+      if (trigger === '/') await expect(page.locator('.cm-completionLabel').filter({ hasText: /^\/chart$/ })).toBeVisible();
+    }
+    const popup = page.locator('.cm-tooltip-autocomplete');
+    const appearance = await popup.evaluate(element => {
+      const style = getComputedStyle(element);
+      const probe = document.createElement('span'); element.append(probe);
+      probe.style.color = 'var(--color-text-primary)'; probe.style.backgroundColor = 'var(--bg-secondary)';
+      const themed = getComputedStyle(probe);
+      const result = { background: style.backgroundColor, expectedBackground: themed.backgroundColor,
+        color: style.color, expectedColor: themed.color,
+        detailStyle: getComputedStyle(element.querySelector('.cm-completionDetail')!).fontStyle,
+        listFont: getComputedStyle(element.querySelector('ul')!).fontFamily, popupFont: style.fontFamily,
+        rowPadding: getComputedStyle(element.querySelector('li')!).paddingTop };
+      probe.remove(); return result;
+    });
+    expect(appearance.background).toBe(appearance.expectedBackground);
+    expect(appearance.color).toBe(appearance.expectedColor);
+    expect(appearance.detailStyle).toBe('normal');
+    expect(appearance.listFont).toBe(appearance.popupFont);
+    expect(parseFloat(appearance.rowPadding)).toBeGreaterThanOrEqual(8);
+    await page.keyboard.press('Escape'); await expect(popup).toHaveCount(0);
+    await page.keyboard.press('Control+a'); await page.keyboard.type('/chart');
+    await expect(page.getByRole('option', { name: /\/chart-bar/ })).toBeVisible();
+    await page.screenshot({ path: `artifacts/task126/slash-${theme}-${filename}.png` });
+    await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+    await expect.poll(() => editor.evaluate(e => (e as unknown as { cmTile: { root: { view: import('@codemirror/view').EditorView } } }).cmTile.root.view.state.doc.toString())).toContain('```chart');
+  });
+}

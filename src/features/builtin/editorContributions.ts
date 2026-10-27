@@ -1,3 +1,4 @@
+import '../../lib/cm-extensions/completion-theme.css';
 import { autocompletion, type CompletionSource } from "@codemirror/autocomplete";
 import type { Extension } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
@@ -106,6 +107,7 @@ for (const mode of ["view", "edit-source", "edit-render"] satisfies EditorMode[]
     completionExtensions.set(mode, autocompletion({
       override: sources,
       activateOnTyping: true,
+      icons: false,
       interactionDelay: 0,
     }));
   }
