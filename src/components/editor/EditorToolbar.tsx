@@ -79,7 +79,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
               </span>
             </Show>
             <span class="editor-file-name" title={editorStore.state.openFilePath ?? ''}>
-              <FileTypeIcon path={editorStore.state.openFilePath ?? ''} size={18} />
+              <FileTypeIcon path={editorStore.state.openFilePath ?? ''} />
               <span class="editor-file-label">{getFileName()}</span>
               <Show
                 when={

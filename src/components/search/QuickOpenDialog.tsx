@@ -153,7 +153,7 @@ export function QuickOpenDialog(props: QuickOpenDialogProps) {
               onMouseEnter={() => setActiveIndex(index())}
               onClick={() => void selectActive(index())}
             >
-              <FileTypeIcon path={item.path} size={18} class="search-result-icon" />
+              <FileTypeIcon path={item.path} class="search-result-icon" />
               <span class="search-result-copy"><span class="search-dialog-option-name">{item.displayName}</span><span class="search-dialog-option-path">{item.path}</span></span>
               <span class="search-result-enter" aria-hidden="true">↵</span>
             </button>

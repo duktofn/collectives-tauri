@@ -7,6 +7,6 @@ export function FileTypeIcon(props: { path: string; size?: number; class?: strin
   const type = createMemo(() => fileTypePresentation(props.path));
   return <span class={`file-type-icon ${props.class ?? ''}`} aria-hidden="true" title={type().label}
     data-icon-set="vscode-seti" data-file-type={type().label} data-file-icon={type().icon} data-file-extension={type().extension}
-    style={{ '--file-icon-size': `${props.size ?? 16}px`, '--file-icon-glyph': `"${type().character}"`,
+    style={{ '--file-icon-size': `${props.size ?? 12}px`, '--file-icon-glyph': `"${type().character}"`,
       '--file-icon-glyph-light': `"${type().lightCharacter}"`, '--file-icon-color': type().color, '--file-icon-color-light': type().lightColor }} />;
 }

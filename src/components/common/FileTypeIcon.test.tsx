@@ -17,7 +17,7 @@ describe('file type icons', () => {
     expect(icon.getAttribute('data-file-icon')).toBe('c-sharp'); expect(icon.getAttribute('title')).toBe('C#');
     expect(row.textContent).toBe('Example');
     expect(icon.getAttribute('data-icon-set')).toBe('vscode-seti');
-    expect((icon as HTMLElement).style.getPropertyValue('--file-icon-size')).toBe('16px');
+    expect((icon as HTMLElement).style.getPropertyValue('--file-icon-size')).toBe('12px');
     expect(icon.querySelector('svg')).toBeNull();
   });
 });

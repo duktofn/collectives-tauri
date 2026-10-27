@@ -602,7 +602,7 @@
 .workspace-home-note {
   width: 100%;
   display: grid;
-  grid-template-columns: 18px minmax(0, 1fr) 16px;
+  grid-template-columns: 12px minmax(0, 1fr) 16px;
   align-items: center;
   gap: 12px;
   min-height: 64px;

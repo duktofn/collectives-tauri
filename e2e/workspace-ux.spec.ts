@@ -9,6 +9,9 @@ for (const theme of ['dark', 'light']) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/e2e/workspace.html');
     await expect(page.locator('.cm-content')).toContainText('Product direction');
+    const fileIconWidths = await page.locator('.file-type-icon').evaluateAll(icons => icons.map(icon => icon.getBoundingClientRect().width).filter(width => width > 0));
+    expect(fileIconWidths.length).toBeGreaterThan(0);
+    for (const width of fileIconWidths) expect(width).toBeCloseTo(12, 0);
     await expect(page.getByRole('button', { name: 'Quick Open', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Write', exact: true })).toHaveAttribute(
       'aria-pressed',
@@ -73,6 +76,7 @@ test('Quick Open scrolls keyboard selection and restores trigger focus', async (
   await expect(input).toBeFocused();
   await input.fill('Research');
   await expect(page.getByRole('option')).toHaveCount(27);
+  expect((await page.getByRole('option').first().locator('.file-type-icon').boundingBox())!.width).toBeCloseTo(12, 0);
   for (let i = 0; i < 23; i++) await input.press('ArrowDown');
   await expect(page.getByRole('option', { selected: true })).toBeInViewport();
   await page.screenshot({ path: 'artifacts/ux-polish/quick-open.png' });
@@ -226,7 +230,7 @@ for (const theme of ['dark', 'light']) for (const width of [1280, 820]) {
       const icon = (await row.locator('.file-type-icon').boundingBox())!;
       const copy = (await row.locator('.workspace-home-note-copy').boundingBox())!;
       const arrow = (await row.locator('svg').boundingBox())!;
-      expect(icon.width).toBeCloseTo(18, 0);
+      expect(icon.width).toBeCloseTo(12, 0);
       expect(copy.x - icon.x - icon.width).toBeGreaterThanOrEqual(8);
       expect(copy.x - icon.x - icon.width).toBeLessThanOrEqual(16);
       expect(copy.x - bounds.x).toBeLessThan(55);

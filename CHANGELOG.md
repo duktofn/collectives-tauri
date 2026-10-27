@@ -14,7 +14,7 @@
 - Capture ideas in global Quick Notes; each new companion opening creates a focused blank note, with an existing-note list, automatic saving, derived titles and direct title editing by clicking the name.
 - Review recovered Quick Note drafts and confirm permanent deletion; failed saves keep the companion open when closing it.
 - Automatically close brackets and language-appropriate quotes in code files, wrap selections and remove empty pairs with Backspace.
-- Show compact VS Code Seti language and file-format icons in file navigation, Quick Open and the editor header, including Markdown, code, data and configuration files.
+- Show compact 12px VS Code Seti language and file-format icons in file navigation, Quick Open and the editor header, including Markdown, code, data and configuration files.
 - Use saved templates in code files and discover them beside slash commands with `/name` or `/template:name`; `/template` also lists saved names.
 - Insert bar, line, area, pie and doughnut chart source through named slash suggestions, including `/chart`.
 - Save selected Markdown as a global custom template, manage templates in Settings, and insert literal content with case-insensitive `/template:name` suggestions and single-step Undo/Redo.

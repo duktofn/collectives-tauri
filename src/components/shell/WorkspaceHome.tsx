@@ -52,7 +52,7 @@ export function WorkspaceHome(props: WorkspaceHomeProps) {
                 title={note.path}
                 onClick={() => void props.onOpen(note)}
               >
-                <FileTypeIcon path={note.path} size={18} />
+                <FileTypeIcon path={note.path} />
                 <span class="workspace-home-note-copy">
                   <strong>{note.displayName}</strong>
                   <small>{note.path}</small>
