@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Capture ideas in a global Quick Notes panel; every opening creates a focused blank note, with an existing-note list, automatic saving, derived titles and manual rename.
+- Review recovered Quick Note drafts and confirm permanent deletion; failed saves keep notes open when closing the panel or application.
 - Automatically close brackets and language-appropriate quotes in code files, wrap selections and remove empty pairs with Backspace.
 - Show compact VS Code Seti language and file-format icons in file navigation, Quick Open and the editor header, including Markdown, code, data and configuration files.
 - Use saved templates in code files and discover them beside slash commands with `/name` or `/template:name`; `/template` also lists saved names.

@@ -13,7 +13,8 @@ export interface JournalEntry { key: string; draft: RecoveryDraft }
 const prefix = 'collectives:quick-notes:recovery:v1:';
 const maxEntries = 32;
 export class RecoveryJournal {
-  constructor(private storage: Storage) {}
+  constructor(private source: Storage | (() => Storage)) {}
+  private get storage(): Storage { return typeof this.source === 'function' ? this.source() : this.source; }
   key(): string { return prefix + crypto.randomUUID(); }
   write(key: string, draft: RecoveryDraft): void {
     if (!key.startsWith(prefix)) throw new Error('Invalid journal key');
@@ -22,7 +23,13 @@ export class RecoveryJournal {
     if (existing === null && this.keys().length >= maxEntries) throw new Error('Recovery journal is full. Save or review existing drafts first.');
     this.storage.setItem(key, JSON.stringify(draft));
   }
-  remove(key: string): void { this.storage.removeItem(key); }
+  remove(key: string): void {
+    if (!key.startsWith(prefix)) throw new Error('Invalid journal key');
+    this.storage.removeItem(key);
+  }
+  removeForNote(noteId: string): void {
+    for (const entry of this.read().entries) if (entry.draft.noteId === noteId) this.remove(entry.key);
+  }
   private keys(): string[] {
     const keys: string[] = [];
     for (let i = 0; i < this.storage.length; i++) {

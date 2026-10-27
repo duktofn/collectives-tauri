@@ -30,6 +30,7 @@
 | DEC-020 | Install trusted editor contributions statically | Accepted | Assemble built-in extensions and view actions from an internal static registry with an explicit per-view cleanup boundary. | 2026-10-25 |
 | DEC-021 | Quick Notes journal and acknowledgement recovery | Accepted | WAL CAS and operation IDs; replay only proven lineage, bounded draft journal and safe-close barrier. | 2026-10-26 |
 | DEC-022 | Share literal slash templates across Markdown and code files | Accepted | File-kind context preserves Markdown fence guards; named shorthand and namespace coexist with explicit builtin commands. | 2026-10-26 |
+| DEC-023 | Own Quick Notes separately from the main document | Accepted | An app-owned workspace uses isolated source EditorViews, safe transition barriers and explicit recovery/delete review. | 2026-10-27 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -339,3 +340,11 @@ Date: 2026-10-26 · Status: Accepted · Related: TASK-122, user request
 **Decision** — Supply the file kind through an EditorState facet. Template insertion is literal in code files and keeps Markdown code-context guards in Markdown files. Offer builtin commands and saved template names in the same slash menu. Direct /name matches saved names case-insensitively; /template and its colon/space namespace list/filter saved templates. Builtin/template name collisions remain separate visible choices; builtin commands sort first, and the template namespace disambiguates reserved names. Chart commands insert their explicit Markdown source when selected in a code file. No command expands without selection/acceptance. Code mode uses the same revision/session/range revalidation and history boundary as Markdown.
 
 **Reason** — The user asks for templates in code mode, direct named slash suggestions, and /chart discovery. File-kind context distinguishes a code file from a Markdown literal fence without relying on grammar node names from unrelated languages.
+
+
+## DEC-023 — Own Quick Notes separately from the main document
+Date: 2026-10-27 · Status: Accepted · Related: TASK-125, plan DEC-QN-03/05
+
+**Decision** — The App owns a Quick Notes workspace/controller that opens a modal panel independent of collection selection. Each active note has its own source EditorView and task-018 session; the main editor remains mounted with its content/history/selection. Serialize create/open/rename/delete actions, flush before transitions, and check explicit delete receipts before retiring the session and cleaning matching journals. Preserve recovery entries and expose conflicts or missing-native drafts for explicit review. Summary display titles are derived natively without loading all note bodies into a frontend cache. Extend the existing generic app-close barrier with an additional editor flush callback; tray/hide/global-hotkey behavior remains the separately planned task 021.
+
+**Reason** — Reusing editorStore would mix disk-file and SQLite ownership, while holding a permanent operation lease could deadlock native close. The existing persistence session and explicit close callback keep the newly exposed UI safe without altering the main document lifecycle.

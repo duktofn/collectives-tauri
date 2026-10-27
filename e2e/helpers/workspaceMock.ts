@@ -8,10 +8,11 @@ export async function installWorkspaceMock(
   overview = false,
   content?: string,
   preferences?: { fontScale?: number; lineHeight?: number; fontMono?: string },
-  documents?: Record<string, string>
+  documents?: Record<string, string>,
+  preserveStorage = false
 ) {
   await page.addInitScript(
-    ({ theme, empty, overview, content, preferences, documents }) => {
+    ({ theme, empty, overview, content, preferences, documents, preserveStorage }) => {
       const root = 'D:/Sample/Knowledge';
       const names = documents
         ? Object.keys(documents)
@@ -127,12 +128,12 @@ export async function installWorkspaceMock(
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
         __workspaceCommands: commands,
       });
-      localStorage.clear();
+      if (!preserveStorage) localStorage.clear();
       if (!empty) {
         localStorage.setItem('lastActiveCollectionId', 'sample');
         if (!overview) localStorage.setItem('lastSelectedEntryId', 'note-0');
       }
     },
-    { theme, empty, overview, content, preferences, documents }
+    { theme, empty, overview, content, preferences, documents, preserveStorage }
   );
 }

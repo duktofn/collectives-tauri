@@ -217,3 +217,31 @@ fn malformed_or_unrecognized_schema_is_rejected_before_journal_changes() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn summaries_derive_titles_and_preserve_manual_override_after_body_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = store(&directory);
+    let note = repository
+        .create(None, "\r\n \r\nTiếng Việt 🌱\r\nBody".into())
+        .unwrap();
+    assert_eq!(repository.list().unwrap()[0].display_title, "Tiếng Việt 🌱");
+    repository
+        .write(
+            &note.id,
+            1,
+            Some("Manual".into()),
+            "Different first line".into(),
+            &write_id(),
+        )
+        .unwrap();
+    let summary = &repository.list().unwrap()[0];
+    assert_eq!(summary.display_title, "Manual");
+    let json = serde_json::to_value(summary).unwrap();
+    assert_eq!(json["displayTitle"], "Manual");
+    assert!(json.get("content").is_none());
+    assert_eq!(
+        tauri_app_lib::repositories::quick_notes::display_title(None, " \n\n"),
+        "Untitled"
+    );
+}

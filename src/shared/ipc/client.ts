@@ -91,7 +91,7 @@ export type DeleteTemplateResult =
   | { kind: "notFound"; id: string };
 
 export interface QuickNote { id: string; title: string | null; content: string; revision: number; updatedAt: number; writeId: string }
-export type QuickNoteSummary = Omit<QuickNote, "content" | "writeId">;
+export type QuickNoteSummary = Omit<QuickNote, "content" | "writeId"> & { displayTitle: string };
 export type WriteQuickNoteResult = { kind: "saved"; note: QuickNote } | { kind: "stale"; current: QuickNote } | { kind: "notFound"; id: string };
 export type DeleteQuickNoteResult = { kind: "deleted"; id: string } | { kind: "stale"; current: QuickNote } | { kind: "notFound"; id: string } | { kind: "confirmationRequired" };
 

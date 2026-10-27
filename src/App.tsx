@@ -1,3 +1,5 @@
+import { QuickNotesPanel } from './components/quickNotes/QuickNotesPanel';
+import { createQuickNotesWorkspace } from './features/quickNotes/application';
 import { createAppLifecycleWorkflow } from "./workflows/AppLifecycleWorkflow";
 import { createNavigationWorkflow } from "./workflows/NavigationWorkflow";
 import { createSignal, Show, For, createEffect, onMount, onCleanup, on, lazy } from "solid-js";
@@ -73,6 +75,9 @@ export default function App() {
     if (import.meta.env.PROD) onCleanup(installReleaseGuards());
   });
   const operationLeaseRegistry = createOperationLeaseRegistry();
+  const quickNotes = createQuickNotesWorkspace();
+  const [quickNotesState, setQuickNotesState] = createSignal(quickNotes.state());
+  onCleanup(quickNotes.subscribe(setQuickNotesState));
   const [isNewCollectionOpen, setIsNewCollectionOpen] = createSignal(false);
   const [newCollectionError, setNewCollectionError] = createSignal("");
   const [newNoteDirectory, setNewNoteDirectory] = createSignal("");
@@ -176,6 +181,7 @@ export default function App() {
     handleNewNoteStart: () => handleNewNoteStart(), operationLeaseRegistry, showAppNotice,
     setSettings, setSettingsLoadIssue, setSettingsRecoveryError, setIsSettingsRecoveryDialogOpen,
     refreshRecoveryDrafts,
+    flushAdditionalEditors: () => quickNotes.flush(),
   });
 
   const collectionNotes = () => {
@@ -819,7 +825,7 @@ export default function App() {
         />
       }
       workspaceHeader={
-        <WorkspaceHeader isEditorOpen={Boolean(editorStore.state.openFilePath)}>
+        <WorkspaceHeader isEditorOpen={Boolean(editorStore.state.openFilePath)} onQuickNotes={() => { void quickNotes.open(); }} quickNotesOpen={quickNotesState().isOpen}>
           <Show when={editorStore.state.openFilePath}>
             <EditorToolbar
               canGoBack={() => Boolean(collectionsStore.state.activeCollectionId && canNavigateBack(collectionsStore.state.activeCollectionId))}
@@ -1146,6 +1152,7 @@ export default function App() {
           />
         )}
       </Show>
+      <QuickNotesPanel workspace={quickNotes} />
     </WindowFrame>
   );
 }

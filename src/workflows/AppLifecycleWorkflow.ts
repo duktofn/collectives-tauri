@@ -79,6 +79,7 @@ interface LifecycleOptions {
   setSettingsRecoveryError: (value: string) => unknown;
   setIsSettingsRecoveryDialogOpen: (value: boolean) => unknown;
   refreshRecoveryDrafts: () => Promise<void>;
+  flushAdditionalEditors?: () => Promise<boolean>;
 }
 
 export function createAppLifecycleWorkflow(options: LifecycleOptions) {
@@ -190,7 +191,10 @@ export function createAppLifecycleWorkflow(options: LifecycleOptions) {
         const unlistenClose = await appWindow.onCloseRequested(
           createAppCloseTransactionHandler(
             operationLeaseRegistry,
-            () => editorStore.closeFile(),
+            async () => {
+              if (options.flushAdditionalEditors && !await options.flushAdditionalEditors()) return false;
+              return editorStore.closeFile();
+            },
             () => appWindow.destroy(),
             (error) => showAppNotice("Close blocked", error),
           ),

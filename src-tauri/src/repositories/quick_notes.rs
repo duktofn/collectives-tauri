@@ -20,6 +20,7 @@ pub struct QuickNote {
 #[serde(rename_all = "camelCase")]
 pub struct QuickNoteSummary {
     pub id: String,
+    pub display_title: String,
     pub title: Option<String>,
     pub revision: u64,
     pub updated_at: u64,
@@ -92,9 +93,10 @@ impl QuickNoteRepository {
 
     pub fn list(&self) -> Result<Vec<QuickNoteSummary>, String> {
         self.with(|connection| {
-            let mut statement = connection.prepare("SELECT id, title, revision, updated_at FROM quick_notes ORDER BY updated_at DESC, id").map_err(error)?;
+            let mut statement = connection.prepare("SELECT id, title, revision, updated_at, content FROM quick_notes ORDER BY updated_at DESC, id").map_err(error)?;
             let rows = statement.query_map([], |row| Ok(QuickNoteSummary {
                 id: row.get(0)?, title: row.get(1)?, revision: row.get(2)?, updated_at: row.get(3)?,
+                display_title: display_title(row.get::<_, Option<String>>(1)?.as_deref(), &row.get::<_, String>(4)?),
             })).map_err(error)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(error)
         })
@@ -269,6 +271,19 @@ fn now() -> Result<u64, String> {
 }
 fn error(error: rusqlite::Error) -> String {
     format!("quick_notes_storage_error: {error}")
+}
+
+pub fn display_title(title: Option<&str>, content: &str) -> String {
+    title
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            content
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_owned())
+        })
+        .unwrap_or_else(|| "Untitled".into())
 }
 
 #[cfg(test)]
