@@ -2,3 +2,5 @@
 export * from "./dialogs";
 export * from "./windowLifecycle";
 export * from "./assets";
+
+export * from "./quickNotesWindow";

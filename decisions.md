@@ -30,9 +30,11 @@
 | DEC-020 | Install trusted editor contributions statically | Accepted | Assemble built-in extensions and view actions from an internal static registry with an explicit per-view cleanup boundary. | 2026-10-25 |
 | DEC-021 | Quick Notes journal and acknowledgement recovery | Accepted | WAL CAS and operation IDs; replay only proven lineage, bounded draft journal and safe-close barrier. | 2026-10-26 |
 | DEC-022 | Share literal slash templates across Markdown and code files | Accepted | File-kind context preserves Markdown fence guards; named shorthand and namespace coexist with explicit builtin commands. | 2026-10-26 |
-| DEC-023 | Own Quick Notes separately from the main document | Accepted | An app-owned workspace uses isolated source EditorViews, safe transition barriers and explicit recovery/delete review. | 2026-10-27 |
+| DEC-023 | Own Quick Notes separately from the main document | Superseded by DEC-025 | An app-owned workspace uses isolated source EditorViews, safe transition barriers and explicit recovery/delete review. | 2026-10-27 |
 
-| DEC-024 | Compact resizable Quick Notes geometry | Accepted | Quarter-width/half-height defaults; collapsible library; native companion uses monitor work area when implemented. | 2026-10-27 |
+| DEC-024 | Compact resizable Quick Notes geometry | Superseded by DEC-025 | Quarter-width/half-height defaults; collapsible library; native companion uses monitor work area when implemented. | 2026-10-27 |
+
+| DEC-025 | Always open Quick Notes in a native companion | Accepted | Dedicated singleton window with safe close, custom drag bar and persisted pin/position preferences. | 2026-10-27 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -345,14 +347,14 @@ Date: 2026-10-26 · Status: Accepted · Related: TASK-122, user request
 
 
 ## DEC-023 — Own Quick Notes separately from the main document
-Date: 2026-10-27 · Status: Accepted · Related: TASK-125, plan DEC-QN-03/05
+Date: 2026-10-27 · Status: Superseded by DEC-025 · Related: TASK-125, plan DEC-QN-03/05
 
 **Decision** — The App owns a Quick Notes workspace/controller that opens a modal panel independent of collection selection. Each active note has its own source EditorView and task-018 session; the main editor remains mounted with its content/history/selection. Serialize create/open/rename/delete actions, flush before transitions, and check explicit delete receipts before retiring the session and cleaning matching journals. Preserve recovery entries and expose conflicts or missing-native drafts for explicit review. Summary display titles are derived natively without loading all note bodies into a frontend cache. Extend the existing generic app-close barrier with an additional editor flush callback; tray/hide/global-hotkey behavior remains the separately planned task 021.
 
 **Reason** — Reusing editorStore would mix disk-file and SQLite ownership, while holding a permanent operation lease could deadlock native close. The existing persistence session and explicit close callback keep the newly exposed UI safe without altering the main document lifecycle.
 
 ## DEC-024 — Compact resizable Quick Notes geometry
-Date: 2026-10-27 · Status: Accepted · Related: TASK-127, future plan TASK-021
+Date: 2026-10-27 · Status: Superseded by DEC-025 · Related: TASK-127, future plan TASK-021
 
 **Problem** — The Quick Notes panel occupies too much of the screen; the user requests a small capture window with grow/shrink controls for both in-app and future companion surfaces.
 
@@ -361,3 +363,16 @@ Date: 2026-10-27 · Status: Accepted · Related: TASK-127, future plan TASK-021
 **Decision** — Default the in-app panel to 25% of its viewport width and 50% height, bounded by a usable 280×260 minimum and viewport margins. Allow browser-native bottom-right resizing in both directions within those bounds. Show the library on demand and keep New Note/close directly accessible. Each new panel opening starts from the compact default. For the future native companion, use 25% of the current monitor work-area width and 50% height in logical units, with native window resizing and on-screen minimum/bounds. This records the companion requirement; no companion/hotkey is created by TASK-127.
 
 **Reason** — A hidden library preserves typing space at the requested width. Native resize avoids an extra pointer-drag subsystem for an in-app modal; native window resize fits the eventual companion surface. Viewport bounds keep controls reachable when the main app is smaller than the monitor.
+
+## DEC-025 — Always open Quick Notes in a native companion
+Date: 2026-10-27 · Status: Accepted · Related: TASK-128; supersedes DEC-023/024 surface and geometry choices
+
+**Problem** — The user requires Quick Notes always be a movable companion, with a polished titlebar, persistent Always on top and prior-position restore.
+
+**Options** — Keep a modal for main-window capture and introduce a second companion surface (simpler migration, two user flows), or use one dedicated native window for every launch (one user flow, explicit native lifecycle). Add companion preferences to whole-file app settings (central schema, competing stale saves between windows), or store two versioned surface-specific localStorage keys (isolated updates, WebView persistence scope).
+
+**Decision** — The main header launches/focuses a single `quick-notes` WebviewWindow through the platform gateway. A dedicated entry owns its workspace and source view; no Quick Notes modal or editor state remains in App. Native default size is one-quarter monitor work-area width and one-half height in logical units, with bounded minimums and native resizing. Use a custom branded titlebar for native dragging/minimize/close. Opening an already-present window focuses its current note; closing and creating a new window starts a fresh note. Its own native close listener vetoes default destruction until journal/native flush succeeds. The main window may close while the companion continues.
+
+Persist pin and logical outer position under versioned companion-only localStorage keys; restore/clamp position to available monitor work areas, falling back to the current monitor. Generation checks prevent stale movement reads from overwriting later positions. A pending/failed native pin update is visible and rolls back its checkbox/preference. The dedicated capability exposes only required window actions; window creation is granted to main. Global shortcut/tray/autostart and port are still separate future work.
+
+**Reason** — A native window supports real OS z-order, free movement and independent lifetime. Dedicated preference keys avoid overwriting theme/settings snapshots across windows. Existing SQLite/recovery ownership and data-safety rules from DEC-021/023 remain unchanged; only the surface and close owner move.

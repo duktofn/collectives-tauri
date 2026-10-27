@@ -14,6 +14,13 @@ async function mount(page: Page, theme = 'dark', empty = false) {
     const write = (notes: Note[]) => sessionStorage.setItem(key, JSON.stringify(notes));
     const title = (note: Note) => note.title?.trim() ? note.title : note.content.match(/\S[^\r\n]*/u)?.[0].trim() || 'Untitled';
     context.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+      if (command === 'plugin:window|outer_position') return { x: 120, y: 160 };
+      if (command === 'plugin:window|scale_factor') return 1;
+      if (command === 'plugin:window|destroy') { document.getElementById('root')!.replaceChildren(); return; }
+      if (command === 'plugin:window|set_always_on_top') {
+        if (context.__qnFailure === command) throw new Error('Injected window failure');
+        sessionStorage.setItem('qn-topmost', String(args.value)); return;
+      }
       if (!command.includes('quick_note')) return original(command, args);
       context.__qnCommands.push(command);
       const notes = read();
@@ -45,8 +52,8 @@ async function mount(page: Page, theme = 'dark', empty = false) {
   await expect(page.getByRole('button', { name: 'Quick Notes', exact: true })).toBeVisible();
 }
 async function open(page: Page) {
-  await page.getByRole('button', { name: 'Quick Notes', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Quick Notes', exact: true });
+  await page.goto('/e2e/workspace.html?surface=quick-notes');
+  const dialog = page.getByRole('region', { name: 'Quick Notes', exact: true });
   const editor = dialog.getByRole('textbox', { name: 'Quick Note content' });
   await expect(editor).toBeFocused(); return { dialog, editor };
 }
@@ -73,24 +80,20 @@ for (const theme of ['dark', 'light']) test(`opening creates a focused blank Qui
   await expect(dialog.getByRole('heading', { level: 3, name: 'Changed body', exact: true })).toBeVisible();
   await page.screenshot({ path: `artifacts/task125/quick-notes-${theme}.png` });
   await dialog.getByRole('button', { name: 'Close Quick Notes' }).click();
-  await expect(dialog).toHaveCount(0); await expect(page.getByRole('button', { name: 'Quick Notes', exact: true })).toBeFocused();
+  await expect(dialog).toHaveCount(0);
   const first = (await nativeNotes(page))[0].id;
   await open(page); await expect.poll(() => source(page)).toBe(''); expect((await nativeNotes(page))).toHaveLength(2);
   await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click(); await expect.poll(() => source(page)).toBe('Changed body');
 });
-test('Quick Notes work with no collection and preserve the main editor draft/selection/history', async ({ page }) => {
+test('main launcher requests a native companion without replacing the main editor', async ({ page }) => {
   await mount(page);
   const main = page.locator('.editor-workspace .cm-content'); await main.focus(); await page.keyboard.press('Control+End'); await page.keyboard.type(' MAIN EDIT');
   const before = await source(page, '.editor-workspace .cm-content');
-  await open(page); await page.keyboard.insertText('Quick content');
-  await page.getByRole('button', { name: 'Close Quick Notes' }).click();
+  await page.getByRole('button', { name: 'Quick Notes', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands)).toContain('plugin:webview|create_webview_window');
   expect(await source(page, '.editor-workspace .cm-content')).toBe(before);
+  await expect(page.getByRole('region', { name: 'Quick Notes', exact: true })).toHaveCount(0);
   await main.focus(); await page.keyboard.press('Control+z'); await expect.poll(() => source(page, '.editor-workspace .cm-content')).toBe(mainText);
-  await page.reload();
-  await open(page); const first = (await nativeNotes(page)).find(note => note.content === 'Quick content')!;
-  await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first.id}"]`).click(); await expect.poll(() => source(page)).toBe('Quick content');
-  const commands = await page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands);
-  expect(commands).not.toContain('add_entry'); expect(commands).not.toContain('apply_collection_mutation_v2');
 });
 test('opening without collections is ready to type immediately', async ({ page }) => {
   await mount(page, 'dark', true); await open(page); await page.keyboard.insertText('Collection-free');
@@ -117,9 +120,9 @@ test('failed save keeps the editor open and recovery text survives a reload', as
   await page.evaluate(() => { (window as unknown as { __qnFailure: string }).__qnFailure = 'write_quick_note'; });
   await page.keyboard.insertText('Unsaved recovery 🌱');
   await page.getByRole('button', { name: 'Close Quick Notes' }).click();
-  await expect(page.getByRole('dialog', { name: 'Quick Notes', exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Quick Notes', exact: true })).toBeVisible();
   await expect(page.locator('.quick-note-save-status')).toContainText('Save failed');
-  await page.reload(); await open(page);
+  await open(page);
   await showLibrary(page); await page.getByRole('region', { name: 'Recovered Quick Notes' }).getByRole('button').first().click();
   await expect.poll(() => source(page)).toBe('Unsaved recovery 🌱');
   await page.getByRole('button', { name: 'Save now', exact: true }).click();
@@ -136,11 +139,11 @@ test('keyboard dismissal, rapid switching and a compact panel remain usable', as
   await showLibrary(page); await page.locator(`.quick-notes-note[data-note-id="${first}"]`).click();
   await expect.poll(() => source(page)).toBe('First rapid note');
   expect((await nativeNotes(page)).some(note => note.content === 'Second rapid note')).toBe(true);
-  const bounds = await dialog.boundingBox(); expect(bounds!.width).toBeLessThan(820); expect(bounds!.height).toBeLessThan(650);
+  const bounds = await dialog.boundingBox(); expect(bounds!.width).toBe(820); expect(bounds!.height).toBe(650);
   await expect(dialog.getByRole('textbox', { name: 'Quick Note content' })).toBeFocused();
   await page.keyboard.press('Tab'); await expect(dialog).toBeVisible();
   await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Quick Notes', exact: true })).toBeFocused();
+
 });
 
 test('Escape closes a completion before dismissing the Quick Notes panel', async ({ page }) => {
@@ -153,33 +156,33 @@ test('Escape closes a completion before dismissing the Quick Notes panel', async
   await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0);
 });
 
-for (const theme of ['dark', 'light']) test(`compact default can grow and shrink by dragging in ${theme}`, async ({ page }) => {
-  await mount(page, theme); await page.setViewportSize({ width: 1280, height: 800 });
+for (const theme of ['dark', 'light']) test(`companion fills its own native surface and exposes movable/pin settings in ${theme}`, async ({ page }) => {
+  await mount(page, theme); await page.setViewportSize({ width: 320, height: 400 });
   const { dialog, editor } = await open(page);
-  const initial = (await dialog.boundingBox())!;
-  expect(initial.width).toBeCloseTo(320, 0); expect(initial.height).toBeCloseTo(400, 0);
-  await expect(page.getByRole('complementary', { name: 'Quick Notes library' })).toHaveCount(0);
-  await page.keyboard.insertText('Small capture 🌱');
-  await page.screenshot({ path: `artifacts/task127/default-${theme}.png` });
-  const resize = async (dx: number, dy: number) => {
-    const before = (await dialog.boundingBox())!;
-    await page.mouse.move(before.x + before.width - 3, before.y + before.height - 3);
-    await page.mouse.down(); await page.mouse.move(before.x + before.width - 3 + dx, before.y + before.height - 3 + dy, { steps: 12 }); await page.mouse.up();
-    return (await dialog.boundingBox())!;
-  };
-  const large = await resize(200, 150);
-  expect(large.width).toBeGreaterThan(initial.width + 100); expect(large.height).toBeGreaterThan(initial.height + 70);
-  const small = await resize(-160, -100);
-  expect(small.width).toBeLessThan(large.width - 70); expect(small.height).toBeLessThan(large.height - 40);
-  expect(await source(page)).toBe('Small capture 🌱');
-  await page.screenshot({ path: `artifacts/task127/compact-${theme}.png` });
-  await showLibrary(page); await page.locator('.quick-notes-note').first().click(); await expect(editor).toBeFocused();
-  await page.setViewportSize({ width: 360, height: 520 });
-  const narrow = (await dialog.boundingBox())!;
-  expect(narrow.width).toBeLessThanOrEqual(328); expect(narrow.x).toBeGreaterThanOrEqual(0);
-  await expect(dialog.getByRole('button', { name: 'Close Quick Notes' })).toBeInViewport();
-  await page.mouse.click(5, 100); await expect(dialog).toHaveCount(0);
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await open(page); const reopened = (await dialog.boundingBox())!;
-  expect(reopened.width).toBeCloseTo(320, 0); expect(reopened.height).toBeCloseTo(400, 0);
+  const bounds = (await dialog.boundingBox())!;
+  expect(bounds.width).toBeCloseTo(320, 0); expect(bounds.height).toBeCloseTo(400, 0);
+  await page.keyboard.insertText('Companion capture 🌱');
+  await dialog.getByRole('heading', { level: 2, name: 'Quick Notes' }).hover();
+  await page.mouse.down(); await page.mouse.up();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __workspaceCommands: string[] }).__workspaceCommands)).toContain('plugin:window|start_dragging');
+  await dialog.getByRole('button', { name: 'Quick Notes settings' }).click();
+  const pin = page.getByRole('checkbox', { name: 'Always on top' });
+  await pin.check(); await expect.poll(() => page.evaluate(() => sessionStorage.getItem('qn-topmost'))).toBe('true');
+  await page.keyboard.press('Escape'); await expect(dialog).toBeVisible();
+  await page.screenshot({ path: `artifacts/task128/companion-${theme}.png` });
+  await dialog.getByRole('button', { name: 'Close Quick Notes' }).click(); await expect(dialog).toHaveCount(0);
+  await open(page); await page.getByRole('button', { name: 'Quick Notes settings' }).click();
+  await expect(page.getByRole('checkbox', { name: 'Always on top' })).toBeChecked();
+  await pin.uncheck(); await expect.poll(() => page.evaluate(() => sessionStorage.getItem('qn-topmost'))).toBe('false');
+  await expect(editor).toBeVisible();
+});
+
+test('failed native pin change rolls the checkbox back without persisting a new preference', async ({ page }) => {
+  await mount(page); const { dialog } = await open(page);
+  await dialog.getByRole('button', { name: 'Quick Notes settings' }).click();
+  await page.evaluate(() => { (window as unknown as { __qnFailure: string }).__qnFailure = 'plugin:window|set_always_on_top'; });
+  await page.getByRole('checkbox', { name: 'Always on top' }).click();
+  await expect(page.getByRole('checkbox', { name: 'Always on top' })).not.toBeChecked();
+  await expect(dialog.getByRole('alert')).toContainText('Could not change Always on top');
+  expect(await page.evaluate(() => localStorage.getItem('collectives:quick-notes:always-on-top:v1'))).toBe(null);
 });

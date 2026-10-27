@@ -118,6 +118,8 @@ export async function installWorkspaceMock(
               scannedFiles: 30,
               skippedFiles: 0,
             };
+          if (command === 'plugin:window|get_all_windows') return ['main'];
+          if (command === 'plugin:window|current_monitor') return null;
           if (command === 'plugin:event|listen') return ++callbackId;
           if (command === 'plugin:dialog|open') return root;
           return null;

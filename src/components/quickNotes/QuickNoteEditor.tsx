@@ -109,6 +109,6 @@ export function QuickNoteEditor(props: {
     <div class="quick-note-cm" ref={host} onKeyDown={event => {
       if (event.isComposing || event.key === 'Escape' && completionEscape) event.stopPropagation();
     }} />
-    <div class="quick-note-editor-footer">Drag bottom-right corner to resize</div>
+    <div class="quick-note-editor-footer">Drag title bar to move · Resize window edges</div>
   </div>;
 }
