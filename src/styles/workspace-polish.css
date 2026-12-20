@@ -8,7 +8,7 @@
   color: var(--color-on-accent);
 }
 .app-shell-header {
-  background: var(--ds-canvas);
+  background: var(--bg-secondary);
 }
 .app-shell-activity {
   border-top: 1px solid var(--ds-border);
@@ -24,16 +24,29 @@
   height: 6px;
 }
 .workspace-header {
+  height: 40px;
   min-height: 40px;
+  background: transparent;
 }
 .workspace-header:has(.editor-tabbar) {
-  background: var(--bg-secondary);
+  background: transparent;
 }
 .workspace-header .quick-notes-launch {
-  padding: 4px 8px;
+  height: 28px;
+  padding: 0 10px;
   margin-right: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ds-border);
+  background: transparent;
+  color: var(--ds-text-secondary);
+  font-size: 12px;
+}
+.workspace-header .quick-notes-launch:hover {
+  background: var(--ds-surface-hover);
+  color: var(--ds-text-primary);
 }
 .workspace-context-header {
+  height: 40px;
   min-height: 40px;
   text-transform: none;
   letter-spacing: 0;
@@ -98,8 +111,10 @@
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 5px;
-  padding: 8px 10px;
+  height: 40px;
+  min-height: 40px;
+  gap: 4px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--ds-border);
 }
 .sidebar-top-bar-label {
@@ -108,21 +123,22 @@
   font-size: 12px;
   font-weight: 600;
   color: var(--ds-text-secondary);
-  padding-left: 2px;
+  padding-left: 4px;
 }
 .sidebar-icon-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 30px;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
   padding: 0;
-  border: 1px solid var(--ds-border);
+  border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--ds-text-secondary);
   cursor: pointer;
+  transition: background var(--ds-transition-fast), color var(--ds-transition-fast);
 }
 .sidebar-icon-action:hover {
   color: var(--ds-text-primary);
@@ -131,11 +147,12 @@
 .sidebar-new-note {
   flex: 1;
   min-width: 0;
-  height: 30px;
-  min-height: 30px;
+  height: 28px;
+  min-height: 28px;
   justify-content: center;
   gap: 6px;
   padding: 0 10px;
+  border-radius: 7px;
   font-size: 12.5px;
   box-shadow: none;
 }
@@ -264,23 +281,24 @@
 }
 .sidebar-resizer:focus-visible {
   outline: 0;
-  background: var(--ds-accent);
 }
 
 .editor-toolbar {
   position: relative;
   min-width: 0;
-  height: 38px;
-  min-height: 38px;
-  gap: 8px;
-  padding: 5px 8px 0 8px;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--ds-border);
+  height: 40px;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  background: transparent;
+  border-bottom: 0;
 }
 
 .editor-document-context {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 4px;
   flex: 1 1 160px;
   min-width: 0;
@@ -288,11 +306,11 @@
 }
 .editor-tabs-strip {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
-  gap: 2px;
+  gap: 4px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -304,50 +322,27 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 0 1 200px;
-  max-width: 220px;
-  min-width: 96px;
-  height: 32px;
-  padding: 0 7px 0 11px;
+  flex: 0 1 190px;
+  max-width: 210px;
+  min-width: 84px;
+  height: 28px;
+  padding: 0 6px 0 10px;
   gap: 6px;
   border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: 8px 8px 0 0;
+  border-radius: 7px;
   background: transparent;
   color: var(--ds-text-secondary);
   transition: background var(--ds-transition-fast), color var(--ds-transition-fast), border-color var(--ds-transition-fast);
 }
-.editor-tab::after {
-  content: '';
-  position: absolute;
-  right: -2px;
-  top: 8px;
-  bottom: 8px;
-  width: 1px;
-  background: var(--ds-border);
-  opacity: 0.65;
-  pointer-events: none;
-  transition: opacity var(--ds-transition-fast);
-}
-.editor-tab:last-child::after,
-.editor-tab.active::after,
-.editor-tab:hover::after,
-.editor-tab:has(+ .editor-tab.active)::after,
-.editor-tab:has(+ .editor-tab:hover)::after {
-  opacity: 0;
-}
 .editor-tab:hover {
-  background: color-mix(in srgb, var(--ds-surface-hover) 70%, transparent);
+  background: var(--ds-surface-hover);
   color: var(--ds-text-primary);
 }
 .editor-tab.active {
-  z-index: 2;
   background: var(--ds-canvas);
   color: var(--ds-text-primary);
   border-color: var(--ds-border);
-  margin-bottom: -1px;
-  padding-bottom: 1px;
-  box-shadow: 0 -1px 4px rgb(0 0 0 / 6%);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
 }
 .editor-tab-button {
   display: inline-flex;
@@ -362,10 +357,9 @@
   cursor: pointer;
   text-align: left;
 }
+.editor-tab-button:focus,
 .editor-tab-button:focus-visible {
-  outline: 2px solid var(--ds-accent);
-  outline-offset: -2px;
-  border-radius: 5px;
+  outline: none;
 }
 .editor-file-name,
 .editor-tab-title {
@@ -388,12 +382,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 19px;
-  height: 19px;
-  flex: 0 0 19px;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--ds-text-muted);
   cursor: pointer;
@@ -403,9 +397,10 @@
 .editor-tab.active .editor-tab-close,
 .editor-tab:hover .editor-tab-close,
 .editor-tab:focus-within .editor-tab-close {
-  opacity: 1;
+  opacity: 0.85;
 }
 .editor-tab-close:hover {
+  opacity: 1;
   background: var(--ds-surface-hover);
   color: var(--ds-text-primary);
 }
@@ -413,13 +408,14 @@
   display: flex;
   align-items: center;
   flex: 0 0 auto;
-  gap: 6px;
-  padding-bottom: 4px;
+  gap: 4px;
 }
 .editor-actions .editor-breadcrumb {
   max-width: 180px;
   font-size: 11px;
   color: var(--ds-text-muted);
+  opacity: 0.72;
+  padding-right: 4px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -455,13 +451,14 @@
   justify-content: center;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  min-width: 32px;
-  border: 1px solid transparent;
+  height: 28px;
+  min-width: 28px;
+  border: 0;
   background: transparent;
   border-radius: 6px;
   font-size: 12px;
   color: var(--ds-text-secondary);
+  cursor: pointer;
 }
 .editor-template-btn {
   padding: 5px 8px;
@@ -704,7 +701,7 @@
   background: var(--ds-surface-hover);
 }
 .workspace-home-note:last-child { border-bottom: 0; }
-.workspace-home-note:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ds-accent); }
+.workspace-home-note:focus-visible { outline: none; background: var(--ds-surface-hover); }
 .workspace-home-note-copy {
   display: flex;
   flex-direction: column;
@@ -878,34 +875,35 @@
   border-width: 0;
 }
 .island-layout .app-shell-main {
-  gap: var(--island-gap);
+  gap: 0;
   background: transparent;
-}
-.island-layout .app-shell-header,
-.island-layout .app-shell-body {
-  border: 1px solid var(--island-edge);
-  border-radius: 10px;
-  background: var(--ds-canvas);
-  box-shadow: var(--island-shadow);
 }
 .island-layout .app-shell-header {
   position: relative;
   z-index: 20;
+  border: 1px solid var(--island-edge);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  background: var(--bg-secondary);
+  box-shadow: none;
+}
+.island-layout .app-shell-body {
+  border: 1px solid var(--island-edge);
+  border-top: 1px solid var(--ds-border);
+  border-radius: 0 0 10px 10px;
+  background: var(--ds-canvas);
+  box-shadow: var(--island-shadow);
+  overflow: hidden;
 }
 .island-layout .workspace-header,
 .island-layout .editor-toolbar {
-  border-radius: 9px;
+  border-radius: 0;
 }
 .island-layout .editor-tabbar {
   border-bottom: 0;
-  padding-top: 4px;
 }
-.island-layout .editor-tab.active {
-  margin-bottom: 0;
-  padding-bottom: 0;
-  border-color: color-mix(in srgb, var(--ds-border) 65%, transparent);
-}
-.island-layout .app-shell-body {
+.island-layout .editor-container {
+  border-radius: 0 0 9px 9px;
   overflow: hidden;
 }
 .island-layout .app-shell-activity {
@@ -938,10 +936,6 @@
 }
 .island-layout .editor-reference-tabs button.active {
   background: var(--ds-surface);
-}
-.island-layout .editor-container {
-  border-radius: 10px;
-  overflow: hidden;
 }
 .island-layout .app-shell-notice-layer {
   top: 24px;
@@ -1121,8 +1115,16 @@
   position: static;
   inset: auto;
   z-index: auto;
-  width: 32px;
-  height: 32px;
-  margin: 0 calc(var(--ds-focus-width) + var(--ds-focus-offset)) 0 12px;
+  width: 28px;
+  height: 28px;
+  margin: 0 4px 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ds-text-secondary);
   box-shadow: none;
+}
+.island-layout .app-shell-sidebar-expand:hover {
+  background: var(--ds-surface-hover);
+  color: var(--ds-text-primary);
 }

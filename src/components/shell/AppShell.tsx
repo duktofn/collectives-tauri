@@ -65,7 +65,7 @@ export function AppShell(props: AppShellProps) {
         hide();
         return;
       }
-      if (slot?.contains(document.activeElement))
+      if (slot?.contains(document.activeElement) && keyboardNavigation)
         document.querySelector<HTMLButtonElement>('[aria-label="Expand sidebar"]')?.focus();
       setPeeking(false);
     }, 200);
@@ -159,7 +159,7 @@ export function AppShell(props: AppShellProps) {
               title="Expand sidebar"
               onClick={() => props.onExpandSidebar?.()}
             >
-              <Icon name="menu" size={18} aria-hidden="true" />
+              <Icon name="panel-left" size={16} aria-hidden="true" />
             </button>
           </Show>
           {props.workspaceHeader}

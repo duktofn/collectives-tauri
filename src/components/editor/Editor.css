@@ -10,10 +10,10 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--color-border);
-  background-color: var(--bg-secondary);
-  height: 48px;
+  padding: 0 6px;
+  border-bottom: 0;
+  background-color: transparent;
+  height: 40px;
   flex-shrink: 0;
 }
 
@@ -496,7 +496,6 @@
 .editor-scrollbar:hover .editor-scrollbar-thumb,
 .editor-scrollbar.is-dragging .editor-scrollbar-thumb { background: var(--color-text-secondary); }
 .editor-scrollbar:focus-visible { outline: none; }
-.editor-scrollbar:focus-visible .editor-scrollbar-thumb { outline: 1px solid var(--color-accent); outline-offset: 1px; }
 .editor-mode-island {
   position: absolute;
   right: 16px;
@@ -533,9 +532,9 @@
   color: var(--color-text-primary);
   border-color: var(--color-border);
 }
+.editor-refresh-island:focus,
 .editor-refresh-island:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+  outline: none;
 }
 .editor-refresh-island.is-refreshing svg {
   animation: editor-refresh-spin 360ms ease-out;
@@ -1082,8 +1081,7 @@
 
 .cm-table-widget td:focus-visible,
 .cm-table-widget th:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -2px;
+  outline: none;
 }
 
 .cm-table-control-group {
@@ -1182,8 +1180,7 @@
 }
 
 .btn-table-control:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+  outline: none;
 }
 
 .btn-table-control:disabled {
@@ -1234,7 +1231,7 @@
 .chart-actions-host { position: absolute; top: 8px; right: 8px; z-index: 5; }
 .chart-menu-trigger { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border-radius: 7px; border: 1px solid var(--color-border); color: var(--color-text-secondary); background: var(--bg-primary); cursor: pointer; opacity: 0; transition: opacity 120ms; }
 .cm-chart-widget-container:hover .chart-menu-trigger, .cm-chart-widget-container:focus-within .chart-menu-trigger, .chart-menu-trigger[aria-expanded="true"] { opacity: 1; }
-.chart-menu-trigger:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.chart-menu-trigger:focus-visible { outline: none; }
 .chart-percentage-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 5px 12px; margin-top: 12px; }
 .chart-percentage-legend[hidden] { display: none; }
 .chart-percentage-item { display: flex; align-items: center; gap: 7px; padding: 5px 7px; min-width: 0; border: 0; border-radius: 5px; background: transparent; color: var(--color-text-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
@@ -1243,7 +1240,7 @@
 .chart-percentage-item strong { margin-left: auto; font-variant-numeric: tabular-nums; }
 .chart-percentage-item.is-hidden { opacity: 0.5; text-decoration: line-through; }
 .chart-percentage-swatch { display: inline-block; flex: 0 0 9px; height: 9px; border-radius: 3px; }
-.chart-percentage-item:focus-visible { outline: 2px solid var(--color-accent); }
+.chart-percentage-item:focus-visible { outline: none; }
 @media (hover: none) { .chart-menu-trigger { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .chart-menu-trigger { transition: none; } }
 
@@ -1365,9 +1362,7 @@
 }
 
 .cm-codeblock-language-name:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 4px;
-  border-radius: 2px;
+  outline: none;
 }
 
 .cm-codeblock-language-name:disabled {

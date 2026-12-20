@@ -197,9 +197,10 @@ export function CollectionPicker(props: CollectionPickerProps) {
         aria-controls="collection-picker-listbox"
         onKeyDown={handleCollectionPickerKeyDown}
       >
-        <Icon name="folder" size={13} class="vault-icon" />
+        <Icon name="folder" size={13} class="topbar-collection-icon" />
+        <span class="topbar-collection-kicker">Collection</span>
         <span class="active-col-name">{activeCol()?.name || "Choose a collection"}</span>
-        <Icon name="chevron-down" size={11} class="topbar-collection-chevron" />
+        <Icon name="chevron-down" size={12} class="topbar-collection-chevron" />
       </button>
       <Show when={isDropdownOpen()}>
         <div class="sidebar-dropdown topbar-collection-dropdown">

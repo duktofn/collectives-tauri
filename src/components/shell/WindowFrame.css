@@ -1,5 +1,5 @@
 .app-window-frame {
-  --window-titlebar-height: 38px;
+  --window-titlebar-height: 40px;
   display: flex;
   flex-direction: column;
   width: 100vw;
@@ -74,37 +74,53 @@
 .topbar-collection-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  max-width: 240px;
-  padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
+  gap: 7px;
+  height: 28px;
+  max-width: 280px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 34%, var(--color-border));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--color-accent) 12%, var(--bg-primary));
   color: var(--color-text-primary);
   font-family: var(--font-body);
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 600;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 .topbar-collection-trigger:hover,
 .topbar-collection-trigger[aria-expanded='true'] {
-  background: var(--bg-hover);
-  border-color: var(--color-border);
+  background: color-mix(in srgb, var(--color-accent) 20%, var(--bg-primary));
+  border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border));
 }
+.topbar-collection-trigger:focus,
 .topbar-collection-trigger:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
+  outline: none;
+}
+.topbar-collection-icon {
+  color: var(--color-accent);
+  flex-shrink: 0;
+}
+.topbar-collection-kicker {
+  font-size: 10px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-accent);
+  opacity: 0.92;
+  flex-shrink: 0;
 }
 .topbar-collection-trigger .active-col-name {
-  max-width: 180px;
+  max-width: 170px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--color-text-primary);
+  font-weight: 650;
 }
 .topbar-collection-chevron {
-  opacity: 0.65;
+  color: var(--color-text-secondary);
+  opacity: 0.8;
   flex-shrink: 0;
 }
 .topbar-collection-dropdown {
@@ -151,9 +167,9 @@
 .window-controls button:hover {
   background: var(--bg-hover);
 }
+.window-controls button:focus,
 .window-controls button:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: -3px;
+  outline: none;
 }
 .window-controls button.window-close:hover {
   background: #c42b1c;
@@ -174,8 +190,8 @@
   height: 100%;
 }
 :root[data-window-frame='custom'] .modal-layer-overlay {
-  top: 39px;
+  top: 41px;
 }
 :root[data-window-frame='custom'] .app-notice {
-  top: 52px;
+  top: 54px;
 }

@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Refine the topbar, sidebar, and editor header into a cleaner, unified 40px-aligned layout: highlight the topbar Collection switcher with a distinct accent-tinted pill, replace ambiguous three-bar icons with distinct `panel-left`, `panel-right`, and `file-search` icons, simplify the editor tab strip into aligned pill tabs merged directly onto the editor canvas, and remove browser-style keyboard focus outlines across UI controls.
 - Move the Collectives brand and collection switcher into the top window title bar (`WindowFrame`) so the sidebar devotes nearly all vertical space to the file tree.
 - Restyle the editor tab strip in an Obsidian-inspired rounded-tab style and remove the Back/Forward arrow buttons from the tab bar (keyboard history shortcuts remain available).
 - Hide inactive Markdown blockquote `>` markers in Write and Read modes (with nested quote indentation) while revealing them when editing the active quote line.

@@ -171,23 +171,17 @@ export function Sidebar(props: SidebarProps) {
               aria-label="Search note contents"
               title="Search in notes (Ctrl+Shift+F)"
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 6h10" />
-                <path d="M4 12h6" />
-                <path d="M4 18h6" />
-                <circle cx="16.5" cy="14.5" r="3.5" />
-                <path d="m19 17 2.5 2.5" />
-              </svg>
+              <Icon name="file-search" size={14} />
             </button>
           </Show>
         </Show>
         <button
           type="button"
           class="sidebar-icon-action sidebar-toggle-btn"
-          onClick={() => {
+          onClick={(event) => {
             const open = uiStore.state.isSidebarOpen;
             uiStore.toggleSidebar();
-            if (open) {
+            if (open && event.detail === 0) {
               queueMicrotask(() =>
                 document.querySelector<HTMLButtonElement>('[aria-label="Expand sidebar"]')?.focus(),
               );
@@ -196,7 +190,7 @@ export function Sidebar(props: SidebarProps) {
           aria-label={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Pin sidebar"}
           title={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Pin sidebar"}
         >
-          <Icon name="menu" size={15} />
+          <Icon name="panel-left" size={15} />
         </button>
       </div>
 

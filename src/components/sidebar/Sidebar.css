@@ -62,9 +62,9 @@
   color: var(--color-text-primary);
 }
 
+.sidebar-title-selector:focus,
 .sidebar-title-selector:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 1px;
+  outline: none;
 }
 
 .sidebar-top-picker {

@@ -178,7 +178,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
             aria-expanded={uiStore.state.isReferencePanelOpen}
             onClick={() => uiStore.toggleReferencePanel()}
           >
-            <Icon name="list" size={16} />
+            <Icon name="panel-right" size={15} />
           </button>
         </Show>
       </div>

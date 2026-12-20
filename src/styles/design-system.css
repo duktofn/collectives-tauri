@@ -16,9 +16,10 @@ button,
   -webkit-tap-highlight-color: transparent;
 }
 
-:where(button, input, select, textarea, [tabindex]:not([tabindex="-1"])):focus-visible {
-  outline: var(--ds-focus-width) solid var(--ds-accent);
-  outline-offset: var(--ds-focus-offset);
+:where(button, input, select, textarea, a, summary, [tabindex]):focus,
+:where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
+  outline: none;
+  outline-offset: 0;
 }
 
 .ds-button,

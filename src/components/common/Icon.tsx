@@ -28,7 +28,10 @@ interface IconProps extends JSX.SvgSVGAttributes<SVGSVGElement> {
     | "list"
     | "more"
     | "clock"
-    | "copy";
+    | "copy"
+    | "panel-left"
+    | "panel-right"
+    | "file-search";
   size?: number;
 }
 
@@ -179,6 +182,26 @@ export function Icon(props: IconProps) {
       )}
       {props.name === "copy" && (
         <><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>
+      )}
+      {props.name === "panel-left" && (
+        <>
+          <rect width="18" height="18" x="3" y="3" rx="2" />
+          <path d="M9 3v18" />
+        </>
+      )}
+      {props.name === "panel-right" && (
+        <>
+          <rect width="18" height="18" x="3" y="3" rx="2" />
+          <path d="M15 3v18" />
+        </>
+      )}
+      {props.name === "file-search" && (
+        <>
+          <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+          <path d="M4.268 21a2 2 0 0 0 1.727 1H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3" />
+          <circle cx="7" cy="14" r="3" />
+          <path d="m9.5 16.5 2 2" />
+        </>
       )}
     </svg>
   );
