@@ -158,68 +158,16 @@
 | TASK-134 | [Improve editor typing quality of life](tasks/archive/TASK-134.md) | Done | 2026-12-20 |
 | TASK-135 | [Add bullet list spacing and standalone HTML View/Source modes](tasks/archive/TASK-135.md) | Done | 2026-12-20 |
 | TASK-136 | [Add Markdown and HTML formatting showcase sample files](tasks/archive/TASK-136.md) | Done | 2026-12-20 |
-| TASK-137 | Implement Obsidian-style progressive startup within 1s budget | On-Going | 2026-12-20 |
+| TASK-137 | [Implement Obsidian-style progressive startup within 1s budget](tasks/archive/TASK-137.md) | Done | 2026-12-20 |
 
 ## Active
-
-## TASK-137 — Implement Obsidian-style progressive startup within 1s budget
-
-**State:** On-Going
-**Current Step:** Step 1 — Add instant boot shell and startup theme cache
-
-### Description
-Redesign app startup to open immediately like Obsidian and progressively load subsystems in staged waves with a hard 1000 ms maximum delay ceiling: instant CSP-safe boot splash with cached theme, parallel critical-path settings + collections load, single-read last-note restore without flashing EmptyWorkspace, and non-blocking progressive hydration for IPC listeners, custom fonts, identity cache/watcher, entry validation, and recovery drafts.
-
-### Scope
-- `index.html`
-- `src/index.tsx`
-- `src/lib/startupThemeCache.ts` (new)
-- `src/lib/themeEngine.ts`
-- `src/workflows/startupScheduler.ts` (new)
-- `src/workflows/AppLifecycleWorkflow.ts`
-- `src/stores/collections.ts`
-- `src/App.tsx`
-- `src/components/shell/AppShell.css`
-- `src/workflows/startupScheduler.test.ts` (new)
-- `e2e/app-startup.spec.ts` (new)
-- `CHANGELOG.md`, `codebase.md`, `task.md`, `tasks/archive/TASK-137.md`
-
-### Related
-- `codebase.md → Stores and workflow coordination`, `codebase.md → Code Flow`, `decisions.md → DEC-016`
-
-### Requirements
-- [ ] Window displays an instant, CSP-safe branded boot screen (no inline script) matching the cached theme (`dark`/`light`/accent) before the main JS bundle finishes parsing
-- [ ] Critical startup path runs settings load, collections metadata load, and close-listener registration in parallel instead of serially
-- [ ] Restoring a prior collection opens metadata immediately (`deferBackgroundWork: true`) and opens the last note with a single `readFile` call while showing a sleek workspace loading stage instead of flashing EmptyWorkspace
-- [ ] Non-critical subsystems (collection event listeners, custom fonts, identity cache & filesystem watcher, entry validation, and recovery drafts) hydrate progressively in yielded waves clamped to a 1000 ms maximum startup budget
-- [ ] Hard 1000 ms deadline guarantees the workspace shell never stays in a startup-blocking state past 1s even if IPC or disk is slow, and cleans up all scheduled timers on unmount
-- [ ] All existing E2E contracts (including accessibility live-region rules and immediate dialog loading) remain green
-- [ ] Unit tests, browser E2E startup tests, typecheck, lint, contracts, and production build pass on Windows
-
-### Steps
-- [ ] Step 1 — Add instant CSP-safe boot splash in `index.html`, `src/lib/startupThemeCache.ts`, and `src/index.tsx` + cache hook in `themeEngine.ts` → verify: compiles cleanly and applies cached theme synchronously
-- [ ] Step 2 — Create `src/workflows/startupScheduler.ts` with 1000 ms budget ceiling and add deferred hydration support in `src/stores/collections.ts` → verify: scheduler unit tests pass
-- [ ] Step 3 — Refactor `AppLifecycleWorkflow.ts`, `App.tsx`, and `AppShell.css` for parallel critical startup + progressive background waves + Obsidian-style startup shell/status → verify: `npm run typecheck` and `npm run lint` pass
-- [ ] Step 4 — Add unit tests (`startupScheduler.test.ts`) and Playwright browser E2E startup test (`e2e/app-startup.spec.ts`) → verify: all unit and Playwright suites pass
-- [ ] Step 5 — Run full Windows gates (`typecheck`, `lint`, `check:contracts`, `test`, `build`, Playwright), update `CHANGELOG.md` and `codebase.md`, archive `TASK-137`, and commit cleanly → verify: all gates exit 0 and commit hash recorded
-
-### Handoff
-- Branch: `codex/phase-b-08-11`
-- Base commit: `213c95d`
-- Uncommitted files: `task.md` (plus pre-existing unrelated `.vscode/extensions.json`)
-- Next action: Implement `src/lib/startupThemeCache.ts`, update `index.html`, `src/index.tsx`, and `src/lib/themeEngine.ts`.
-- Blockers: none
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Created and started TASK-137 for Obsidian-style progressive startup within 1s budget.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-137: `8b20100` (2026-12-20), Obsidian-style progressive startup within 1000 ms budget (instant theme-aware boot splash, parallel settings/collections load, single-read last note, deferred watcher/validation/fonts/recovery waves); Windows typecheck/lint/contracts/456 unit/26 browser & Phase 6 accessibility/build passed.
 
 - TASK-136: `2a36563` (2026-12-20), comprehensive Markdown and standalone HTML showcase sample files; chart YAML/typecheck/lint passed.
 
