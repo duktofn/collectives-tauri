@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
-use tauri::Manager;
+#[cfg(feature = "tauri-runtime")]
+use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -342,6 +342,7 @@ fn write_settings_backup(backup_path: &Path, original: &[u8]) -> Result<(), Stri
 }
 
 // Tauri wrappers
+#[cfg(feature = "tauri-runtime")]
 pub fn get_settings_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let app_data = app
         .path()
@@ -350,6 +351,7 @@ pub fn get_settings_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data.join("settings.json"))
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn load_settings(app: &AppHandle) -> Settings {
     match get_settings_file_path(app) {
         Ok(path) => load_settings_from_path(&path),
@@ -357,17 +359,20 @@ pub fn load_settings(app: &AppHandle) -> Settings {
     }
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn load_settings_checked(app: &AppHandle) -> Result<Settings, String> {
     let path = get_settings_file_path(app)
         .map_err(|error| format!("settings_storage_unavailable: {error}"))?;
     load_settings_checked_from_path(&path)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn save_settings(app: &AppHandle, settings: Settings) -> Result<(), String> {
     let path = get_settings_file_path(app)?;
     save_settings_to_path(&path, &settings)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn recover_settings(app: &AppHandle, settings: Settings) -> Result<Option<String>, String> {
     let path = get_settings_file_path(app)
         .map_err(|error| format!("settings_storage_unavailable: {error}"))?;

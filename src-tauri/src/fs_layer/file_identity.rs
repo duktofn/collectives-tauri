@@ -2,6 +2,7 @@ use file_id::{get_file_id, FileId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(feature = "tauri-runtime")]
 use tauri::{AppHandle, State};
 
 pub struct FileIdentityCache {
@@ -65,6 +66,38 @@ pub fn scan_dir_for_id_recursive(dir: &Path, target_id: FileId, depth: usize) ->
     None
 }
 
+pub fn initialize_identity_cache_from_dir(
+    collections_dir: &Path,
+    cache_state: &FileIdentityCache,
+    collection_id: &str,
+) -> Result<(), String> {
+    cache_state.clear();
+    let collection =
+        crate::collection::manager::load_collection_from_path(collections_dir, collection_id)?;
+    cache_collection_entries(&collection.entries, cache_state);
+    Ok(())
+}
+
+fn cache_collection_entries(
+    entries: &[crate::collection::model::Entry],
+    cache: &FileIdentityCache,
+) {
+    for entry in entries {
+        match entry {
+            crate::collection::model::Entry::File { id, path } => {
+                cache.insert(id.clone(), Path::new(path));
+            }
+            crate::collection::model::Entry::FolderRef { id, path } => {
+                cache.insert(id.clone(), Path::new(path));
+            }
+            crate::collection::model::Entry::Group { children, .. } => {
+                cache_collection_entries(children, cache);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tauri-runtime")]
 pub fn initialize_identity_cache(
     app: AppHandle,
     cache_state: State<'_, FileIdentityCache>,
@@ -73,46 +106,18 @@ pub fn initialize_identity_cache(
     initialize_identity_cache_with_cache(&app, &cache_state, &collection_id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn initialize_identity_cache_with_cache(
     app: &AppHandle,
     cache_state: &FileIdentityCache,
     collection_id: &str,
 ) -> Result<(), String> {
-    cache_state.clear();
-    let collection = crate::collection::load_collection(app, collection_id)?;
-
-    fn cache_entries(entries: &[crate::collection::model::Entry], cache: &FileIdentityCache) {
-        for entry in entries {
-            match entry {
-                crate::collection::model::Entry::File { id, path } => {
-                    cache.insert(id.clone(), Path::new(path));
-                }
-                crate::collection::model::Entry::FolderRef { id, path } => {
-                    cache.insert(id.clone(), Path::new(path));
-                }
-                crate::collection::model::Entry::Group { children, .. } => {
-                    cache_entries(children, cache);
-                }
-            }
-        }
-    }
-
-    cache_entries(&collection.entries, cache_state);
-    Ok(())
+    let dir = crate::collection::manager::get_collections_dir(app)?;
+    initialize_identity_cache_from_dir(&dir, cache_state, collection_id)
 }
 
-pub fn detect_moved_entry(
-    app: AppHandle,
-    cache_state: State<'_, FileIdentityCache>,
-    collection_id: String,
-    entry_id: String,
-    old_path: String,
-) -> Result<Option<String>, String> {
-    detect_moved_entry_with_cache(&app, &cache_state, &collection_id, &entry_id, &old_path)
-}
-
-pub fn detect_moved_entry_with_cache(
-    app: &AppHandle,
+pub fn detect_moved_entry_from_dir(
+    collections_dir: &Path,
     cache_state: &FileIdentityCache,
     collection_id: &str,
     entry_id: &str,
@@ -122,7 +127,8 @@ pub fn detect_moved_entry_with_cache(
         return Ok(None);
     };
 
-    let collection = crate::collection::load_collection(app, collection_id)?;
+    let collection =
+        crate::collection::manager::load_collection_from_path(collections_dir, collection_id)?;
     let mut candidate_folders = std::collections::HashSet::new();
 
     if let Some(parent) = Path::new(&old_path).parent() {
@@ -166,6 +172,29 @@ pub fn detect_moved_entry_with_cache(
     }
 
     Ok(None)
+}
+
+#[cfg(feature = "tauri-runtime")]
+pub fn detect_moved_entry(
+    app: AppHandle,
+    cache_state: State<'_, FileIdentityCache>,
+    collection_id: String,
+    entry_id: String,
+    old_path: String,
+) -> Result<Option<String>, String> {
+    detect_moved_entry_with_cache(&app, &cache_state, &collection_id, &entry_id, &old_path)
+}
+
+#[cfg(feature = "tauri-runtime")]
+pub fn detect_moved_entry_with_cache(
+    app: &AppHandle,
+    cache_state: &FileIdentityCache,
+    collection_id: &str,
+    entry_id: &str,
+    old_path: &str,
+) -> Result<Option<String>, String> {
+    let dir = crate::collection::manager::get_collections_dir(app)?;
+    detect_moved_entry_from_dir(&dir, cache_state, collection_id, entry_id, old_path)
 }
 
 #[cfg(test)]

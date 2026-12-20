@@ -1,6 +1,7 @@
 pub mod application;
 pub mod collection;
 pub mod commands;
+pub mod event_sink;
 pub mod file_capabilities_generated;
 pub mod font_manager;
 pub mod fs_layer;
@@ -8,14 +9,17 @@ pub mod fs_ops;
 pub mod ipc;
 pub mod link_index;
 pub mod metadata;
+pub mod platform_paths;
 pub mod repositories;
 pub mod safety_error;
 pub mod settings;
 pub mod text_files;
 pub mod theme_io;
 
+#[cfg(feature = "tauri-runtime")]
 use tauri::Manager;
 
+#[cfg(feature = "tauri-runtime")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

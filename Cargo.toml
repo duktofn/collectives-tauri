@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["src-tauri", "crates/collectives-gpui"]
+
+# CMake Debug links zlib-ng to MSVCRTD; Rust's MSVC builds use MSVCRT.
+# The test profile inherits this package override from dev. (DEC-009)
+[profile.dev.package.libz-ng-sys]
+opt-level = 1

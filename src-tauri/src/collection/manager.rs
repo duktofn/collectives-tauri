@@ -2,8 +2,8 @@ use crate::collection::model::{Collection, Entry};
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
-use tauri::Manager;
+#[cfg(feature = "tauri-runtime")]
+use tauri::{AppHandle, Manager};
 
 // Core filesystem operations (generic and testable)
 pub fn save_collection_to_path(
@@ -251,6 +251,7 @@ pub fn validate_collection_name_in_path(
 }
 
 // Tauri wrappers
+#[cfg(feature = "tauri-runtime")]
 pub fn get_collections_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let app_data = app
         .path()
@@ -264,21 +265,25 @@ pub fn get_collections_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(collections_dir)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn save_collection(app: &AppHandle, collection: &Collection) -> Result<(), String> {
     let dir = get_collections_dir(app)?;
     save_collection_to_path(&dir, collection)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn load_collection(app: &AppHandle, id: &str) -> Result<Collection, String> {
     let dir = get_collections_dir(app)?;
     load_collection_from_path(&dir, id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn delete_collection(app: &AppHandle, id: &str) -> Result<(), String> {
     let dir = get_collections_dir(app)?;
     delete_collection_from_path(&dir, id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn get_all_collections(app: &AppHandle) -> Result<Vec<Collection>, String> {
     let dir = get_collections_dir(app)?;
     get_all_collections_from_path(&dir)
@@ -459,6 +464,7 @@ pub fn find_entry_by_id<'a>(entries: &'a [Entry], id: &str) -> Option<&'a Entry>
 }
 
 // AppHandle wrappers for commands
+#[cfg(feature = "tauri-runtime")]
 pub fn add_entry_to_collection(
     app: &AppHandle,
     collection_id: &str,
@@ -469,6 +475,7 @@ pub fn add_entry_to_collection(
     add_entry_to_collection_path(&dir, collection_id, parent_path, entry)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn remove_entry_from_collection(
     app: &AppHandle,
     collection_id: &str,
@@ -478,6 +485,7 @@ pub fn remove_entry_from_collection(
     remove_entry_from_collection_path(&dir, collection_id, entry_id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn move_entry_in_collection(
     app: &AppHandle,
     collection_id: &str,

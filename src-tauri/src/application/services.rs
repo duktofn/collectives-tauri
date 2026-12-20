@@ -2,7 +2,9 @@ pub use crate::application::domain::{
     BrokenEntry, Collection, CustomFont, Entry, FileSnapshot, FsEntry, NoteLinkCandidate,
     ResolveCandidate, Settings, ZipConflict,
 };
+use crate::event_sink::{BackendEvent, CollectionChangeKind, EventSink};
 use crate::metadata::{SqliteMetadataLinkRepository, SqliteMetadataRepository};
+use crate::platform_paths::AppPaths;
 use crate::repositories::adapters::{
     AppFilesystemRepository, AppSettingsRepository, ArchiveRepository as ArchiveAdapter,
     DocumentFileRepository,
@@ -24,6 +26,7 @@ const MAX_NOTE_LINK_READ_BYTES: u64 = MAX_NOTE_LINK_DOCUMENT_BYTES + 1;
 
 #[derive(Clone)]
 pub struct AppServices {
+    pub paths: Option<AppPaths>,
     pub collections: Arc<dyn CollectionRepository>,
     pub archive: Arc<dyn ArchiveRepository>,
     pub documents: Arc<dyn DocumentRepository>,
@@ -31,23 +34,31 @@ pub struct AppServices {
     pub links: Arc<dyn LinkRepository>,
     pub filesystem: Arc<dyn FilesystemRepository>,
     pub metadata: Option<Arc<dyn MetadataRepository>>,
+    pub event_sink: Option<Arc<dyn EventSink>>,
+    #[cfg(feature = "tauri-runtime")]
     pub app: Option<tauri::AppHandle>,
     pub templates: Arc<TemplateRepository>,
     pub quick_notes: Arc<crate::repositories::quick_notes::QuickNoteRepository>,
 }
 
 impl AppServices {
-    pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
-        let sqlite_metadata = Arc::new(SqliteMetadataRepository::from_app(app)?);
+    pub fn from_paths(
+        paths: &AppPaths,
+        event_sink: Option<Arc<dyn EventSink>>,
+    ) -> Result<Self, String> {
+        let sqlite_metadata = Arc::new(SqliteMetadataRepository::from_paths(paths)?);
         let collections_dir = sqlite_metadata.collections_dir().to_path_buf();
         let collections = sqlite_metadata.clone();
-        let archive = Arc::new(ArchiveAdapter::new(app));
+        let archive = Arc::new(ArchiveAdapter::from_paths(paths));
         let documents = Arc::new(DocumentFileRepository);
-        let settings = Arc::new(AppSettingsRepository::new(app));
-        let templates = Arc::new(TemplateRepository::from_app(app)?);
+        let settings = Arc::new(AppSettingsRepository::from_paths(paths));
+        let templates = Arc::new(TemplateRepository::from_paths(paths)?);
         let links = Arc::new(SqliteMetadataLinkRepository::new(&collections_dir));
-        let filesystem = Arc::new(AppFilesystemRepository::new(app));
+        let filesystem = Arc::new(AppFilesystemRepository::from_paths(paths));
+        let quick_notes =
+            Arc::new(crate::repositories::quick_notes::QuickNoteRepository::from_paths(paths));
         Ok(Self {
+            paths: Some(paths.clone()),
             collections,
             archive,
             documents,
@@ -55,12 +66,22 @@ impl AppServices {
             links,
             filesystem,
             metadata: Some(sqlite_metadata),
-            app: Some(app.clone()),
+            event_sink,
+            #[cfg(feature = "tauri-runtime")]
+            app: None,
             templates,
-            quick_notes: Arc::new(
-                crate::repositories::quick_notes::QuickNoteRepository::from_app(app)?,
-            ),
+            quick_notes,
         })
+    }
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        let paths = AppPaths::from_app(app)?;
+        let sink: Arc<dyn EventSink> =
+            Arc::new(crate::event_sink::TauriEventSink::new(app.clone()));
+        let mut services = Self::from_paths(&paths, Some(sink))?;
+        services.app = Some(app.clone());
+        Ok(services)
     }
 
     pub fn from_repositories(
@@ -72,6 +93,7 @@ impl AppServices {
         filesystem: Arc<dyn FilesystemRepository>,
     ) -> Self {
         Self {
+            paths: None,
             collections,
             archive,
             documents,
@@ -79,6 +101,8 @@ impl AppServices {
             links,
             filesystem,
             metadata: None,
+            event_sink: None,
+            #[cfg(feature = "tauri-runtime")]
             app: None,
             quick_notes: Arc::new(
                 crate::repositories::quick_notes::QuickNoteRepository::in_memory()
@@ -88,6 +112,12 @@ impl AppServices {
                 TemplateRepository::in_memory()
                     .expect("in-memory custom template repository should initialize"),
             ),
+        }
+    }
+
+    pub fn emit_event(&self, event: BackendEvent) {
+        if let Some(sink) = &self.event_sink {
+            sink.emit(event);
         }
     }
 }
@@ -116,20 +146,15 @@ pub fn apply_collection_mutation_v2(
             )
         })?
         .apply_mutation(request)?;
-    if let Some(app) = &services.app {
-        use tauri::Emitter;
-        app.emit(
-            "collection-delta-v2",
-            crate::ipc::dto::CollectionDeltaV2 {
-                collection_id: result.collection_id.clone(),
-                revision: result.revision,
-                mutation_id: result.mutation_id.clone(),
-                changes: result.changes.clone(),
-                origin: "ui".to_string(),
-            },
-        )
-        .map_err(|error| SafetyError::new("metadata_event_failed", error.to_string()))?;
-    }
+    services.emit_event(BackendEvent::CollectionMetadataChangedV2(
+        crate::ipc::dto::CollectionDeltaV2 {
+            collection_id: result.collection_id.clone(),
+            revision: result.revision,
+            mutation_id: result.mutation_id.clone(),
+            changes: result.changes.clone(),
+            origin: "ui".to_string(),
+        },
+    ));
     Ok(result)
 }
 
@@ -165,7 +190,7 @@ pub fn migration_retry(
 
 pub fn reconcile_collection_snapshot(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     collection_id: String,
     specs: Vec<crate::fs_layer::watcher::WatchSpec>,
 ) -> Result<crate::metadata::MetadataSnapshot, SafetyError> {
@@ -203,26 +228,56 @@ pub fn create_collection(services: &AppServices, name: String) -> Result<Collect
         metadata: None,
     };
     services.collections.save(&collection)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id: collection.id.clone(),
+        kind: CollectionChangeKind::Created,
+    });
     Ok(collection)
 }
 
 pub fn update_collection(services: &AppServices, mut collection: Collection) -> Result<(), String> {
     collection.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let id = collection.id.clone();
     services.collections.save(&collection)?;
-    services.links.update_collection(&collection)
+    services.links.update_collection(&collection)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id: id,
+        kind: CollectionChangeKind::Updated,
+    });
+    Ok(())
 }
 
 pub fn delete_collection(services: &AppServices, id: String) -> Result<(), String> {
     services.collections.delete(&id)?;
-    services.links.clear_collection(&id)
+    services.links.clear_collection(&id)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id: id,
+        kind: CollectionChangeKind::Deleted,
+    });
+    Ok(())
 }
 
 pub fn load_settings(services: &AppServices) -> Settings {
     services.settings.load()
 }
 
+pub fn load_settings_checked(services: &AppServices) -> Result<Settings, String> {
+    services.settings.load_checked()
+}
+
 pub fn save_settings(services: &AppServices, settings: Settings) -> Result<(), String> {
-    services.settings.save(settings)
+    services.settings.save(settings.clone())?;
+    services.emit_event(BackendEvent::SettingsChanged(Box::new(settings)));
+    Ok(())
+}
+
+pub fn recover_settings(
+    services: &AppServices,
+    settings: Settings,
+) -> Result<Option<String>, String> {
+    let backup = services.settings.recover(settings.clone())?;
+    services.emit_event(BackendEvent::SettingsChanged(Box::new(settings)));
+    Ok(backup)
 }
 
 pub fn list_custom_templates(
@@ -311,6 +366,10 @@ pub fn add_entry(
         .collections
         .add_entry(&collection_id, &parent_path, entry)?;
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(())
 }
 
@@ -323,6 +382,10 @@ pub fn remove_entry(
         .collections
         .remove_entry(&collection_id, &entry_id)?;
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(removed)
 }
 
@@ -333,7 +396,12 @@ pub fn delete_group_and_promote(
 ) -> Result<(), String> {
     services
         .collections
-        .delete_group_and_promote(&collection_id, &group_id)
+        .delete_group_and_promote(&collection_id, &group_id)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
+    Ok(())
 }
 
 pub fn move_entry(
@@ -347,6 +415,10 @@ pub fn move_entry(
         .collections
         .move_entry(&collection_id, &entry_id, &parent_path, new_index)?;
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(())
 }
 
@@ -365,6 +437,10 @@ pub fn create_group(
         .collections
         .add_entry(&collection_id, &parent_path, entry.clone())?;
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(entry)
 }
 
@@ -398,7 +474,12 @@ pub fn rename_group(
         return Err(format!("Group with ID {} not found", group_id));
     }
     collection.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    services.collections.save(&collection)
+    services.collections.save(&collection)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
+    Ok(())
 }
 
 pub fn add_file_entries(
@@ -418,6 +499,10 @@ pub fn add_file_entries(
         added.push(entry);
     }
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(added)
 }
 
@@ -434,6 +519,10 @@ pub fn add_folder_ref(
         .collections
         .add_entry(&collection_id, &[], entry.clone())?;
     update_collection_index(services, &collection_id);
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id,
+        kind: CollectionChangeKind::EntriesChanged,
+    });
     Ok(entry)
 }
 
@@ -880,6 +969,10 @@ pub fn import_folder(
 ) -> Result<Collection, String> {
     let collection = services.archive.import_folder(&path, &name)?;
     services.collections.save(&collection)?;
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id: collection.id.clone(),
+        kind: CollectionChangeKind::Created,
+    });
     Ok(collection)
 }
 
@@ -931,6 +1024,10 @@ pub fn import_zip(
         .save(&collection)
         .map_err(SafetyError::from)?;
     services.links.update_collection(&collection).ok();
+    services.emit_event(BackendEvent::CollectionChanged {
+        collection_id: collection.id.clone(),
+        kind: CollectionChangeKind::Created,
+    });
     Ok(collection)
 }
 
@@ -988,7 +1085,7 @@ pub fn import_theme(
 
 pub fn watch_entry(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     path: String,
     entry_id: String,
 ) -> Result<(), String> {
@@ -997,7 +1094,7 @@ pub fn watch_entry(
 
 pub fn unwatch_entry(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     path: String,
 ) -> Result<(), String> {
     services.filesystem.unwatch_entry(state, &path)
@@ -1005,7 +1102,7 @@ pub fn unwatch_entry(
 
 pub fn watch_folder(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     path: String,
     entry_id: String,
 ) -> Result<(), String> {
@@ -1014,7 +1111,7 @@ pub fn watch_folder(
 
 pub fn unwatch_folder(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     path: String,
 ) -> Result<(), String> {
     services.filesystem.unwatch_folder(state, &path)
@@ -1022,14 +1119,14 @@ pub fn unwatch_folder(
 
 pub fn clear_watches(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
 ) -> Result<(), String> {
     services.filesystem.clear_watches(state)
 }
 
 pub fn sync_collection_watches(
     services: &AppServices,
-    state: &tauri::State<'_, crate::fs_layer::watcher::WatchState>,
+    state: &crate::fs_layer::watcher::WatchState,
     collection_id: String,
     specs: Vec<crate::fs_layer::watcher::WatchSpec>,
 ) -> Result<crate::fs_layer::watcher::WatchCursor, String> {
@@ -1040,7 +1137,7 @@ pub fn sync_collection_watches(
 
 pub fn initialize_identity_cache(
     services: &AppServices,
-    cache: &tauri::State<'_, crate::fs_layer::file_identity::FileIdentityCache>,
+    cache: &crate::fs_layer::file_identity::FileIdentityCache,
     collection_id: String,
 ) -> Result<(), String> {
     services
@@ -1050,7 +1147,7 @@ pub fn initialize_identity_cache(
 
 pub fn detect_moved_entry(
     services: &AppServices,
-    cache: &tauri::State<'_, crate::fs_layer::file_identity::FileIdentityCache>,
+    cache: &crate::fs_layer::file_identity::FileIdentityCache,
     collection_id: String,
     entry_id: String,
     old_path: String,

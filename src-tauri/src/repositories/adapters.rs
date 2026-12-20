@@ -1,8 +1,8 @@
-use crate::collection::model::Collection;
-use crate::collection::model::Entry;
+use crate::collection::model::{Collection, Entry};
 use crate::fs_layer::file_identity::FileIdentityCache;
 use crate::fs_layer::watcher::WatchState;
 use crate::fs_ops::FsEntry;
+use crate::platform_paths::AppPaths;
 use crate::repositories::documents::DocumentSnapshot;
 use crate::repositories::ports::{
     ArchiveRepository as ArchiveRepositoryPort, CollectionRepository as CollectionRepositoryPort,
@@ -14,49 +14,71 @@ use crate::settings::{CustomFont, Settings};
 use crate::{collection, link_index};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "tauri-runtime")]
 use tauri::{AppHandle, Manager};
 
 #[derive(Clone)]
 pub struct JsonCollectionRepository {
-    app: AppHandle,
+    paths: AppPaths,
 }
 
 impl JsonCollectionRepository {
-    pub fn new(app: &AppHandle) -> Self {
-        Self { app: app.clone() }
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            paths: paths.clone(),
+        }
     }
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn new(app: &AppHandle) -> Result<Self, String> {
+        Ok(Self::from_paths(&AppPaths::from_app(app)?))
+    }
+
     pub fn get_all(&self) -> Result<Vec<Collection>, String> {
-        collection::get_all_collections(&self.app)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::get_all_collections_from_path(&dir)
     }
+
     pub fn save(&self, collection: &Collection) -> Result<(), String> {
-        collection::save_collection(&self.app, collection)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::save_collection_to_path(&dir, collection)
     }
 }
 
 impl CollectionRepositoryPort for JsonCollectionRepository {
     fn get_all(&self) -> Result<Vec<Collection>, String> {
-        collection::get_all_collections(&self.app)
+        JsonCollectionRepository::get_all(self)
     }
+
     fn load(&self, id: &str) -> Result<Collection, String> {
-        collection::load_collection(&self.app, id)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::load_collection_from_path(&dir, id)
     }
+
     fn save(&self, collection: &Collection) -> Result<(), String> {
-        collection::save_collection(&self.app, collection)
+        JsonCollectionRepository::save(self, collection)
     }
+
     fn delete(&self, id: &str) -> Result<(), String> {
-        collection::delete_collection(&self.app, id)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::delete_collection_from_path(&dir, id)
     }
+
     fn add_entry(
         &self,
         collection_id: &str,
         parent_path: &[usize],
         entry: Entry,
     ) -> Result<(), String> {
-        collection::add_entry_to_collection(&self.app, collection_id, parent_path, entry)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::add_entry_to_collection_path(&dir, collection_id, parent_path, entry)
     }
+
     fn remove_entry(&self, collection_id: &str, entry_id: &str) -> Result<Entry, String> {
-        collection::remove_entry_from_collection(&self.app, collection_id, entry_id)
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::remove_entry_from_collection_path(&dir, collection_id, entry_id)
     }
+
     fn move_entry(
         &self,
         collection_id: &str,
@@ -64,16 +86,18 @@ impl CollectionRepositoryPort for JsonCollectionRepository {
         parent_path: &[usize],
         new_index: usize,
     ) -> Result<(), String> {
-        collection::move_entry_in_collection(
-            &self.app,
+        let dir = self.paths.ensure_collections_dir()?;
+        collection::manager::move_entry_in_collection_path(
+            &dir,
             collection_id,
             entry_id,
             parent_path,
             new_index,
         )
     }
+
     fn delete_group_and_promote(&self, collection_id: &str, group_id: &str) -> Result<(), String> {
-        let dir = collection::get_collections_dir(&self.app)?;
+        let dir = self.paths.ensure_collections_dir()?;
         collection::manager::delete_group_and_promote_to_collection_path(
             &dir,
             collection_id,
@@ -84,31 +108,42 @@ impl CollectionRepositoryPort for JsonCollectionRepository {
 
 #[derive(Clone)]
 pub struct ArchiveRepository {
-    app: AppHandle,
+    paths: AppPaths,
 }
 
 impl ArchiveRepository {
-    pub fn new(app: &AppHandle) -> Self {
-        Self { app: app.clone() }
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            paths: paths.clone(),
+        }
     }
-    pub fn app(&self) -> &AppHandle {
-        &self.app
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn new(app: &AppHandle) -> Result<Self, String> {
+        Ok(Self::from_paths(&AppPaths::from_app(app)?))
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
     }
 }
 
 impl ArchiveRepositoryPort for ArchiveRepository {
     fn import_folder(&self, path: &str, name: &str) -> Result<Collection, String> {
-        let dir = collection::get_collections_dir(&self.app)?;
+        let dir = self.paths.ensure_collections_dir()?;
         collection::archive::import_folder(&dir, Path::new(path), name)
     }
+
     fn export_folder(&self, collection_id: &str, destination: &str) -> Result<(), String> {
-        let dir = collection::get_collections_dir(&self.app)?;
+        let dir = self.paths.ensure_collections_dir()?;
         collection::archive::export_to_folder(&dir, collection_id, Path::new(destination))
     }
+
     fn export_zip(&self, collection_id: &str, destination: &str) -> Result<(), String> {
-        let dir = collection::get_collections_dir(&self.app)?;
+        let dir = self.paths.ensure_collections_dir()?;
         collection::archive::export_to_zip(&dir, collection_id, Path::new(destination))
     }
+
     fn check_zip_conflicts(
         &self,
         zip_path: &str,
@@ -116,13 +151,14 @@ impl ArchiveRepositoryPort for ArchiveRepository {
     ) -> Result<Vec<crate::collection::archive::ZipConflict>, String> {
         collection::archive::check_zip_conflicts(Path::new(zip_path), Path::new(destination))
     }
+
     fn import_zip(
         &self,
         zip_path: &str,
         destination: &str,
         resolutions: std::collections::HashMap<String, String>,
     ) -> Result<Collection, String> {
-        let dir = collection::get_collections_dir(&self.app)?;
+        let dir = self.paths.ensure_collections_dir()?;
         collection::archive::import_zip(
             &dir,
             Path::new(zip_path),
@@ -144,6 +180,11 @@ impl SqliteLinkRepository {
         }
     }
 
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self::new(paths.legacy_link_index_db_path())
+    }
+
+    #[cfg(feature = "tauri-runtime")]
     pub fn from_app(app: &AppHandle) -> Result<Self, String> {
         let app_data = app
             .path()
@@ -244,6 +285,7 @@ impl DocumentRepository for DocumentFileRepository {
     ) -> Result<crate::application::domain::ContentSearchPage, String> {
         crate::repositories::content_search::search_note_content(indexed, query, offset, limit)
     }
+
     fn read(&self, path: &str) -> Result<DocumentSnapshot, SafetyError> {
         crate::repositories::documents::read_file(path.to_string())
     }
@@ -258,6 +300,7 @@ impl DocumentRepository for DocumentFileRepository {
             child_path.to_string(),
         )
     }
+
     fn write(
         &self,
         path: &str,
@@ -282,28 +325,39 @@ impl DocumentRepository for DocumentFileRepository {
 
 #[derive(Clone)]
 pub struct AppSettingsRepository {
-    app: AppHandle,
+    paths: AppPaths,
 }
 
 impl AppSettingsRepository {
-    pub fn new(app: &AppHandle) -> Self {
-        Self { app: app.clone() }
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            paths: paths.clone(),
+        }
     }
-    fn app_data(&self) -> Result<PathBuf, String> {
-        self.app
-            .path()
-            .app_data_dir()
-            .map_err(|error| error.to_string())
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn new(app: &AppHandle) -> Result<Self, String> {
+        Ok(Self::from_paths(&AppPaths::from_app(app)?))
     }
 }
 
 impl SettingsRepository for AppSettingsRepository {
     fn load(&self) -> Settings {
-        crate::settings::load_settings(&self.app)
+        crate::settings::load_settings_from_path(&self.paths.settings_path())
     }
+
+    fn load_checked(&self) -> Result<Settings, String> {
+        crate::settings::load_settings_checked_from_path(&self.paths.settings_path())
+    }
+
     fn save(&self, settings: Settings) -> Result<(), String> {
-        crate::settings::save_settings(&self.app, settings)
+        crate::settings::save_settings_to_path(&self.paths.settings_path(), &settings)
     }
+
+    fn recover(&self, settings: Settings) -> Result<Option<String>, String> {
+        crate::settings::recover_settings_to_path(&self.paths.settings_path(), &settings)
+    }
+
     fn import_font(
         &self,
         source: &str,
@@ -311,9 +365,15 @@ impl SettingsRepository for AppSettingsRepository {
         weight: &str,
         style: &str,
     ) -> Result<CustomFont, String> {
-        let dir = self.app_data()?;
-        crate::font_manager::import_font(&dir, Path::new(source), family, weight, style)
+        crate::font_manager::import_font(
+            self.paths.root(),
+            Path::new(source),
+            family,
+            weight,
+            style,
+        )
     }
+
     fn import_font_base64(
         &self,
         preferred_file_name: &str,
@@ -323,7 +383,7 @@ impl SettingsRepository for AppSettingsRepository {
         data_base64: &str,
     ) -> Result<CustomFont, String> {
         crate::font_manager::import_font_base64(
-            &self.app_data()?,
+            self.paths.root(),
             preferred_file_name,
             family,
             weight,
@@ -331,30 +391,41 @@ impl SettingsRepository for AppSettingsRepository {
             data_base64,
         )
     }
+
     fn delete_font(&self, file_name: &str) -> Result<(), String> {
-        crate::font_manager::delete_font(&self.app_data()?, file_name)
+        crate::font_manager::delete_font(self.paths.root(), file_name)
     }
+
     fn fonts_dir(&self) -> Result<String, String> {
-        Ok(crate::font_manager::get_fonts_dir(&self.app_data()?)
+        Ok(crate::font_manager::get_fonts_dir(self.paths.root())
             .to_string_lossy()
             .into_owned())
     }
+
     fn export_theme(&self, settings: &Settings, destination: &str) -> Result<(), String> {
-        crate::theme_io::export_theme(&self.app_data()?, settings, Path::new(destination))
+        crate::theme_io::export_theme(self.paths.root(), settings, Path::new(destination))
     }
+
     fn import_theme(&self, path: &str) -> Result<crate::theme_io::ImportedTheme, String> {
-        crate::theme_io::import_theme(&self.app_data()?, Path::new(path))
+        crate::theme_io::import_theme(self.paths.root(), Path::new(path))
     }
 }
 
 #[derive(Clone)]
 pub struct AppFilesystemRepository {
-    app: AppHandle,
+    paths: AppPaths,
 }
 
 impl AppFilesystemRepository {
-    pub fn new(app: &AppHandle) -> Self {
-        Self { app: app.clone() }
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            paths: paths.clone(),
+        }
+    }
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn new(app: &AppHandle) -> Result<Self, String> {
+        Ok(Self::from_paths(&AppPaths::from_app(app)?))
     }
 }
 
@@ -362,6 +433,7 @@ impl FilesystemRepository for AppFilesystemRepository {
     fn read_children(&self, path: &str) -> Result<Vec<FsEntry>, String> {
         crate::fs_ops::read_children(Path::new(path))
     }
+
     fn note_link_file_identity(
         &self,
         path: &str,
@@ -376,6 +448,7 @@ impl FilesystemRepository for AppFilesystemRepository {
             },
         )
     }
+
     fn read_folder_ref_children(
         &self,
         root_path: &str,
@@ -388,12 +461,15 @@ impl FilesystemRepository for AppFilesystemRepository {
             limit,
         )
     }
+
     fn normalize(&self, path: &str) -> String {
         crate::fs_ops::normalize_path(path)
     }
+
     fn exists(&self, path: &str) -> bool {
         Path::new(path).exists()
     }
+
     fn watch_entry(&self, state: &WatchState, path: &str, entry_id: &str) -> Result<(), String> {
         state
             .0
@@ -401,9 +477,11 @@ impl FilesystemRepository for AppFilesystemRepository {
             .unwrap()
             .watch_file(PathBuf::from(path), entry_id.to_string())
     }
+
     fn unwatch_entry(&self, state: &WatchState, path: &str) -> Result<(), String> {
         state.0.lock().unwrap().unwatch_file(PathBuf::from(path))
     }
+
     fn watch_folder(&self, state: &WatchState, path: &str, entry_id: &str) -> Result<(), String> {
         state
             .0
@@ -411,13 +489,16 @@ impl FilesystemRepository for AppFilesystemRepository {
             .unwrap()
             .watch_folder(PathBuf::from(path), entry_id.to_string())
     }
+
     fn unwatch_folder(&self, state: &WatchState, path: &str) -> Result<(), String> {
         state.0.lock().unwrap().unwatch_folder(PathBuf::from(path))
     }
+
     fn clear_watches(&self, state: &WatchState) -> Result<(), String> {
         state.0.lock().unwrap().clear_all();
         Ok(())
     }
+
     fn sync_collection_watches(
         &self,
         state: &WatchState,
@@ -428,17 +509,20 @@ impl FilesystemRepository for AppFilesystemRepository {
         manager.sync_collection_specs(collection_id.to_string(), specs.to_vec())?;
         Ok(manager.current_cursor())
     }
+
     fn initialize_identity_cache(
         &self,
         cache: &FileIdentityCache,
         collection_id: &str,
     ) -> Result<(), String> {
-        crate::fs_layer::file_identity::initialize_identity_cache_with_cache(
-            &self.app,
+        let dir = self.paths.ensure_collections_dir()?;
+        crate::fs_layer::file_identity::initialize_identity_cache_from_dir(
+            &dir,
             cache,
             collection_id,
         )
     }
+
     fn detect_moved_entry(
         &self,
         cache: &FileIdentityCache,
@@ -446,8 +530,9 @@ impl FilesystemRepository for AppFilesystemRepository {
         entry_id: &str,
         old_path: &str,
     ) -> Result<Option<String>, String> {
-        crate::fs_layer::file_identity::detect_moved_entry_with_cache(
-            &self.app,
+        let dir = self.paths.ensure_collections_dir()?;
+        crate::fs_layer::file_identity::detect_moved_entry_from_dir(
+            &dir,
             cache,
             collection_id,
             entry_id,

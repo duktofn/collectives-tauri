@@ -1,7 +1,5 @@
-use crate::ipc::dto::{
-    FileEventPayload, FilesystemChangeV2, FilesystemChangesV2, FolderEventPayload,
-    RenameEventPayload,
-};
+use crate::event_sink::{BackendEvent, EventSink, FsEntryChangeKind};
+use crate::ipc::dto::{FilesystemChangeV2, FilesystemChangesV2};
 use notify::{
     event::{ModifyKind, RenameMode},
     recommended_watcher, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -13,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::sync_channel, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+#[cfg(feature = "tauri-runtime")]
+use tauri::{AppHandle, State};
 use uuid::Uuid;
 
 pub struct WatchManager {
@@ -21,10 +20,11 @@ pub struct WatchManager {
     watched_files: Arc<Mutex<HashMap<PathBuf, String>>>,
     watched_folders: Arc<Mutex<HashMap<PathBuf, String>>>,
     collection_id: Arc<Mutex<String>>,
-    app_handle: Option<AppHandle>,
+    event_sink: Option<Arc<dyn EventSink>>,
     cursor: Arc<Mutex<WatchCursor>>,
 }
 
+#[derive(Clone)]
 pub struct WatchState(pub Arc<Mutex<WatchManager>>);
 
 #[derive(Debug, Clone)]
@@ -209,7 +209,7 @@ impl WatchManager {
             watched_files: Arc::new(Mutex::new(HashMap::new())),
             watched_folders: Arc::new(Mutex::new(HashMap::new())),
             collection_id: Arc::new(Mutex::new(String::new())),
-            app_handle: None,
+            event_sink: None,
             cursor: Arc::new(Mutex::new(WatchCursor {
                 stream_id: Uuid::new_v4().to_string(),
                 subscription_epoch: Uuid::new_v4().to_string(),
@@ -218,8 +218,13 @@ impl WatchManager {
         }
     }
 
+    #[cfg(feature = "tauri-runtime")]
     pub fn init(&mut self, app: AppHandle) -> Result<(), String> {
-        self.app_handle = Some(app.clone());
+        self.init_with_sink(Arc::new(crate::event_sink::TauriEventSink::new(app)))
+    }
+
+    pub fn init_with_sink(&mut self, sink: Arc<dyn EventSink>) -> Result<(), String> {
+        self.event_sink = Some(Arc::clone(&sink));
         let watched_files = Arc::clone(&self.watched_files);
         let watched_folders = Arc::clone(&self.watched_folders);
         let collection_id = Arc::clone(&self.collection_id);
@@ -237,14 +242,15 @@ impl WatchManager {
                 }
             }
         };
-        let worker_app = app.clone();
+        let worker_sink = Arc::clone(&sink);
         thread::spawn(move || {
             let mut cursor = WatchBatchCursor::with_shared(cursor_state);
             loop {
                 let first =
                     match receiver.recv_timeout(Duration::from_millis(WATCH_BATCH_WINDOW_MS)) {
                         Ok(event) => event,
-                        Err(_) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                 let mut events = vec![first];
                 while events.len() < WATCH_BATCH_MAX {
@@ -259,13 +265,32 @@ impl WatchManager {
                 let current_collection = collection_id.lock().unwrap().clone();
                 let mut changes = Vec::new();
                 for event in &events {
-                    emit_legacy_and_collect(&worker_app, event, &files, &folders, &mut changes);
+                    emit_legacy_and_collect(
+                        worker_sink.as_ref(),
+                        event,
+                        &files,
+                        &folders,
+                        &mut changes,
+                    );
                 }
                 if !changes.is_empty() || overflowed {
-                    let _ = worker_app.emit(
-                        "filesystem-changes-v2",
-                        cursor.next(current_collection.clone(), overflowed, changes),
+                    let batch = cursor.next(current_collection.clone(), overflowed, changes);
+                    let needs_rescan = batch.overflow;
+                    let rescan_info = (
+                        batch.collection_id.clone(),
+                        batch.stream_id.clone(),
+                        batch.subscription_epoch.clone(),
+                        batch.sequence,
                     );
+                    worker_sink.emit(BackendEvent::WatchChangesV2(batch));
+                    if needs_rescan {
+                        worker_sink.emit(BackendEvent::WatchRescanNeeded {
+                            collection_id: rescan_info.0,
+                            stream_id: rescan_info.1,
+                            subscription_epoch: rescan_info.2,
+                            sequence: rescan_info.3,
+                        });
+                    }
                 }
             }
         });
@@ -570,7 +595,7 @@ fn collect_test_events(
 }
 
 fn emit_legacy_and_collect(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     event: &notify::Event,
     files: &HashMap<PathBuf, String>,
     folders: &HashMap<PathBuf, String>,
@@ -585,14 +610,11 @@ fn emit_legacy_and_collect(
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() >= 2 => {
                     let old_path = crate::fs_ops::normalize_path(&event.paths[0].to_string_lossy());
                     let new_path = crate::fs_ops::normalize_path(&event.paths[1].to_string_lossy());
-                    let _ = app.emit(
-                        "entry-renamed",
-                        RenameEventPayload {
-                            entry_id: entry_id.clone(),
-                            old_path: old_path.clone(),
-                            new_path: new_path.clone(),
-                        },
-                    );
+                    sink.emit(BackendEvent::FsEntryChanged(FsEntryChangeKind::Renamed {
+                        entry_id: entry_id.clone(),
+                        old_path: old_path.clone(),
+                        new_path: new_path.clone(),
+                    }));
                     changes.push(FilesystemChangeV2 {
                         kind: "renamed".to_string(),
                         entry_id: Some(entry_id.clone()),
@@ -603,13 +625,10 @@ fn emit_legacy_and_collect(
                 }
                 EventKind::Modify(_) => {
                     let normalized = crate::fs_ops::normalize_path(&path.to_string_lossy());
-                    let _ = app.emit(
-                        "file-modified",
-                        FileEventPayload {
-                            entry_id: entry_id.clone(),
-                            path: normalized.clone(),
-                        },
-                    );
+                    sink.emit(BackendEvent::FsEntryChanged(FsEntryChangeKind::Modified {
+                        entry_id: entry_id.clone(),
+                        path: normalized.clone(),
+                    }));
                     changes.push(FilesystemChangeV2 {
                         kind: "modified".to_string(),
                         entry_id: Some(entry_id.clone()),
@@ -620,13 +639,10 @@ fn emit_legacy_and_collect(
                 }
                 EventKind::Remove(_) => {
                     let normalized = crate::fs_ops::normalize_path(&path.to_string_lossy());
-                    let _ = app.emit(
-                        "entry-deleted",
-                        FileEventPayload {
-                            entry_id: entry_id.clone(),
-                            path: normalized.clone(),
-                        },
-                    );
+                    sink.emit(BackendEvent::FsEntryChanged(FsEntryChangeKind::Deleted {
+                        entry_id: entry_id.clone(),
+                        path: normalized.clone(),
+                    }));
                     changes.push(FilesystemChangeV2 {
                         kind: "deleted".to_string(),
                         entry_id: Some(entry_id.clone()),
@@ -643,14 +659,13 @@ fn emit_legacy_and_collect(
                     let normalized_folder =
                         crate::fs_ops::normalize_path(&folder_path.to_string_lossy());
                     let normalized_path = crate::fs_ops::normalize_path(&path.to_string_lossy());
-                    let _ = app.emit(
-                        "folder-changed",
-                        FolderEventPayload {
+                    sink.emit(BackendEvent::FsEntryChanged(
+                        FsEntryChangeKind::FolderChanged {
                             entry_id: folder_entry_id.clone(),
                             path: normalized_folder.clone(),
                             changed_file_path: normalized_path.clone(),
                         },
-                    );
+                    ));
                     changes.push(FilesystemChangeV2 {
                         kind: "folder-changed".to_string(),
                         entry_id: Some(folder_entry_id.clone()),
@@ -664,6 +679,7 @@ fn emit_legacy_and_collect(
     }
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn watch_entry(
     state: State<'_, WatchState>,
     path: String,
@@ -673,11 +689,13 @@ pub fn watch_entry(
     manager.watch_file(PathBuf::from(&path), entry_id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn unwatch_entry(state: State<'_, WatchState>, path: String) -> Result<(), String> {
     let mut manager = state.0.lock().unwrap();
     manager.unwatch_file(PathBuf::from(&path))
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn watch_folder(
     state: State<'_, WatchState>,
     path: String,
@@ -687,11 +705,13 @@ pub fn watch_folder(
     manager.watch_folder(PathBuf::from(&path), entry_id)
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn unwatch_folder(state: State<'_, WatchState>, path: String) -> Result<(), String> {
     let mut manager = state.0.lock().unwrap();
     manager.unwatch_folder(PathBuf::from(&path))
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn clear_watches(state: State<'_, WatchState>) -> Result<(), String> {
     let mut manager = state.0.lock().unwrap();
     manager.clear_all();
@@ -704,7 +724,7 @@ mod tests {
 
     // Retaining WatchManager also retains Tauri UI imports which require
     // common-controls v6, supplied by the same resource as the application.
-    #[cfg(target_env = "msvc")]
+    #[cfg(all(feature = "tauri-runtime", target_env = "msvc"))]
     #[link(name = "resource", kind = "static")]
     extern "C" {}
 

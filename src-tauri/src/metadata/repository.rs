@@ -123,12 +123,18 @@ impl SqliteMetadataRepository {
         }
     }
 
-    pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
-        let collections_dir = crate::collection::manager::get_collections_dir(app)?;
+    pub fn from_paths(paths: &crate::platform_paths::AppPaths) -> Result<Self, String> {
+        let collections_dir = paths.ensure_collections_dir()?;
         MigrationService::new(&collections_dir)
             .migrate()
             .map_err(|error| error.to_string())?;
         Ok(Self::new(collections_dir))
+    }
+
+    #[cfg(feature = "tauri-runtime")]
+    pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        let paths = crate::platform_paths::AppPaths::from_app(app)?;
+        Self::from_paths(&paths)
     }
 
     pub fn collections_dir(&self) -> &Path {

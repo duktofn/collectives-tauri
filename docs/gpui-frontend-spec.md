@@ -2,7 +2,7 @@
 
 > **Branch:** `GPUI`  
 > **Target Platforms:** Windows (DirectX 11 / DirectWrite / Win32) & Linux (Wayland / X11 / wgpu)  
-> **Framework Stack:** Rust (`edition = "2024"`, `rustc 1.99.0+`), `gpui-kit = "1.0.0"` (`gpui = "=0.3.0"`, `gpui-component = "1.0.0"`, `gpui-base = "1.0.0"`), decoupled `tauri_app_lib` (`AppServices`, SQLite WAL repositories, BLAKE3 conditional document persistence, `notify` watcher v2), `rfd`, `open`, `pulldown-cmark`, `serde_yaml`.
+> **Framework Stack:** Rust (`edition = "2024"`, `rustc 1.99.0`), `gpui-kit = "0.10.0"` (`gpui-pre = "0.3.12"`, `gpui-component = "0.10.0"`, `gpui-base = "0.10.0"` — pinned to 0.10.0 for clean stable `rustc 1.99.0` compilation without Rust 1.100+ nightly items), decoupled `tauri_app_lib` (`AppServices`, SQLite WAL repositories, BLAKE3 conditional document persistence, `notify` watcher v2), `rfd`, `open`, `pulldown-cmark`, `serde_yaml`.
 
 ---
 

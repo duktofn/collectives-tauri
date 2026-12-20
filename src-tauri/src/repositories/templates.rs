@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(feature = "tauri-runtime")]
 use tauri::Manager;
 
 const TEMPLATE_SCHEMA_VERSION: i64 = 1;
@@ -76,6 +77,11 @@ pub struct TemplateRepository {
 }
 
 impl TemplateRepository {
+    pub fn from_paths(paths: &crate::platform_paths::AppPaths) -> Result<Self, String> {
+        Self::open(paths.templates_db_path())
+    }
+
+    #[cfg(feature = "tauri-runtime")]
     pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
         let app_data = app
             .path()

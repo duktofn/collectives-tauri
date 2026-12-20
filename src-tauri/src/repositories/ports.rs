@@ -113,7 +113,13 @@ pub trait DocumentRepository: Send + Sync {
 
 pub trait SettingsRepository: Send + Sync {
     fn load(&self) -> Settings;
+    fn load_checked(&self) -> Result<Settings, String> {
+        Ok(self.load())
+    }
     fn save(&self, settings: Settings) -> Result<(), String>;
+    fn recover(&self, settings: Settings) -> Result<Option<String>, String> {
+        self.save(settings).map(|()| None)
+    }
     fn import_font(
         &self,
         source: &str,

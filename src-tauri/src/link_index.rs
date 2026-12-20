@@ -1,8 +1,10 @@
 use crate::collection::{Collection, Entry};
 use rusqlite::{params, Connection};
-use std::path::{Path, PathBuf};
-use tauri::AppHandle;
-use tauri::Manager;
+use std::path::Path;
+#[cfg(feature = "tauri-runtime")]
+use std::path::PathBuf;
+#[cfg(feature = "tauri-runtime")]
+use tauri::{AppHandle, Manager};
 
 pub struct IndexEntry {
     pub display_name: String,
@@ -283,6 +285,7 @@ pub fn resolve_all_by_name(
 }
 
 // Tauri wrappers
+#[cfg(feature = "tauri-runtime")]
 pub fn get_db_path(app: &AppHandle) -> Result<PathBuf, String> {
     let app_data = app
         .path()
@@ -291,6 +294,7 @@ pub fn get_db_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data.join("link-index.db"))
 }
 
+#[cfg(feature = "tauri-runtime")]
 pub fn init_db(app: &AppHandle) -> Result<Connection, String> {
     let path = get_db_path(app)?;
     init_db_at_path(&path)

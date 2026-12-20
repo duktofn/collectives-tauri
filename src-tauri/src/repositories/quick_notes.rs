@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "tauri-runtime")]
 use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +52,11 @@ pub struct QuickNoteRepository {
 }
 
 impl QuickNoteRepository {
+    pub fn from_paths(paths: &crate::platform_paths::AppPaths) -> Self {
+        Self::lazy(paths.quick_notes_db_path())
+    }
+
+    #[cfg(feature = "tauri-runtime")]
     pub fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
         Ok(Self::lazy(
             app.path()
