@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Compact the sidebar header, collection switcher, and primary actions (New note, Quick Open, Search in notes) into a sleeker layout for more file-tree space, and keep the Files toolbar (add files, add folder, create group) pinned while scrolling.
+- Replace the top editor header with a VS Code-style multi-tab bar per collection with file-type icons, active top-accent indicator, unsaved dirty dots, click-to-switch, close buttons, middle-click close, horizontal wheel scroll, and `Ctrl+W` close.
 - Open Collectives immediately with a theme-aware boot splash and progressively hydrate background services (event listeners, custom fonts, filesystem watcher, entry validation, and recovery checks) within a 1-second maximum startup budget so the workspace and last note become interactive right away.
 - Add visual indentation, nesting depth spacing, marker breathing room, and subtle vertical separation for bullet and ordered list items in Markdown Write and Read modes.
 - Support Read (sandboxed rendered HTML preview) and Source modes for standalone `.html` and `.htm` files (skipping Write mode and keeping HTML unrendered inside Markdown notes).

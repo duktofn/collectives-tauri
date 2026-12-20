@@ -256,7 +256,7 @@ export function Sidebar(props: SidebarProps) {
         onKeyDown={handleCollectionPickerKeyDown}
       >
         <Icon name="folder" size={14} class="vault-icon" />
-        <span class="collection-picker-copy"><small>Collection</small><span class="active-col-name">{activeCol()?.name || "Choose a collection"}</span></span>
+        <span class="active-col-name">{activeCol()?.name || "Choose a collection"}</span>
         <Icon name="chevron-down" size={12} style={{ opacity: 0.6 }} />
       </button>
       <Show when={isDropdownOpen()}>
@@ -339,17 +339,39 @@ export function Sidebar(props: SidebarProps) {
 
       <Show when={activeCol()}>
         <div class="sidebar-primary-actions">
+          <button
+            class="btn btn-primary sidebar-new-note"
+            onClick={() => props.onNewNoteClick()}
+            title="New note (Ctrl+N)"
+          >
+            <Icon name="plus" size={14} /><span>New note</span>
+          </button>
           <Show when={props.onQuickOpen}>
-            <button type="button" class="sidebar-search" onClick={() => props.onQuickOpen?.()} aria-label="Quick Open">
-              <Icon name="search" size={16} /><span>Find a note…</span><kbd>Ctrl P</kbd>
+            <button
+              type="button"
+              class="sidebar-icon-action sidebar-search"
+              onClick={() => props.onQuickOpen?.()}
+              aria-label="Quick Open"
+              title="Find a note… (Ctrl+P)"
+            >
+              <Icon name="search" size={14} />
             </button>
           </Show>
-          <button class="btn btn-primary sidebar-new-note" onClick={() => props.onNewNoteClick()}>
-            <Icon name="plus" size={16} /><span>New note</span><kbd>Ctrl N</kbd>
-          </button>
           <Show when={props.onContentSearch}>
-            <button type="button" class="sidebar-content-search" onClick={() => props.onContentSearch?.()} aria-label="Search note contents">
-              <Icon name="search" size={14} /><span>Search in notes</span><span class="sidebar-search-shortcut">Ctrl Shift F</span>
+            <button
+              type="button"
+              class="sidebar-icon-action sidebar-content-search"
+              onClick={() => props.onContentSearch?.()}
+              aria-label="Search note contents"
+              title="Search in notes (Ctrl+Shift+F)"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 6h10" />
+                <path d="M4 12h6" />
+                <path d="M4 18h6" />
+                <circle cx="16.5" cy="14.5" r="3.5" />
+                <path d="m19 17 2.5 2.5" />
+              </svg>
             </button>
           </Show>
         </div>

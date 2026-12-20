@@ -85,6 +85,7 @@ interface LifecycleOptions {
   refreshRecoveryDrafts: () => Promise<void>;
   flushAdditionalEditors?: () => Promise<boolean>;
   setStartupProgress?: (progress: StartupProgress) => unknown;
+  onCloseActiveTab?: () => void;
 }
 
 export function createAppLifecycleWorkflow(options: LifecycleOptions) {
@@ -174,6 +175,9 @@ export function createAppLifecycleWorkflow(options: LifecycleOptions) {
       } else if (key === "n" && !event.shiftKey) {
         event.preventDefault();
         void handleNewNoteStart();
+      } else if (key === "w" && !event.shiftKey && editorStore.state.openFilePath && options.onCloseActiveTab) {
+        event.preventDefault();
+        options.onCloseActiveTab();
       }
     };
     window.addEventListener("keydown", handleGlobalShortcut);

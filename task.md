@@ -159,8 +159,61 @@
 | TASK-135 | [Add bullet list spacing and standalone HTML View/Source modes](tasks/archive/TASK-135.md) | Done | 2026-12-20 |
 | TASK-136 | [Add Markdown and HTML formatting showcase sample files](tasks/archive/TASK-136.md) | Done | 2026-12-20 |
 | TASK-137 | [Implement Obsidian-style progressive startup within 1s budget](tasks/archive/TASK-137.md) | Done | 2026-12-20 |
+| TASK-138 | Compact sidebar with sticky file actions and VS Code editor tabs | On-Going | 2026-12-20 |
 
 ## Active
+
+## TASK-138 — Compact sidebar with sticky file actions and VS Code editor tabs
+
+**State:** On-Going
+**Current Step:** Step 1 — Compact sidebar and pin file/group actions
+
+### Description
+Compact the sidebar chrome so the file tree gets significantly more vertical room, keep the add-file / add-folder / create-group toolbar fixed while scrolling the file list, and convert the top editor bar into a VS Code-style multi-tab strip with click-to-switch, close buttons, middle-click close, active accent indicator, dirty dots, and safe save-guarded tab closing.
+
+### Scope
+- `src/components/sidebar/Sidebar.tsx`
+- `src/components/sidebar/Sidebar.css`
+- `src/styles/workspace-polish.css`
+- `src/features/editor/editorTabs.ts` (new)
+- `src/components/editor/EditorToolbar.tsx`
+- `src/components/editor/Editor.css`
+- `src/components/shell/WorkspaceHeader.tsx`
+- `src/components/shell/AppShell.css`
+- `src/App.tsx`
+- `src/features/editor/editorTabs.test.ts` (new)
+- `e2e/editor-tabs-and-sidebar.spec.ts` (new)
+- `CHANGELOG.md`, `codebase.md`, `task.md`, `tasks/archive/TASK-138.md`
+
+### Related
+- `codebase.md → Project Structure`, `codebase.md → Stores and workflow coordination`
+
+### Requirements
+- [ ] Sidebar top chrome (brand header, collection switcher, single-row New note / Quick Open / Search in notes bar, compact tree rows & footer) is tightened so the file tree displays substantially more vertical space
+- [ ] The `Files` action bar (`Add Markdown files`, `Add folder reference`, `Create virtual group`) stays pinned (`position: sticky`) and does NOT scroll away when scrolling the file list
+- [ ] Top editor header renders VS Code-style open document tabs per collection with file-type icon, filename, active top-accent indicator, unsaved dirty dot, close button, middle-click close, and horizontal scrolling
+- [ ] Switching tabs activates the target document; closing an inactive tab leaves the current document untouched; closing the active tab respects the save barrier and switches to the adjacent tab (or overview when last tab closes)
+- [ ] All existing sidebar/toolbar accessibility labels and E2E regressions pass on Windows
+- [ ] Unit tests, browser E2E tests, typecheck, lint, contracts, and production build pass on Windows
+
+### Steps
+- [ ] Step 1 — Compact `Sidebar.tsx`, `Sidebar.css`, and `workspace-polish.css` and pin `.active-col-actions` while scrolling → verify: file-action bar remains fixed on scroll and sidebar header height drops substantially
+- [ ] Step 2 — Create `src/features/editor/editorTabs.ts` and refactor `EditorToolbar.tsx`, `WorkspaceHeader.tsx`, `App.tsx`, and CSS into a VS Code-style tab bar → verify: compiles cleanly with `npm run typecheck`
+- [ ] Step 3 — Add unit tests (`editorTabs.test.ts`) and Playwright browser E2E tests (`e2e/editor-tabs-and-sidebar.spec.ts`) → verify: all new and existing tests pass
+- [ ] Step 4 — Run full Windows gates (`typecheck`, `lint`, `check:contracts`, `test`, `build`, Playwright), update `CHANGELOG.md` and `codebase.md`, archive `TASK-138`, and commit cleanly → verify: all gates exit 0 and commit hash recorded
+
+### Handoff
+- Branch: `codex/phase-b-08-11`
+- Base commit: `c1fe57a`
+- Uncommitted files: `task.md` (plus pre-existing unrelated `.vscode/extensions.json`)
+- Next action: Compact sidebar layout and make `.active-col-actions` sticky in `Sidebar.tsx`, `Sidebar.css`, and `workspace-polish.css`.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Created and started TASK-138 for compact sidebar, sticky file/group actions, and VS Code-style editor tabs.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).

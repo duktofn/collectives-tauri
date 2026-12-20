@@ -42,6 +42,7 @@ import type { NoteLinkNavigationRequest, NoteLinkNavigationStarted } from "./fea
 import { announcementKey, announcer } from "./a11y/announcer";
 import { listRecoveryDrafts, removeRecoveryDraft, type RecoveryDraft } from "./features/editor/recovery";
 import { canNavigateBack, canNavigateForward, recordNavigation } from "./features/editor/navigationHistory";
+import { editorTabsStore, isSameTabPath, type EditorTab } from "./features/editor/editorTabs";
 import { QuickOpenDialog } from './components/search/QuickOpenDialog';
 import { ContentSearchDialog } from './components/search/ContentSearchDialog';
 import { registerNoteContentSearch } from './lib/editorCommands';
@@ -178,12 +179,57 @@ export default function App() {
     if (pending.length > 0) setIsRecoveryReviewOpen(true);
   };
 
+  const activeCollectionTabs = () => editorTabsStore.getTabs(collectionsStore.state.activeCollectionId);
+
+  const handleSelectTab = (tab: EditorTab) => {
+    if (isSameTabPath(tab.path, editorStore.state.openFilePath)) return;
+    void openQuickCandidate({
+      entryId: tab.entryId,
+      path: tab.path,
+      displayName: tab.label,
+      entryType: "file",
+    });
+  };
+
+  const handleCloseTab = async (tab: EditorTab) => {
+    const collectionId = collectionsStore.state.activeCollectionId;
+    if (!collectionId) return;
+    if (!isSameTabPath(tab.path, editorStore.state.openFilePath)) {
+      editorTabsStore.removeTab(collectionId, tab.path);
+      return;
+    }
+    const nextTab = editorTabsStore.getNextTabAfterClose(collectionId, tab.path);
+    if (nextTab) {
+      const switched = await openQuickCandidate({
+        entryId: nextTab.entryId,
+        path: nextTab.path,
+        displayName: nextTab.label,
+        entryType: "file",
+      });
+      if (switched && !isSameTabPath(tab.path, editorStore.state.openFilePath)) {
+        editorTabsStore.removeTab(collectionId, tab.path);
+      }
+      return;
+    }
+    const closed = await closeEditorForTransition();
+    if (closed) {
+      editorTabsStore.removeTab(collectionId, tab.path);
+    }
+  };
+
+  const handleCloseActiveTab = () => {
+    const activePath = editorStore.state.openFilePath;
+    if (!activePath) return;
+    const activeTab = activeCollectionTabs().find((tab) => isSameTabPath(tab.path, activePath));
+    if (activeTab) void handleCloseTab(activeTab);
+  };
+
   createAppLifecycleWorkflow({
     setGlobalError, setMissingLinkName, setIsMissingLinkOpen, setWikiLinkPreview,
     navigateHistory: (direction) => navigateHistory(direction), setIsQuickOpen, openContentSearch,
     handleNewNoteStart: () => handleNewNoteStart(), operationLeaseRegistry, showAppNotice,
     setSettings, setSettingsLoadIssue, setSettingsRecoveryError, setIsSettingsRecoveryDialogOpen,
-    refreshRecoveryDrafts, setStartupProgress,
+    refreshRecoveryDrafts, setStartupProgress, onCloseActiveTab: handleCloseActiveTab,
   });
 
   const collectionNotes = () => {
@@ -199,12 +245,25 @@ export default function App() {
     return notes;
   };
 
+  const findEntryIdByPath = (entries: Entry[], targetPath: string): string | null => {
+    for (const entry of entries) {
+      if (entry.type === "file" && isSameTabPath(entry.path, targetPath)) return entry.id;
+      if (entry.type === "group") {
+        const found = findEntryIdByPath(entry.children, targetPath);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+
   createEffect(() => {
     const collectionId = collectionsStore.state.activeCollectionId;
     editorStore.setRecoveryCollectionId(collectionId);
     const path = editorStore.state.openFilePath;
     if (!collectionId || !path) return;
-    recordNavigation({ collectionId, entryId: uiStore.state.selectedEntryId || path, path, displayName: (path.split(/[/\\]/).pop() ?? path).replace(/\.md$/i, ""), entryType: "file" });
+    const entryId = findEntryIdByPath(collectionsStore.activeCollection()?.entries ?? [], path) ?? path;
+    editorTabsStore.ensureTab(collectionId, entryId, path);
+    recordNavigation({ collectionId, entryId, path, displayName: (path.split(/[/\\]/).pop() ?? path).replace(/\.md$/i, ""), entryType: "file" });
   });
 
   // Import Folder state
@@ -827,9 +886,13 @@ export default function App() {
         />
       }
       workspaceHeader={
-        <WorkspaceHeader isEditorOpen={Boolean(editorStore.state.openFilePath)} onQuickNotes={() => { void openQuickNotesWindow().catch(error => showAppNotice('Quick Notes could not open', String(error))); }}>
-          <Show when={editorStore.state.openFilePath}>
+        <WorkspaceHeader isEditorOpen={Boolean(editorStore.state.openFilePath || activeCollectionTabs().length > 0)} onQuickNotes={() => { void openQuickNotesWindow().catch(error => showAppNotice('Quick Notes could not open', String(error))); }}>
+          <Show when={editorStore.state.openFilePath || activeCollectionTabs().length > 0}>
             <EditorToolbar
+              tabs={activeCollectionTabs}
+              activePath={() => editorStore.state.openFilePath}
+              onSelectTab={handleSelectTab}
+              onCloseTab={(tab) => void handleCloseTab(tab)}
               canGoBack={() => Boolean(collectionsStore.state.activeCollectionId && canNavigateBack(collectionsStore.state.activeCollectionId))}
               canGoForward={() => Boolean(collectionsStore.state.activeCollectionId && canNavigateForward(collectionsStore.state.activeCollectionId))}
               onBack={() => void navigateHistory("back")}

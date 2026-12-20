@@ -17,7 +17,7 @@ Collectives is a local-first Markdown/text knowledge-management desktop app. Col
 
 # Project Structure
 - `src/App.tsx`: application composition, modal/rendering state and workflow wiring. `workflows/AppLifecycleWorkflow.ts` and `workflows/startupScheduler.ts` own Obsidian-style progressive startup (capped at 1000 ms), global/close subscriptions and the lease/save close barrier; `lib/startupThemeCache.ts` caches theme variables in localStorage for instant first-paint hydration in `src/index.tsx` and `index.html`; `workflows/NavigationWorkflow.ts` owns the selection queue and search/history navigation.
-- `src/components/`: shell, sidebar/tree, common dialogs/menus, editor, and theme settings UI.
+- `src/components/`: shell, compact sidebar (single-row New note/Quick Open/Search actions + sticky Files add/group bar) and file tree, common dialogs/menus, editor with VS Code-style open-file tab bar (`EditorToolbar.tsx` + `features/editor/editorTabs.ts`), and theme settings UI.
 - `src/stores/`: Solid store singletons (`collections`, `editor`, `ui`).
 - `src/features/`: application APIs and infrastructure IPC adapters for archive, collections, editor, filesystem, links, and settings.
 - `src/workflows/`: composition boundaries and operation leases for archive/settings/navigation flows.
