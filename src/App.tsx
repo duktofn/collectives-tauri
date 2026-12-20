@@ -1,5 +1,7 @@
 import "./components/quickNotes/QuickNotes.css";
 import { createAppLifecycleWorkflow } from "./workflows/AppLifecycleWorkflow";
+import { READY_STARTUP_PROGRESS, type StartupProgress } from "./workflows/startupScheduler";
+import appLogo from "./assets/logo.svg";
 import { createNavigationWorkflow } from "./workflows/NavigationWorkflow";
 import { createSignal, Show, For, createEffect, onMount, onCleanup, on, lazy } from "solid-js";
 import { collectionsStore } from "./stores/collections";
@@ -115,6 +117,7 @@ export default function App() {
   const [isSettingsRecoveryDialogOpen, setIsSettingsRecoveryDialogOpen] = createSignal(false);
 
   const [globalError, setGlobalError] = createSignal<{ message: string; stack?: string } | null>(null);
+  const [startupProgress, setStartupProgress] = createSignal<StartupProgress>(READY_STARTUP_PROGRESS);
 
   const showAppNotice = (title: string, err: unknown) => {
     const message = formatIpcError(err) || "Something went wrong";
@@ -153,6 +156,10 @@ export default function App() {
 
   const refreshRecoveryDrafts = async () => {
     const stored = listRecoveryDrafts();
+    if (stored.length === 0) {
+      setRecoveryDrafts([]);
+      return;
+    }
     const pending: RecoveryDraft[] = [];
     for (const draft of stored) {
       try {
@@ -176,7 +183,7 @@ export default function App() {
     navigateHistory: (direction) => navigateHistory(direction), setIsQuickOpen, openContentSearch,
     handleNewNoteStart: () => handleNewNoteStart(), operationLeaseRegistry, showAppNotice,
     setSettings, setSettingsLoadIssue, setSettingsRecoveryError, setIsSettingsRecoveryDialogOpen,
-    refreshRecoveryDrafts,
+    refreshRecoveryDrafts, setStartupProgress,
   });
 
   const collectionNotes = () => {
@@ -831,6 +838,14 @@ export default function App() {
           </Show>
         </WorkspaceHeader>
       }
+      activityStatus={
+        !startupProgress().blockingShell && startupProgress().stage === "hydrating" ? (
+          <div class="activity-status startup-activity-status" role="status" aria-live="off" data-testid="startup-hydrating">
+            <span class="activity-status-dot startup-status-dot" aria-hidden="true" />
+            <span>{startupProgress().label}</span>
+          </div>
+        ) : undefined
+      }
       workspaceBody={
         <CollectionWorkspace>
           <FolderRefReadinessNotice
@@ -843,14 +858,27 @@ export default function App() {
           <Show
             when={collectionsStore.activeCollection()}
             fallback={
-              <EmptyWorkspace
-                onNewCollection={() => {
-                  setNewCollectionError("");
-                  setIsNewCollectionOpen(true);
-                }}
-                onImportFolder={handleImportFolderClick}
-                onImportZip={handleImportZipClick}
-              />
+              <Show
+                when={startupProgress().blockingShell}
+                fallback={
+                  <EmptyWorkspace
+                    onNewCollection={() => {
+                      setNewCollectionError("");
+                      setIsNewCollectionOpen(true);
+                    }}
+                    onImportFolder={handleImportFolderClick}
+                    onImportZip={handleImportZipClick}
+                  />
+                }
+              >
+                <section class="workspace-startup-shell" data-testid="startup-shell" aria-label="Loading workspace">
+                  <img src={appLogo} width="40" height="40" alt="" aria-hidden="true" />
+                  <div class="workspace-startup-bar" aria-hidden="true">
+                    <div class="workspace-startup-fill" style={{ width: `${startupProgress().progress}%` }} />
+                  </div>
+                  <span class="workspace-startup-label">{startupProgress().label}</span>
+                </section>
+              </Show>
             }
           >
             <Show

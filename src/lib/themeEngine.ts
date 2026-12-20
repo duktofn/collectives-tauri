@@ -3,6 +3,7 @@ import { convertFileSrc } from "../platform";
 import { requestEditorMeasure } from "./editorMeasure";
 import { accentColorVariables } from './themeColors';
 import { codeColorFields, themeColorFields } from './appearanceColors';
+import { cacheStartupTheme } from './startupThemeCache';
 
 type ScalarSettings = Omit<Settings, "theme" | "customFonts" | "codeColors" | "themeColors" | "sidebarHoverReveal" | "noteLayout" | "noteWidth" | "highlightCodeOccurrences" | "highlightMarkdownOccurrences" | "customThemes" | "activeThemeId">;
 const variableMappings: Record<keyof ScalarSettings, string> = {
@@ -31,6 +32,7 @@ const variableMappings: Record<keyof ScalarSettings, string> = {
  * Applies theme settings to the document root elements
  */
 export function applyThemeSettings(settings: Settings): void {
+  cacheStartupTheme(settings);
   const root = document.documentElement;
   root.dataset.noteLayout = settings.noteLayout === 'wide' ? 'wide' : 'centered';
   root.style.setProperty('--note-column-width', `${Math.max(480, Math.min(1200, settings.noteWidth || 760))}px`);

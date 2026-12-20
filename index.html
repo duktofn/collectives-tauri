@@ -3,14 +3,102 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#1e1e1e" />
     <link rel="icon" type="image/svg+xml" href="/src/assets/logo.svg" />
-    <title>Tauri + Solid + Typescript App</title>
+    <title>Collectives</title>
+    <style>
+      :root {
+        --boot-bg: #1e1e1e;
+        --boot-fg: #e5e7eb;
+        --boot-muted: #9ca3af;
+        --boot-track: rgba(255, 255, 255, 0.12);
+        --boot-accent: #d57852;
+      }
+      @media (prefers-color-scheme: light) {
+        :root:not([data-theme="dark"]) {
+          --boot-bg: #f7f7f8;
+          --boot-fg: #1f2328;
+          --boot-muted: #59636e;
+          --boot-track: rgba(0, 0, 0, 0.1);
+        }
+      }
+      :root[data-theme="light"] {
+        --boot-bg: #f7f7f8;
+        --boot-fg: #1f2328;
+        --boot-muted: #59636e;
+        --boot-track: rgba(0, 0, 0, 0.1);
+      }
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg-primary, var(--boot-bg));
+        color: var(--color-text-primary, var(--boot-fg));
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .boot-splash {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        user-select: none;
+      }
+      .boot-splash-bar {
+        width: 144px;
+        height: 3px;
+        border-radius: 999px;
+        background: var(--boot-track);
+        overflow: hidden;
+      }
+      .boot-splash-fill {
+        width: 42%;
+        height: 100%;
+        border-radius: 999px;
+        background: var(--color-accent, var(--boot-accent));
+        animation: boot-slide 0.9s ease-in-out infinite;
+      }
+      .boot-splash-label {
+        font-size: 12px;
+        color: var(--color-text-secondary, var(--boot-muted));
+        letter-spacing: 0.01em;
+      }
+      @keyframes boot-slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(340%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-splash-fill {
+          width: 60%;
+          animation: none;
+        }
+      }
+    </style>
   </head>
 
   <body>
     <noscript>You need to enable JavaScript to run this app.</noscript>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-splash" data-boot-splash="true" aria-hidden="true">
+        <svg width="42" height="42" viewBox="0 0 27 27" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect y="21.2132" width="8" height="8" rx="2" transform="rotate(-45 0 21.2132)" fill="#D57852" />
+          <rect x="15.5562" y="21.2132" width="8" height="8" rx="2" transform="rotate(-45 15.5562 21.2132)" fill="#D57852" />
+          <rect y="5.65686" width="8" height="8" rx="2" transform="rotate(-45 0 5.65686)" fill="#D57852" />
+          <rect x="15.5562" y="5.65686" width="8" height="8" rx="2" transform="rotate(-45 15.5562 5.65686)" fill="#D57852" />
+          <rect x="7.77783" y="17.6777" width="4" height="2" transform="rotate(-45 7.77783 17.6777)" fill="#97563B" />
+          <rect x="14.8491" y="10.6066" width="4" height="2" transform="rotate(-45 14.8491 10.6066)" fill="white" />
+          <rect width="4" height="2" transform="matrix(-0.707107 -0.707107 -0.707107 0.707107 19.0918 17.6777)" fill="#97563B" />
+          <rect width="4" height="2" transform="matrix(-0.707107 -0.707107 -0.707107 0.707107 12.0205 10.6066)" fill="#97563B" />
+          <rect x="14.8491" y="10.6066" width="4" height="2" transform="rotate(-45 14.8491 10.6066)" fill="#97563B" />
+          <circle cx="13.4347" cy="13.435" r="4" transform="rotate(-45 13.4347 13.435)" fill="#D57852" />
+        </svg>
+        <div class="boot-splash-bar"><div class="boot-splash-fill"></div></div>
+        <span class="boot-splash-label">Starting Collectives…</span>
+      </div>
+    </div>
 
     <script src="/src/index.tsx" type="module"></script>
   </body>

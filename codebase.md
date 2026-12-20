@@ -16,7 +16,7 @@ Collectives is a local-first Markdown/text knowledge-management desktop app. Col
 - Rust backend uses SQLite/rusqlite, notify, blake3, zip, serde, tokio, and UUIDs.
 
 # Project Structure
-- `src/App.tsx`: application composition, modal/rendering state and workflow wiring. `workflows/AppLifecycleWorkflow.ts` owns startup, global/close subscriptions and the lease/save close barrier; `workflows/NavigationWorkflow.ts` owns the selection queue and search/history navigation.
+- `src/App.tsx`: application composition, modal/rendering state and workflow wiring. `workflows/AppLifecycleWorkflow.ts` and `workflows/startupScheduler.ts` own Obsidian-style progressive startup (capped at 1000 ms), global/close subscriptions and the lease/save close barrier; `lib/startupThemeCache.ts` caches theme variables in localStorage for instant first-paint hydration in `src/index.tsx` and `index.html`; `workflows/NavigationWorkflow.ts` owns the selection queue and search/history navigation.
 - `src/components/`: shell, sidebar/tree, common dialogs/menus, editor, and theme settings UI.
 - `src/stores/`: Solid store singletons (`collections`, `editor`, `ui`).
 - `src/features/`: application APIs and infrastructure IPC adapters for archive, collections, editor, filesystem, links, and settings.
@@ -118,7 +118,7 @@ Markdown parsing adds the local table extension and Lezer Strikethrough. Text-so
 - `SafetyError`: structured backend error with code, message, and details.
 
 # Code Flow
-1. Native startup: `lib::run → import_transaction::recover → AppServices::from_app → manage services / watcher / identity cache → generated_ipc_handler`.
+1. Native/frontend startup: `lib::run → import_transaction::recover → AppServices::from_app → generated_ipc_handler`; frontend renders a CSP-safe boot splash in `index.html`, applies cached theme variables synchronously in `src/index.tsx`, runs settings/collections/close-listener loads in parallel, opens the restored collection (`deferBackgroundWork: true`) and last note via a single read, and hydrates listeners, custom fonts, watcher/identity cache, entry validation, and recovery drafts in deferred waves bounded to 1000 ms.
 2. Open file: tree/workflow callback → `editorStore.openFile` → editor feature IPC → document repository snapshot → store → EditorView document replacement.
 3. Quick Open / overview / content search: selectEntry → await App selectionTransition → verify selection and collection still match → fallback openFile only if needed; avoid competing opens.
 4. Edit/save: CodeMirror transaction → Editor store content/dirty update → autosave/flush → serialized conditional document write → snapshot/version-token update.

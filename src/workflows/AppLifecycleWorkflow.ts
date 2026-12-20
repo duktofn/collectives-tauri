@@ -3,7 +3,6 @@ import { collectionsStore } from "../stores/collections";
 import { editorStore } from "../stores/editor";
 import { uiStore } from "../stores/ui";
 import type { Entry, Settings } from "../types";
-import * as editorApi from "../features/editor";
 import * as settingsApi from "../features/settings";
 import { getCurrentAppWindow } from "../platform";
 import { formatIpcError } from "../shared/ipc/errors";
@@ -11,6 +10,11 @@ import { applyThemeSettings, registerCustomFonts } from "../lib/themeEngine";
 import { announcementKey, announcer, mountAnnouncer } from "../a11y/announcer";
 import { flushPendingRecoveryDraft } from "../features/editor/recovery";
 import { createOperationLeaseRegistry } from "./operationLease";
+import {
+  createStartupScheduler,
+  STARTUP_MAX_DELAY_MS,
+  type StartupProgress,
+} from "./startupScheduler";
 interface WikiLinkPreviewState {
   noteName: string;
   displayName?: string;
@@ -80,6 +84,7 @@ interface LifecycleOptions {
   setIsSettingsRecoveryDialogOpen: (value: boolean) => unknown;
   refreshRecoveryDrafts: () => Promise<void>;
   flushAdditionalEditors?: () => Promise<boolean>;
+  setStartupProgress?: (progress: StartupProgress) => unknown;
 }
 
 export function createAppLifecycleWorkflow(options: LifecycleOptions) {
@@ -185,34 +190,88 @@ export function createAppLifecycleWorkflow(options: LifecycleOptions) {
       window.removeEventListener("collectives:wikilink-preview-hide", handleWikilinkPreviewHide);
       window.removeEventListener("keydown", handleGlobalShortcut);
     });
-    if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__ !== undefined) {
+    const savedCollectionId = (() => {
       try {
-        const appWindow = getCurrentAppWindow();
-        const unlistenClose = await appWindow.onCloseRequested(
-          createAppCloseTransactionHandler(
-            operationLeaseRegistry,
-            async () => {
-              if (options.flushAdditionalEditors && !await options.flushAdditionalEditors()) return false;
-              return editorStore.closeFile();
-            },
-            () => appWindow.destroy(),
-            (error) => showAppNotice("Close blocked", error),
-          ),
-        );
-        ownCleanup(unlistenClose);
-      } catch (err) {
-        console.error("Failed to register close request listener:", err);
+        return localStorage.getItem("lastActiveCollectionId");
+      } catch {
+        return null;
       }
+    })();
+    const scheduler = createStartupScheduler({
+      maxDelayMs: STARTUP_MAX_DELAY_MS,
+      expectRestore: Boolean(savedCollectionId),
+      onChange: (progress) => options.setStartupProgress?.(progress),
+    });
+    ownCleanup(() => scheduler.dispose());
+
+    // Start close-listener registration in parallel so it never blocks first paint.
+    if (typeof window !== "undefined" && (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== undefined) {
+      void (async () => {
+        try {
+          const appWindow = getCurrentAppWindow();
+          const unlistenClose = await appWindow.onCloseRequested(
+            createAppCloseTransactionHandler(
+              operationLeaseRegistry,
+              async () => {
+                if (options.flushAdditionalEditors && !await options.flushAdditionalEditors()) return false;
+                return editorStore.closeFile();
+              },
+              () => appWindow.destroy(),
+              (error) => showAppNotice("Close blocked", error),
+            ),
+          );
+          ownCleanup(unlistenClose);
+        } catch (err) {
+          console.error("Failed to register close request listener:", err);
+        }
+      })();
     }
 
+    // Load settings concurrently with collections so theme applies immediately without waiting for I/O.
+    let loadedSettings: Settings | null = null;
+    const settingsPromise = (async () => {
+      try {
+        const loaded = await settingsApi.loadSettings();
+        if (disposed) return;
+        loadedSettings = loaded;
+        setSettings(loaded);
+        applyThemeSettings(loaded);
+      } catch (err) {
+        if (disposed) return;
+        console.error("Failed to load settings on mount", err);
+        setSettings(DEFAULT_SETTINGS);
+        applyThemeSettings(DEFAULT_SETTINGS);
+        if (settingsApi.isSettingsRecoveryError(err)) {
+          setSettingsLoadIssue(formatIpcError(err) || String(err));
+          setSettingsRecoveryError("");
+          setIsSettingsRecoveryDialogOpen(true);
+        } else {
+          showAppNotice("Could not load settings", err);
+        }
+      }
+    })();
 
-
+    // Critical path: load collections metadata, open last collection immediately, and open last note with a single read.
+    let restoredCollectionId: string | null = null;
     try {
+      scheduler.setStage("loading-workspace", "Loading collections…", 32);
       await collectionsStore.loadCollections();
-      const lastActiveId = localStorage.getItem("lastActiveCollectionId");
+      if (disposed) return;
+
+      const lastActiveId = savedCollectionId;
       if (lastActiveId && collectionsStore.state.collections.some(c => c.id === lastActiveId)) {
-        let lastSelectedId = localStorage.getItem("lastSelectedEntryId");
-        await collectionsStore.openCollection(lastActiveId);
+        let lastSelectedId = (() => {
+          try {
+            return localStorage.getItem("lastSelectedEntryId");
+          } catch {
+            return null;
+          }
+        })();
+        scheduler.setStage("loading-workspace", "Opening workspace…", 52);
+        await collectionsStore.openCollection(lastActiveId, { deferBackgroundWork: true });
+        if (disposed) return;
+        restoredCollectionId = lastActiveId;
+
         const activeCol = collectionsStore.activeCollection();
         const findById = (entries: Entry[], id: string): Entry | null => {
           for (const entry of entries) {
@@ -231,19 +290,19 @@ export function createAppLifecycleWorkflow(options: LifecycleOptions) {
             ? lastSelectedId
             : null;
         const staleEntryId = Boolean(lastSelectedId && !priorEntry && !/[/\\]/.test(lastSelectedId));
-        if (priorPath || staleEntryId) {
-          try {
-            if (!priorPath) throw new Error("The last selected collection entry is no longer available.");
-            await editorApi.readFile(priorPath);
-          } catch (error) {
-            lastSelectedId = null;
-            if (!lastSelectedId) {
-              showAppNotice("Last note unavailable", `${formatIpcError(error)}. Choose another note from the collection.`);
-            }
-          }
+
+        if (staleEntryId) {
+          lastSelectedId = null;
+          showAppNotice(
+            "Last note unavailable",
+            "The last selected collection entry is no longer available. Choose another note from the collection."
+          );
         }
+        if (disposed) return;
         if (lastSelectedId) {
-          await editorStore.selectEntry(lastSelectedId);
+          if (priorPath) {
+            scheduler.setStage("opening-note", "Opening last note…", 74);
+          }
           if (activeCol) {
             const selectedId = lastSelectedId;
             const findAndExpand = (entries: Entry[], parentIds: string[]): boolean => {
@@ -296,46 +355,56 @@ export function createAppLifecycleWorkflow(options: LifecycleOptions) {
               findFolderRefAndExpand(activeCol.entries, []);
             }
           }
+          await editorStore.selectEntry(lastSelectedId);
         }
       }
     } catch (err) {
       console.error("Failed to load collections on mount", err);
     }
 
-    let unlisten: (() => void) | undefined;
-    try {
-      unlisten = await collectionsStore.initializeListeners();
-    } catch (err) {
-      console.error("Failed to initialize collection listeners", err);
-    }
+    if (disposed) return;
 
-    try {
-      const loaded = await settingsApi.loadSettings();
-      setSettings(loaded);
-      applyThemeSettings(loaded);
+    // Release the interactive workspace immediately; hydrate non-critical subsystems in bounded progressive waves.
+    scheduler.releaseShell("Loading background services…");
+
+    // Wave 1: collection listeners & custom fonts (yielded one frame, clamped within 1s startup budget).
+    scheduler.scheduleDeferred(16, async () => {
+      try {
+        const unlisten = await collectionsStore.initializeListeners();
+        ownCleanup(unlisten);
+      } catch (err) {
+        console.error("Failed to initialize collection listeners", err);
+      }
+      await settingsPromise;
+      if (disposed || !loadedSettings?.customFonts?.length) return;
       try {
         const fontsDir = await settingsApi.getFontsDir();
-        registerCustomFonts(loaded.customFonts, fontsDir);
+        if (!disposed && loadedSettings?.customFonts?.length) {
+          registerCustomFonts(loadedSettings.customFonts, fontsDir);
+        }
       } catch (err) {
         showAppNotice("Could not load custom fonts", err);
       }
-    } catch (err) {
-      console.error("Failed to load settings on mount", err);
-      setSettings(DEFAULT_SETTINGS);
-      applyThemeSettings(DEFAULT_SETTINGS);
-      if (settingsApi.isSettingsRecoveryError(err)) {
-        setSettingsLoadIssue(formatIpcError(err) || String(err));
-        setSettingsRecoveryError("");
-        setIsSettingsRecoveryDialogOpen(true);
-      } else {
-        showAppNotice("Could not load settings", err);
-      }
-    }
-    await refreshRecoveryDrafts();
+    });
 
-    ownCleanup(() => {
-      if (unlisten) {
-        unlisten();
+    // Wave 2: identity cache & filesystem watcher for the restored collection.
+    if (restoredCollectionId) {
+      const targetId = restoredCollectionId;
+      scheduler.scheduleDeferred(70, async () => {
+        if (disposed || collectionsStore.state.activeCollectionId !== targetId) return;
+        await collectionsStore.hydrateActiveCollectionWatch(targetId);
+      });
+    }
+
+    // Wave 3: broken-entry validation & recovery draft check.
+    const validateTargetId = restoredCollectionId;
+    scheduler.scheduleDeferred(150, async () => {
+      if (disposed) return;
+      if (validateTargetId && collectionsStore.state.activeCollectionId === validateTargetId) {
+        await collectionsStore.validateActiveCollection();
+      }
+      if (!disposed) {
+        await refreshRecoveryDrafts();
       }
     });
   });

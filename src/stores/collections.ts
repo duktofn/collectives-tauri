@@ -217,7 +217,7 @@ export const collectionsStore = {
     }
   },
   
-  async openCollection(id: string) {
+  async openCollection(id: string, options?: { deferBackgroundWork?: boolean }) {
     if (editorStore.state.openFilePath) {
       const closed = await editorStore.closeFile();
       if (!closed) {
@@ -229,13 +229,21 @@ export const collectionsStore = {
     invalidateNoteLinkCache();
     await editorStore.selectEntry(null);
     uiStore.reset();
+    if (options?.deferBackgroundWork) return;
+    await this.hydrateActiveCollectionWatch(id);
+    await this.validateActiveCollection();
+  },
+
+  async hydrateActiveCollectionWatch(expectedId?: string) {
+    const id = expectedId ?? state.activeCollectionId;
+    if (!id || state.activeCollectionId !== id) return;
     try {
       await collectionsApi.initializeIdentityCache(id);
+      if (state.activeCollectionId !== id) return;
       await this.watchActiveCollection();
     } catch (err) {
       console.error("Failed to initialize watcher or identity cache", err);
     }
-    await this.validateActiveCollection();
   },
   
   async createCollection(name: string) {

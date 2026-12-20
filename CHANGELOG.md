@@ -10,6 +10,7 @@
 - None yet.
 
 ### Feature changes
+- Open Collectives immediately with a theme-aware boot splash and progressively hydrate background services (event listeners, custom fonts, filesystem watcher, entry validation, and recovery checks) within a 1-second maximum startup budget so the workspace and last note become interactive right away.
 - Add visual indentation, nesting depth spacing, marker breathing room, and subtle vertical separation for bullet and ordered list items in Markdown Write and Read modes.
 - Support Read (sandboxed rendered HTML preview) and Source modes for standalone `.html` and `.htm` files (skipping Write mode and keeping HTML unrendered inside Markdown notes).
 - Continue Markdown task lists (`- [ ]` / `- [x]`) on Enter, exit cleanly on empty task items, and toggle checkboxes or convert lines to tasks with Ctrl+Enter (single and multi-line).
