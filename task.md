@@ -166,54 +166,193 @@
 | TASK-142 | [Move tabs and workspace controls to topbar, collection picker to sidebar footer, and fit 1–4 column tables to text width](tasks/archive/TASK-142.md) | Done | 2026-12-20 |
 | TASK-143 | [Equal configurable tab width in Settings and expanded programming language syntax highlighting](tasks/archive/TASK-143.md) | Done | 2026-12-20 |
 | TASK-144 | [Exhaustive frontend specification for GPUI rewrite](tasks/archive/TASK-144.md) | Done | 2026-12-20 |
-| TASK-145 | Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace | On-Going | 2026-12-20 |
+| TASK-145 | [Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace](tasks/archive/TASK-145.md) | Done | 2026-12-20 |
+| TASK-146 | Implement GPUI core state, workflows, DocumentSession, Watcher v2, and QuickNotes session | On-Going | 2026-12-21 |
+| TASK-147 | Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine | On-Going | 2026-12-21 |
+| TASK-148 | Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons | On-Going | 2026-12-21 |
+| TASK-149 | Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window | On-Going | 2026-12-21 |
+| TASK-150 | Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests | Not Started | 2026-12-21 |
 
 ## Active
 
-## TASK-145 — Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace
+## TASK-146 — Implement GPUI core state, workflows, DocumentSession, Watcher v2, and QuickNotes session
 
 **State:** On-Going
-**Current Step:** Step 1 — Gate Tauri runtime, add cross-platform AppPaths and EventSink, and scaffold Cargo workspace with `crates/collectives-gpui`
+**Current Step:** Step 1 — Build full `crates/collectives-gpui/src/state/` controllers over `BackendRuntime` and `UiStateStore`
 
 ### Description
-Decouple `src-tauri` (`tauri_app_lib`) from unconditional Tauri/WebView dependencies using cross-platform `AppPaths` (Windows `%APPDATA%` and Linux `$XDG_DATA_HOME` / `~/.local/share`) and a pure-Rust `EventSink`, and scaffold the root Cargo workspace and `crates/collectives-gpui` foundation (`gpui-kit = "1.0.0"`, bundled assets, platform helpers, shared types/actions, and clean module boundaries for parallel Wave 2 implementation).
+Implement the complete in-process GPUI application state and workflow layer in `crates/collectives-gpui/src/state/` per `docs/gpui-spec/01-state-workflows-ipc.md`: `<1000ms` progressive startup waves, `OperationLeaseRegistry` safe-close barrier, `CollectionsState` (SQLite v2 revisioned mutations, cursor/epoch feed reconciliation, `FolderRef` `[0,25,75,175]ms` readiness retry, `FileIdentityCache` move detection, archive ZIP workflows), `DocumentSessionState` (BLAKE3 `WritePrecondition`, serialized autosave queue, receipt warnings/`saveNotice`, own-write vs external conflict & recovery drafts), `NavigationState` (serialized selection queue, 50-entry history, per-collection tabs, WikiLink resolution), and `QuickNotesWorkspace` (200ms CAS debounce + 32-entry `RecoveryJournal` replay).
 
 ### Scope
-- `Cargo.toml`
-- `rust-toolchain.toml`
-- `src-tauri/`
-- `crates/collectives-gpui/`
+- `crates/collectives-gpui/src/state/`
 
 ### Related
-- `docs/gpui-frontend-spec.md`, `docs/gpui-spec/01-state-workflows-ipc.md`, `decisions.md → DEC-009, DEC-026`, `TASK-144`
+- `docs/gpui-spec/01-state-workflows-ipc.md`, `decisions.md → DEC-014..DEC-026`, `TASK-145`
 
 ### Requirements
-- [ ] `tauri_app_lib` compiles and passes all backend tests without requiring `tauri-runtime` / WebView dependencies on Windows and Linux
-- [ ] `AppPaths` resolves `%APPDATA%\com.collection.note` on Windows and `$XDG_DATA_HOME/com.collection.note` (fallback `~/.local/share/com.collection.note`) on Linux, preserving full database and settings compatibility
-- [ ] `AppServices` and `WatchManager` emit all backend events through a pure-Rust `EventSink` (`ChannelEventSink`) while preserving optional `tauri-runtime` compatibility
-- [ ] Root Cargo workspace (`src-tauri` + `crates/collectives-gpui`) compiles cleanly with `gpui-kit = "1.0.0"` on Windows (`rustc 1.99.0`) without `LNK4098`
+- [ ] All state machines, leases, startup waves, and recovery flows in `01-state-workflows-ipc.md` implemented and unit-tested against `AppServices::from_paths` and `ChannelEventSink`
 
 ### Steps
-- [ ] Step 1 — Gate Tauri runtime, add cross-platform AppPaths and EventSink, and scaffold Cargo workspace with `crates/collectives-gpui` → verify: `cargo check --workspace` and `cargo test --workspace` pass on Windows (`rustc 1.99.0`)
-- [ ] Step 2 — Run clippy and cross-platform cfg audit for Linux & Windows → verify: `cargo clippy --workspace --all-targets -- -D warnings` passes
+- [ ] Step 1 — Build full `crates/collectives-gpui/src/state/` controllers over `BackendRuntime` and `UiStateStore` → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `2727dbb`
-- Uncommitted files: `task.md`, `tasks/archive/TASK-144.md`
-- Next action: Reuse Core State & Workflows Architect subagent (`c4bec821-3c2e-4de4-8caf-be3204594fd0`) to decouple `src-tauri` and scaffold `crates/collectives-gpui`.
-- Blockers: none
+- Base commit: `893b2c8`
+- Uncommitted files: none
+- Next action: Run in parallel with TASK-147, TASK-148, TASK-149 using `Gemini Neon (High)` (reuse subagent `c4bec821-3c2e-4de4-8caf-be3204594fd0` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`). Note: workspace uses `gpui-kit = "0.10.0"`.
+- Blockers: Paused at user request to preserve quota.
 
 ### Verification
 Not verified.
 
 ### Log
-- 2026-12-20 — Created and started Step 1 after TASK-144 (`2727dbb`).
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
+
+## TASK-147 — Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine
+
+**State:** On-Going
+**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/editor/` modes, live Markdown reveal, shortcuts, syntax highlighting, tables, charts, slash menu, and WikiLinks
+
+### Description
+Implement the complete GPUI editor subsystem in `crates/collectives-gpui/src/editor/` per `docs/gpui-spec/02-editor-engine.md`: Write/Read/Source modes + standalone HTML Read preview (never rendering HTML inside Markdown), `DEC-001`/`DEC-002` active inline Markdown reveal & trailing-whitespace draft projection, full keyboard shortcut & delimiter-pairing matrix + Smart URL Paste, 94-extension + 17-custom-grammar syntax highlighting & copy-code button, interactive GFM tables (`1–4` col fit, `5+` scroll, hover `+`/`−`), YAML/JSON `chart` blocks (`bar`/`line`/`area`/`pie`/`doughnut`), slash/custom-template autocomplete, and WikiLink decorations/hover preview.
+
+### Scope
+- `crates/collectives-gpui/src/editor/`
+
+### Related
+- `docs/gpui-spec/02-editor-engine.md`, `decisions.md → DEC-001, DEC-002, DEC-018..DEC-022, DEC-026`, `TASK-145`
+
+### Requirements
+- [ ] All editor modes, formatting/input rules, tables, charts, HTML preview, slash/templates, and WikiLinks from `02-editor-engine.md` implemented and tested in `crates/collectives-gpui/src/editor/`
+
+### Steps
+- [ ] Step 1 — Implement `crates/collectives-gpui/src/editor/` subsystems and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `893b2c8`
+- Uncommitted files: none
+- Next action: Run in parallel with TASK-146, TASK-148, TASK-149 using `Gemini Neon (High)` (reuse subagent `3a5cdea6-254a-46ad-8467-32779091814f` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`). Inspect `gpui-kit-0.10.0` / `gpui-component-0.10.0` in Cargo registry cache.
+- Blockers: Paused at user request to preserve quota.
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
+
+## TASK-148 — Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons
+
+**State:** On-Going
+**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/shell/` and `src/sidebar/` from spec `03-shell-sidebar-navigation.md`
+
+### Description
+Implement the GPUI shell, custom 40px `WindowFrame`, fixed-width horizontally scrollable open-file tabs (`tab_width` 100–280px), island `AppShell` with `14px` hover-reveal left sidebar (`65ms`/`200ms`) and right Outline/Backlinks island, `StartupSplash`/`EmptyWorkspace`/`WorkspaceHome`/`ActivityStatus`, resizable Left Sidebar with sticky `FILES` bar (including exclusive missing `.md` creation), recursive `FileTree` (`File`/`Group`/`FolderRef` single-selection highlight, inline rename, context menus), upward footer `CollectionPicker`, and 12px Seti + Lucide icon resolvers per `docs/gpui-spec/03-shell-sidebar-navigation.md`.
+
+### Scope
+- `crates/collectives-gpui/src/shell/`
+- `crates/collectives-gpui/src/sidebar/`
+
+### Related
+- `docs/gpui-spec/03-shell-sidebar-navigation.md`, `decisions.md → DEC-026`, `TASK-145`
+
+### Requirements
+- [ ] Complete shell, topbar tabs, hover-reveal sidebar, FileTree, CollectionPicker, overview, Outline/Backlinks, menus, and 12px Seti icons implemented and tested
+
+### Steps
+- [ ] Step 1 — Implement `crates/collectives-gpui/src/shell/` and `src/sidebar/` views and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `893b2c8`
+- Uncommitted files: none
+- Next action: Run in parallel with TASK-146, TASK-147, TASK-149 using `Gemini Helium (High)` (spec-driven task; reuse subagent `cece73d3-79e8-41f4-a5ac-dcd80adbc7bc` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`).
+- Blockers: Paused at user request to preserve quota.
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
+
+## TASK-149 — Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window
+
+**State:** On-Going
+**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/theme/`, `src/dialogs/`, and `src/quick_notes/` from spec `04-dialogs-settings-theme-quicknotes.md`
+
+### Description
+Implement the GPUI Theme Engine (21 built-in themes + WCAG 4.5:1 contrast generator + custom JSON import/export + typography/custom fonts), Settings modal (`Appearance`, `Behavior` with `Tab width` slider, `Templates` with revision-CAS `TemplateManager`), `ModalLayer` + all 8 modal dialogs (`QuickOpenDialog`, `ContentSearchDialog`, `NoteLinkCandidates`, `RecoveryDialog`, `ZipConflictDialog`, `ChartEditorDialog`, `MoveTargetRadioGroup`, relink dialog), live announcer/notices, and singleton native `QuickNotesCompanion` window (`1/4 × 1/2` work-area geometry, clamped persisted position, `Always on top` pin, inline title edit, toggleable library, safe-close barrier) per `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`.
+
+### Scope
+- `crates/collectives-gpui/src/theme/`
+- `crates/collectives-gpui/src/dialogs/`
+- `crates/collectives-gpui/src/quick_notes/`
+
+### Related
+- `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`, `decisions.md → DEC-021, DEC-025, DEC-026`, `TASK-145`
+
+### Requirements
+- [ ] Theme engine, Settings/TemplateManager, all modal dialogs, live announcer, and singleton `QuickNotesCompanion` window implemented and tested
+
+### Steps
+- [ ] Step 1 — Implement `crates/collectives-gpui/src/theme/`, `src/dialogs/`, and `src/quick_notes/` views and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `893b2c8`
+- Uncommitted files: none
+- Next action: Run in parallel with TASK-146, TASK-147, TASK-148 using `Gemini Helium (High)` (spec-driven task; reuse subagent `ad1e353b-1785-4f93-9f47-7ddae20c777b` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`).
+- Blockers: Paused at user request to preserve quota.
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
+
+## TASK-150 — Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests
+
+**State:** Not Started
+**Current Step:** Step 1 — Integrate all Wave 2 GPUI subsystems (`state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, `quick_notes`) into `main.rs`/`lib.rs` and verify full test suite
+
+### Description
+Connect `state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, and `quick_notes` end-to-end inside `crates/collectives-gpui`, add comprehensive integration and GPUI tests, verify zero warnings across `cargo fmt`, `cargo clippy`, `cargo test`, and `cargo build` on Windows (`rustc 1.99.0`) plus Linux cross-platform cfg hygiene, and update `codebase.md` and `CHANGELOG.md`.
+
+### Scope
+- `crates/collectives-gpui/`
+- `codebase.md`
+- `CHANGELOG.md`
+
+### Related
+- `docs/gpui-frontend-spec.md`, `TASK-146..TASK-149`, `decisions.md → DEC-026`
+
+### Requirements
+- [ ] All user workflows in `docs/gpui-frontend-spec.md` wired end-to-end in `collectives-gpui`
+- [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass cleanly
+
+### Steps
+- [ ] Step 1 — Wire all Wave 2 modules end-to-end in `crates/collectives-gpui` and add integration/UI tests → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+- [ ] Step 2 — Perform native Windows smoke verification and update `codebase.md` and `CHANGELOG.md` → verify: binary launches cleanly and documentation reflects final GPUI architecture
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `893b2c8`
+- Uncommitted files: none
+- Next action: Execute after parallel Wave 2 (`TASK-146`..`TASK-149`) completes, reusing `Core State & Workflows Architect` (`Gemini Neon (High)`).
+- Blockers: Waiting on `TASK-146`..`TASK-149` (Paused to preserve user quota).
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-145: `893b2c8` (2026-12-20), decoupled `tauri_app_lib` from mandatory Tauri/WebView dependencies via optional `tauri-runtime` feature, cross-platform Windows/Linux `AppPaths` (`%APPDATA%` / `$XDG_DATA_HOME`) and pure-Rust `ChannelEventSink`, and scaffolded root Cargo workspace + `crates/collectives-gpui` (`gpui-kit` 0.10.0, embedded assets, atomic `UiStateStore`, `rfd`/`open`, actions/types); Windows `rustc 1.99.0` 161 backend tests + 6 GPUI foundation tests + fmt/clippy passed with zero warnings.
 
 - TASK-144: `2727dbb` (2026-12-20), exhaustive 4-part frontend + backend decoupling specification (`docs/gpui-frontend-spec.md`, `docs/gpui-spec/01..04.md`, ~3,000 lines) and `DEC-026` establishing the Windows + Linux `gpui-kit` 1.0 in-process `AppServices` rewrite architecture on branch `GPUI`.
 
