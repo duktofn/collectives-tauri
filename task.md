@@ -165,13 +165,57 @@
 | TASK-141 | [Remove topbar logo, float tabs and top-right icon island in editor, and fix HTML hover-sidebar hide](tasks/archive/TASK-141.md) | Done | 2026-12-20 |
 | TASK-142 | [Move tabs and workspace controls to topbar, collection picker to sidebar footer, and fit 1–4 column tables to text width](tasks/archive/TASK-142.md) | Done | 2026-12-20 |
 | TASK-143 | [Equal configurable tab width in Settings and expanded programming language syntax highlighting](tasks/archive/TASK-143.md) | Done | 2026-12-20 |
+| TASK-144 | [Exhaustive frontend specification for GPUI rewrite](tasks/archive/TASK-144.md) | Done | 2026-12-20 |
+| TASK-145 | Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace | On-Going | 2026-12-20 |
 
 ## Active
+
+## TASK-145 — Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace
+
+**State:** On-Going
+**Current Step:** Step 1 — Gate Tauri runtime, add cross-platform AppPaths and EventSink, and scaffold Cargo workspace with `crates/collectives-gpui`
+
+### Description
+Decouple `src-tauri` (`tauri_app_lib`) from unconditional Tauri/WebView dependencies using cross-platform `AppPaths` (Windows `%APPDATA%` and Linux `$XDG_DATA_HOME` / `~/.local/share`) and a pure-Rust `EventSink`, and scaffold the root Cargo workspace and `crates/collectives-gpui` foundation (`gpui-kit = "1.0.0"`, bundled assets, platform helpers, shared types/actions, and clean module boundaries for parallel Wave 2 implementation).
+
+### Scope
+- `Cargo.toml`
+- `rust-toolchain.toml`
+- `src-tauri/`
+- `crates/collectives-gpui/`
+
+### Related
+- `docs/gpui-frontend-spec.md`, `docs/gpui-spec/01-state-workflows-ipc.md`, `decisions.md → DEC-009, DEC-026`, `TASK-144`
+
+### Requirements
+- [ ] `tauri_app_lib` compiles and passes all backend tests without requiring `tauri-runtime` / WebView dependencies on Windows and Linux
+- [ ] `AppPaths` resolves `%APPDATA%\com.collection.note` on Windows and `$XDG_DATA_HOME/com.collection.note` (fallback `~/.local/share/com.collection.note`) on Linux, preserving full database and settings compatibility
+- [ ] `AppServices` and `WatchManager` emit all backend events through a pure-Rust `EventSink` (`ChannelEventSink`) while preserving optional `tauri-runtime` compatibility
+- [ ] Root Cargo workspace (`src-tauri` + `crates/collectives-gpui`) compiles cleanly with `gpui-kit = "1.0.0"` on Windows (`rustc 1.99.0`) without `LNK4098`
+
+### Steps
+- [ ] Step 1 — Gate Tauri runtime, add cross-platform AppPaths and EventSink, and scaffold Cargo workspace with `crates/collectives-gpui` → verify: `cargo check --workspace` and `cargo test --workspace` pass on Windows (`rustc 1.99.0`)
+- [ ] Step 2 — Run clippy and cross-platform cfg audit for Linux & Windows → verify: `cargo clippy --workspace --all-targets -- -D warnings` passes
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `2727dbb`
+- Uncommitted files: `task.md`, `tasks/archive/TASK-144.md`
+- Next action: Reuse Core State & Workflows Architect subagent (`c4bec821-3c2e-4de4-8caf-be3204594fd0`) to decouple `src-tauri` and scaffold `crates/collectives-gpui`.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Created and started Step 1 after TASK-144 (`2727dbb`).
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-144: `2727dbb` (2026-12-20), exhaustive 4-part frontend + backend decoupling specification (`docs/gpui-frontend-spec.md`, `docs/gpui-spec/01..04.md`, ~3,000 lines) and `DEC-026` establishing the Windows + Linux `gpui-kit` 1.0 in-process `AppServices` rewrite architecture on branch `GPUI`.
 
 - TASK-143: `54c8bf5` (2026-12-20), equal fixed open-file tab width (`--tab-width`), persisted Settings → Behavior `Tab width` slider (100–280 px, default 160 px) synced to Rust `settings.rs`/`dto.rs` and startup cache, and expanded programming language syntax highlighting (full Lezer/StreamLanguage tag mapping + 17 custom grammars/aliases + 94 file-capability extensions); Windows `rustc 1.99.0` Cargo settings tests, typecheck/lint/contracts/504 unit/19 Playwright/build passed.
 
