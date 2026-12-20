@@ -161,6 +161,7 @@
 | TASK-137 | [Implement Obsidian-style progressive startup within 1s budget](tasks/archive/TASK-137.md) | Done | 2026-12-20 |
 | TASK-138 | [Compact sidebar with sticky file actions and VS Code editor tabs](tasks/archive/TASK-138.md) | Done | 2026-12-20 |
 | TASK-139 | [Polish topbar collection picker, Obsidian tabs, quotes, tables, refresh, and HTML initial render](tasks/archive/TASK-139.md) | Done | 2026-12-20 |
+| TASK-140 | [Refine minimal topbar, prominent collection pill, aligned tabs, distinct icons, and remove browser focus rings](tasks/archive/TASK-140.md) | Done | 2026-12-20 |
 
 ## Active
 
@@ -168,6 +169,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-140: `0b35c93` (2026-12-20), aligned unified 40px header + minimal pill tabs, prominent accent-tinted Collection pill in topbar, distinct panel-left/panel-right/file-search icons, and removed browser focus outlines; Windows typecheck/lint/contracts/462 unit/33 browser checks/build + visual dark/light verification passed.
 
 - TASK-139: `d55b065` (2026-12-20), topbar collection picker, Obsidian-style tabs without Back/Forward, FolderRef non-Markdown tab switching fix, immediate HTML preview render, hidden blockquote `>` marks, wider tables with hover `+`/`−` UX, and bottom-left render Refresh button; Windows typecheck/lint/contracts/462 unit/42 browser checks/build passed.
 
