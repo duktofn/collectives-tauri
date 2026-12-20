@@ -164,6 +164,7 @@
 | TASK-140 | [Refine minimal topbar, prominent collection pill, aligned tabs, distinct icons, and remove browser focus rings](tasks/archive/TASK-140.md) | Done | 2026-12-20 |
 | TASK-141 | [Remove topbar logo, float tabs and top-right icon island in editor, and fix HTML hover-sidebar hide](tasks/archive/TASK-141.md) | Done | 2026-12-20 |
 | TASK-142 | [Move tabs and workspace controls to topbar, collection picker to sidebar footer, and fit 1–4 column tables to text width](tasks/archive/TASK-142.md) | Done | 2026-12-20 |
+| TASK-143 | [Equal configurable tab width in Settings and expanded programming language syntax highlighting](tasks/archive/TASK-143.md) | Done | 2026-12-20 |
 
 ## Active
 
@@ -171,6 +172,8 @@
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-143: `54c8bf5` (2026-12-20), equal fixed open-file tab width (`--tab-width`), persisted Settings → Behavior `Tab width` slider (100–280 px, default 160 px) synced to Rust `settings.rs`/`dto.rs` and startup cache, and expanded programming language syntax highlighting (full Lezer/StreamLanguage tag mapping + 17 custom grammars/aliases + 94 file-capability extensions); Windows `rustc 1.99.0` Cargo settings tests, typecheck/lint/contracts/504 unit/19 Playwright/build passed.
 
 - TASK-142: `0b47f97` (2026-12-20), editor-aligned scrollable topbar tabs, `[Left Sidebar, Refresh]` top-left, `[Quick Notes, Outline, Settings]` top-right, upward-opening Collection switcher in sidebar footer, unobstructed editor canvas, and 1–4 col text-width tables; Windows typecheck/lint/contracts/462 unit/57 browser checks/build + visual verification passed.
 

@@ -1,6 +1,6 @@
 # Codebase Context
 Last Updated: 2026-12-20
-Last Reviewed Commit: 0b47f97
+Last Reviewed Commit: 54c8bf5
 
 The editor and settings sections describe the current code-block and typography-control implementation. Source code takes precedence. Backend descriptions summarize existing boundaries; this session did not audit backend behavior.
 
@@ -17,7 +17,7 @@ Collectives is a local-first Markdown/text knowledge-management desktop app. Col
 
 # Project Structure
 - `src/App.tsx`: application composition, modal/rendering state and workflow wiring. `workflows/AppLifecycleWorkflow.ts` and `workflows/startupScheduler.ts` own Obsidian-style progressive startup (capped at 1000 ms), global/close subscriptions and the lease/save close barrier; `lib/startupThemeCache.ts` caches theme variables in localStorage for instant first-paint hydration in `src/index.tsx` and `index.html`; `workflows/NavigationWorkflow.ts` owns the selection queue and search/history navigation.
-- `src/components/`: shell (`WindowFrame` hosts `[Left Sidebar, Refresh]`, editor-aligned scrollable open-file tabs via `EditorToolbar.tsx` + `features/editor/editorTabs.ts`, and `[Format?, Quick Notes, Outline, Settings]` before window controls; `AppShell` coordinates hover-reveal sidebar retraction across both editor and HTML iframe previews), streamlined sidebar (single-row New note/Quick Open/Search top bar, sticky Files add/group bar, and upward-opening `CollectionPicker` in the footer) and file tree, common dialogs/menus, unobstructed editor canvas (`EditorSurface.tsx` + `lib/editorRefresh.ts`), and theme settings UI.
+- `src/components/`: shell (`WindowFrame` hosts `[Left Sidebar, Refresh]`, editor-aligned scrollable equal-fixed-width open-file tabs (`--tab-width`, configurable 100–280 px in Settings → Behavior) via `EditorToolbar.tsx` + `features/editor/editorTabs.ts`, and `[Format?, Quick Notes, Outline, Settings]` before window controls; `AppShell` coordinates hover-reveal sidebar retraction across both editor and HTML iframe previews), streamlined sidebar (single-row New note/Quick Open/Search top bar, sticky Files add/group bar, and upward-opening `CollectionPicker` in the footer) and file tree, common dialogs/menus, unobstructed editor canvas (`EditorSurface.tsx` + `lib/editorRefresh.ts`), and theme settings UI.
 - `src/stores/`: Solid store singletons (`collections`, `editor`, `ui`).
 - `src/features/`: application APIs and infrastructure IPC adapters for archive, collections, editor, filesystem, links, and settings.
 - `src/workflows/`: composition boundaries and operation leases for archive/settings/navigation flows.
@@ -58,7 +58,7 @@ Backend dependency direction:
 
 Code-file base extensions install CodeMirror `closeBrackets()`, its Backspace keymap, and `codeIndentKeymap` (`Tab`/`Shift-Tab` 2-space indent/outdent) before default editing commands. Language data controls bracket/quote pairing and tracked closer overtype; composition and read-only guards remain native CodeMirror behavior. Source presentation already supplies bracket-match highlighting. Markdown retains its separate delimiter rules.
 
-Markdown parsing adds the local table extension and Lezer Strikethrough. Text-source files use separate source-language extensions and a read-only variant for Read mode.
+Markdown parsing adds the local table extension and Lezer Strikethrough. Text-source files and Markdown fenced code blocks share `cm-extensions/code-languages.ts` (all `@codemirror/language-data` languages plus custom stream grammars for Zig, HLSL/ShaderLab/CG, GLSL, WGSL, GDScript, Elixir, GraphQL, Terraform/HCL, Nix, Prisma, Solidity, Makefile, Batch, Dotenv, Svelte, Astro, and JSONC) and `cm-extensions/code-presentation.ts` (full Lezer/StreamLanguage highlight tag mapping across 94 declared `contracts/file-capabilities.v1.json` extensions, with a read-only variant for Read mode).
 
 `RenderPlugin` in `render-decorations.ts` owns inline/heading/link/list/blockquote/rule decorations and hidden atomic marker ranges. It refreshes on document, selection, viewport, syntax-tree, and configuration changes. List items receive visual indentation/depth classes (`cm-list-line`, `cm-list-depth-1..6`) and marker spacing (`cm-list-mark`) without mutating source text. Blockquote lines receive depth classes (`cm-blockquote-line`, `cm-blockquote-depth-2..4`) and hide `QuoteMark` (`>`) delimiters unless the caret intersects that line in Write mode. In Write mode, bold, italic, strikethrough, inline code, and inline Markdown links (`[label](url)`) retain their styles and expose parser delimiter/URL nodes for intersecting selections (empty-label links stay visible). The closing boundary stays exposed until the caret leaves, giving native input a DOM position after the marker. Active empty star/underscore formatting pairs are shown instead of a horizontal rule. In Read mode and inactive spans, delimiters are replaced and atomic.
 
