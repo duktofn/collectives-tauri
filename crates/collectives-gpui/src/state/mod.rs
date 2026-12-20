@@ -1,3 +1,36 @@
+pub mod app_state;
+pub mod collections;
+pub mod document_session;
+pub mod navigation;
+pub mod quick_notes;
+
+pub use app_state::{
+    AppStore, ClosePreparationOutcome, OperationLease, OperationLeaseRegistry,
+    STARTUP_MAX_DELAY_MS, ScheduledWave, StartupScheduler, StartupWave, WAVE1_DELAY_MS,
+    WAVE2_DELAY_MS, WAVE3_DELAY_MS, is_settings_recovery_error,
+    startup_theme_snapshot_from_settings,
+};
+pub use collections::{
+    CollectionsState, DeltaApplyOutcome, FOLDER_REF_RETRY_DELAYS_MS, FilesystemApplyOutcome,
+    FolderRefIntent, FolderRefReadiness, FolderRefReadinessRecord, FolderRefReadinessStatus,
+    MetadataCacheState, MovePrompt, NormalizedEntry, find_entry_by_id, find_entry_id_by_path,
+    find_group_index_path, watch_specs_for_collection,
+};
+pub use document_session::{
+    DocumentSession, FilesystemChangeAction, MetadataDeltaKind, MetadataEntryDelta, SaveOutcome,
+    SearchPosition, make_recovery_draft_id, normalize_path_key, paths_equal,
+};
+pub use navigation::{
+    EditorTabsState, HistoryDirection, MAX_BACKLINKS, MAX_CACHED_LINK_STATUSES,
+    MAX_CACHED_PREVIEWS, MAX_NAVIGATION_HISTORY, MAX_OUTLINE_HEADINGS, NavigationItem,
+    NavigationState, NoteLinkCache, NoteLinkPreviewCacheItem, PREVIEW_CACHE_TTL, extract_backlinks,
+    extract_outline_headings, tab_label_for_path,
+};
+pub use quick_notes::{
+    QUICK_NOTE_DEBOUNCE_MS, QuickNoteBlockedKind, QuickNoteSession, QuickNoteSessionState,
+    QuickNotesWorkspace, RecoveryRelation, classify_recovery_relation, quick_note_display_title,
+};
+
 use crate::platform::UiStateStore;
 use std::sync::{Arc, Mutex};
 use tauri_app_lib::application::services::AppServices;
