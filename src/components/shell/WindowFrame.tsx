@@ -1,6 +1,5 @@
 import { createSignal, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { getCurrentAppWindow } from '../../platform';
-import appLogo from '../../assets/logo.svg';
 import './WindowFrame.css';
 
 export function WindowFrame(props: {
@@ -58,23 +57,8 @@ export function WindowFrame(props: {
   return (
     <div class="app-window-frame" classList={{ 'is-maximized': maximized() }}>
       <header class="window-titlebar" aria-label="Window title bar">
-        <div class="window-titlebar-left">
-          <div
-            class="window-brand"
-            onMouseDown={(event) => {
-              if (event.button !== 0) return;
-              event.preventDefault();
-              if (event.detail === 2) void toggleMaximize();
-              else void action(() => getCurrentAppWindow().startDragging());
-            }}
-          >
-            <span class="window-brand-icon" aria-hidden="true">
-              <img src={appLogo} width="18" height="18" alt="" />
-            </span>
-            <span class="window-brand-name">Collectives</span>
-          </div>
-          <Show when={props.headerSlot}>
-            <span class="window-titlebar-divider" aria-hidden="true">/</span>
+        <Show when={props.headerSlot}>
+          <div class="window-titlebar-left">
             <div
               class="window-header-slot"
               onMouseDown={(event) => event.stopPropagation()}
@@ -82,8 +66,8 @@ export function WindowFrame(props: {
             >
               {props.headerSlot}
             </div>
-          </Show>
-        </div>
+          </div>
+        </Show>
         <div
           class="window-drag-region"
           onMouseDown={(event) => {

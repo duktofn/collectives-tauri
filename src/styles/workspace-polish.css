@@ -8,7 +8,7 @@
   color: var(--color-on-accent);
 }
 .app-shell-header {
-  background: var(--bg-secondary);
+  background: transparent;
 }
 .app-shell-activity {
   border-top: 1px solid var(--ds-border);
@@ -24,33 +24,40 @@
   height: 6px;
 }
 .workspace-header {
-  height: 40px;
-  min-height: 40px;
+  height: auto;
+  min-height: 36px;
   background: transparent;
+  pointer-events: none;
 }
 .workspace-header:has(.editor-tabbar) {
   background: transparent;
 }
+.workspace-overview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 36px;
+  pointer-events: none;
+}
+.workspace-overview-spacer {
+  flex: 1;
+}
 .workspace-header .quick-notes-launch {
+  width: 28px;
   height: 28px;
-  padding: 0 10px;
-  margin-right: 8px;
+  min-width: 28px;
+  padding: 0;
+  margin-right: 0;
+  justify-content: center;
+  border: 0;
   border-radius: 6px;
-  border: 1px solid var(--ds-border);
   background: transparent;
   color: var(--ds-text-secondary);
-  font-size: 12px;
 }
 .workspace-header .quick-notes-launch:hover {
   background: var(--ds-surface-hover);
   color: var(--ds-text-primary);
-}
-.workspace-context-header {
-  height: 40px;
-  min-height: 40px;
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: 13px;
 }
 
 .sidebar {
@@ -286,31 +293,39 @@
 .editor-toolbar {
   position: relative;
   min-width: 0;
-  height: 40px;
-  min-height: 40px;
+  height: 36px;
+  min-height: 36px;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 6px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0;
   background: transparent;
   border-bottom: 0;
+  pointer-events: none;
 }
 
 .editor-document-context {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex: 1 1 160px;
+  flex: 0 1 auto;
   min-width: 0;
-  height: 100%;
+  max-width: calc(100% - 88px);
+  height: 36px;
+  padding: 4px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
 }
 .editor-tabs-strip {
   display: flex;
   align-items: center;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
-  gap: 4px;
+  gap: 3px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -322,27 +337,26 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 0 1 190px;
-  max-width: 210px;
-  min-width: 84px;
-  height: 28px;
-  padding: 0 6px 0 10px;
-  gap: 6px;
-  border: 1px solid transparent;
-  border-radius: 7px;
+  flex: 0 1 auto;
+  max-width: 200px;
+  min-width: 72px;
+  height: 26px;
+  padding: 0 5px 0 9px;
+  gap: 5px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--ds-text-secondary);
-  transition: background var(--ds-transition-fast), color var(--ds-transition-fast), border-color var(--ds-transition-fast);
+  transition: background var(--ds-transition-fast), color var(--ds-transition-fast);
 }
 .editor-tab:hover {
-  background: var(--ds-surface-hover);
+  background: var(--bg-hover);
   color: var(--ds-text-primary);
 }
 .editor-tab.active {
-  background: var(--ds-canvas);
+  background: var(--bg-primary);
   color: var(--ds-text-primary);
-  border-color: var(--ds-border);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+  box-shadow: var(--shadow-sm);
 }
 .editor-tab-button {
   display: inline-flex;
@@ -368,7 +382,7 @@
   gap: 6px;
   min-width: 0;
   max-width: 100%;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
@@ -397,28 +411,25 @@
 .editor-tab.active .editor-tab-close,
 .editor-tab:hover .editor-tab-close,
 .editor-tab:focus-within .editor-tab-close {
-  opacity: 0.85;
+  opacity: 0.8;
 }
 .editor-tab-close:hover {
   opacity: 1;
-  background: var(--ds-surface-hover);
+  background: var(--bg-hover);
   color: var(--ds-text-primary);
 }
 .editor-actions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
-  gap: 4px;
-}
-.editor-actions .editor-breadcrumb {
-  max-width: 180px;
-  font-size: 11px;
-  color: var(--ds-text-muted);
-  opacity: 0.72;
-  padding-right: 4px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  height: 36px;
+  padding: 4px;
+  gap: 2px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
 }
 .editor-secondary-actions {
   display: flex;
@@ -515,7 +526,7 @@
   max-width: min(1180px, calc(100vw - 32px));
 }
 .editor-workspace .cm-scroller {
-  padding: 32px clamp(20px, 4vw, 64px) 80px;
+  padding: 64px clamp(20px, 4vw, 64px) 84px;
 }
 .editor-workspace .cm-heading-1 {
   font-weight: 650;
@@ -875,22 +886,27 @@
   border-width: 0;
 }
 .island-layout .app-shell-main {
+  position: relative;
   gap: 0;
   background: transparent;
 }
 .island-layout .app-shell-header {
-  position: relative;
-  z-index: 20;
-  border: 1px solid var(--island-edge);
-  border-bottom: 0;
-  border-radius: 10px 10px 0 0;
-  background: var(--bg-secondary);
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 25;
+  padding: 2px;
+  gap: 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
+  pointer-events: none;
 }
 .island-layout .app-shell-body {
   border: 1px solid var(--island-edge);
-  border-top: 1px solid var(--ds-border);
-  border-radius: 0 0 10px 10px;
+  border-radius: 10px;
   background: var(--ds-canvas);
   box-shadow: var(--island-shadow);
   overflow: hidden;
@@ -903,7 +919,7 @@
   border-bottom: 0;
 }
 .island-layout .editor-container {
-  border-radius: 0 0 9px 9px;
+  border-radius: 9px;
   overflow: hidden;
 }
 .island-layout .app-shell-activity {
@@ -925,7 +941,7 @@
   width: 4px;
 }
 .island-layout .editor-reference-panel {
-  margin: 12px;
+  margin: 58px 12px 12px 12px;
   border: 1px solid var(--island-surface-edge);
   border-radius: 8px;
   background: var(--ds-surface);
@@ -1054,19 +1070,16 @@
   .editor-toolbar {
     flex-wrap: nowrap;
     gap: 6px;
-    padding: 0 6px;
+    padding: 0;
   }
-  .editor-actions .editor-breadcrumb {
-    display: none;
-  }
-
   .editor-document-context {
-    flex-basis: 0;
+    flex: 0 1 auto;
+    max-width: calc(100% - 80px);
   }
   .editor-actions {
     width: auto;
     justify-content: flex-end;
-    gap: 8px;
+    gap: 2px;
   }
   .editor-reference-panel {
     position: absolute;
@@ -1079,7 +1092,7 @@
     box-shadow: var(--ds-shadow-lg);
   }
   .editor-workspace .cm-scroller {
-    padding: 20px 24px 64px;
+    padding: 60px 24px 64px;
   }
 }
 @container workspace (max-width: 400px) {
@@ -1115,16 +1128,17 @@
   position: static;
   inset: auto;
   z-index: auto;
-  width: 28px;
-  height: 28px;
-  margin: 0 4px 0 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--bg-secondary);
   color: var(--ds-text-secondary);
-  box-shadow: none;
+  box-shadow: var(--shadow-md);
+  pointer-events: auto;
 }
 .island-layout .app-shell-sidebar-expand:hover {
-  background: var(--ds-surface-hover);
+  background: var(--bg-hover);
   color: var(--ds-text-primary);
 }

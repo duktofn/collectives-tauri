@@ -263,7 +263,7 @@ test('collection can be renamed in the picker with validation', async ({ page })
   await input.fill('Writing workspace');
   await input.press('Enter');
   await expect(picker).toContainText('Writing workspace');
-  await expect(page.locator('.editor-breadcrumb')).toContainText('Writing workspace');
+  await expect(page.locator('.editor-breadcrumb')).toHaveCount(0);
   await page.screenshot({ path: 'artifacts/ux-islands/collection-picker.png' });
 });
 

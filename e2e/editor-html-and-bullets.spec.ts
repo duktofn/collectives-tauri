@@ -132,3 +132,29 @@ test("blockquotes hide > markers when inactive and render modes expose bottom-le
   await page.getByRole("button", { name: "Source", exact: true }).click();
   await expect(refresh).toHaveCount(0);
 });
+
+test("hover-revealed collapsed sidebar auto-retracts when moving onto an open HTML preview", async ({
+  page,
+}) => {
+  await installWorkspaceMock(page, "dark", false, false, undefined, undefined, {
+    "Preview.html":
+      "<!doctype html><html><body><h1 id=\"title\">HTML Full Preview</h1><p>Hover test</p></body></html>",
+    "Note.md": "# Note",
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/e2e/workspace.html");
+
+  await expect(page.locator('[data-testid="html-preview"] iframe')).toBeVisible();
+  await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
+
+  const slot = page.locator(".app-shell-sidebar-slot");
+  await expect(slot).toHaveClass(/is-collapsed/);
+
+  // Hover left edge to reveal the sidebar over the HTML preview.
+  await page.mouse.move(4, 240);
+  await expect(slot).toHaveClass(/is-hover-open/);
+
+  // Move pointer onto the HTML preview iframe area; sidebar must auto-retract.
+  await page.mouse.move(640, 240);
+  await expect(slot).not.toHaveClass(/is-hover-open/);
+});

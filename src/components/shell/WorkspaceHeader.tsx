@@ -10,10 +10,32 @@ interface WorkspaceHeaderProps {
 export function WorkspaceHeader(props: WorkspaceHeaderProps) {
   return (
     <div class="workspace-header" data-editor-open={props.isEditorOpen ? "true" : "false"}>
-      <div class="workspace-header-content"><Show when={props.isEditorOpen} fallback={<div class="workspace-context-header">Workspace</div>}>
-        {props.children}
-      </Show></div>
-      <Show when={props.onQuickNotes}><button class="quick-notes-launch" type="button" aria-label="Quick Notes" title="Open Quick Notes companion" aria-description="Opens a separate Quick Notes companion window" onClick={() => props.onQuickNotes?.()}><Icon name="edit" size={14} />Quick Notes</button></Show>
+      <div class="workspace-header-content">
+        <Show
+          when={props.isEditorOpen}
+          fallback={
+            <div class="workspace-overview-bar">
+              <span class="workspace-overview-spacer" aria-hidden="true" />
+              <Show when={props.onQuickNotes}>
+                <div class="editor-actions workspace-quick-notes-island">
+                  <button
+                    class="quick-notes-launch editor-reference-toggle"
+                    type="button"
+                    aria-label="Quick Notes"
+                    title="Quick Notes"
+                    aria-description="Opens a separate Quick Notes companion window"
+                    onClick={() => props.onQuickNotes?.()}
+                  >
+                    <Icon name="edit" size={15} />
+                  </button>
+                </div>
+              </Show>
+            </div>
+          }
+        >
+          {props.children}
+        </Show>
+      </div>
     </div>
   );
 }

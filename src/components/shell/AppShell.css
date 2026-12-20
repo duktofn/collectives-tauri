@@ -51,6 +51,9 @@
   pointer-events: auto;
   box-shadow: var(--ds-shadow-lg);
 }
+.app-shell:has(.app-shell-sidebar-slot.is-hover-open) .editor-html-preview-frame {
+  pointer-events: none;
+}
 .sidebar-hover-edge {
   position: absolute;
   inset: 0 auto 0 0;

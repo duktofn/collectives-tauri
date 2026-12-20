@@ -2,7 +2,6 @@ import { FileTypeIcon } from '../common/FileTypeIcon';
 import { createSignal, For, onCleanup, Show } from 'solid-js';
 import { editorStore } from '../../stores/editor';
 import { uiStore } from '../../stores/ui';
-import { collectionsStore } from '../../stores/collections';
 import { Icon } from '../common/Icon';
 import { requestDocumentFormat } from '../../lib/editorCommands';
 import { canFormatDocument } from '../../lib/documentFormatting';
@@ -14,6 +13,7 @@ interface EditorToolbarProps {
   activePath: () => string | null;
   onSelectTab: (tab: EditorTab) => void;
   onCloseTab: (tab: EditorTab) => void;
+  onQuickNotes?: () => void;
 }
 
 export function EditorToolbar(props: EditorToolbarProps) {
@@ -28,13 +28,6 @@ export function EditorToolbar(props: EditorToolbarProps) {
     if (!active) return existing;
     if (existing.some((tab) => isSameTabPath(tab.path, active))) return existing;
     return [...existing, { entryId: active, path: active, label: tabLabelForPath(active) }];
-  };
-
-  const getBreadcrumb = () => {
-    const parts = editorStore.state.openFilePath?.split(/[/\\]/).filter(Boolean) ?? [];
-    return [collectionsStore.activeCollection()?.name, parts.slice(0, -1).slice(-2).join(' / ')]
-      .filter(Boolean)
-      .join(' / ');
   };
 
   const isDirtyOrAttention = () =>
@@ -65,6 +58,19 @@ export function EditorToolbar(props: EditorToolbarProps) {
       timer = setTimeout(() => setMessage(''), 3000);
     }
   };
+
+  const canFormat = () =>
+    editorStore.state.fileKind === 'text-source' &&
+    !editorStore.state.isReadOnly &&
+    !isHtmlPreviewMode(
+      editorStore.state.fileKind,
+      editorStore.state.openFilePath,
+      editorStore.state.mode
+    ) &&
+    canFormatDocument(editorStore.state.openFilePath ?? '');
+
+  const hasRightActions = () =>
+    Boolean(canFormat() || props.onQuickNotes || editorStore.state.fileKind === 'markdown');
 
   return (
     <div class="editor-toolbar editor-tabbar">
@@ -141,47 +147,45 @@ export function EditorToolbar(props: EditorToolbarProps) {
         </div>
       </div>
 
-      <div class="editor-actions">
-        <Show when={getBreadcrumb()}>
-          <span class="editor-breadcrumb" title={getBreadcrumb()}>
-            {getBreadcrumb()}
-          </span>
-        </Show>
-        <Show
-          when={
-            editorStore.state.fileKind === 'text-source' &&
-            !editorStore.state.isReadOnly &&
-            !isHtmlPreviewMode(
-              editorStore.state.fileKind,
-              editorStore.state.openFilePath,
-              editorStore.state.mode
-            ) &&
-            canFormatDocument(editorStore.state.openFilePath ?? '')
-          }
-        >
-          <button
-            type="button"
-            class="editor-template-btn"
-            aria-label="Format document"
-            disabled={formatting()}
-            onClick={() => void formatDocument()}
-          >
-            {formatting() ? 'Formatting…' : 'Format'}
-          </button>
-        </Show>
-        <Show when={editorStore.state.fileKind === 'markdown'}>
-          <button
-            class="editor-reference-toggle"
-            type="button"
-            aria-label="Outline and backlinks"
-            title="Outline and backlinks"
-            aria-expanded={uiStore.state.isReferencePanelOpen}
-            onClick={() => uiStore.toggleReferencePanel()}
-          >
-            <Icon name="panel-right" size={15} />
-          </button>
-        </Show>
-      </div>
+      <Show when={hasRightActions()}>
+        <div class="editor-actions">
+          <Show when={canFormat()}>
+            <button
+              type="button"
+              class="editor-template-btn"
+              aria-label="Format document"
+              disabled={formatting()}
+              onClick={() => void formatDocument()}
+            >
+              {formatting() ? 'Formatting…' : 'Format'}
+            </button>
+          </Show>
+          <Show when={props.onQuickNotes}>
+            <button
+              class="quick-notes-launch editor-reference-toggle"
+              type="button"
+              aria-label="Quick Notes"
+              title="Quick Notes"
+              aria-description="Opens a separate Quick Notes companion window"
+              onClick={() => props.onQuickNotes?.()}
+            >
+              <Icon name="edit" size={15} />
+            </button>
+          </Show>
+          <Show when={editorStore.state.fileKind === 'markdown'}>
+            <button
+              class="editor-reference-toggle"
+              type="button"
+              aria-label="Outline and backlinks"
+              title="Outline and backlinks"
+              aria-expanded={uiStore.state.isReferencePanelOpen}
+              onClick={() => uiStore.toggleReferencePanel()}
+            >
+              <Icon name="panel-right" size={15} />
+            </button>
+          </Show>
+        </div>
+      </Show>
       <Show when={message()}>
         <span class="editor-copy-toast" role="status">
           {message()}

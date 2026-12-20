@@ -88,11 +88,20 @@ export function AppShell(props: AppShellProps) {
       clearReveal();
       hide();
     };
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (!peeking()) return;
+      if (event.target instanceof Node && slot?.contains(event.target)) return;
+      clearReveal();
+      clearHide();
+      setPeeking(false);
+    };
     window.addEventListener('pointermove', trackPointer, { passive: true });
     window.addEventListener('pointerout', leaveWindow);
+    window.addEventListener('pointerdown', handleOutsidePointerDown, true);
     onCleanup(() => {
       window.removeEventListener('pointermove', trackPointer);
       window.removeEventListener('pointerout', leaveWindow);
+      window.removeEventListener('pointerdown', handleOutsidePointerDown, true);
     });
   });
   createEffect(() => {
@@ -122,7 +131,14 @@ export function AppShell(props: AppShellProps) {
         inert={Boolean(props.sidebarCollapsed) && !peeking()}
         aria-hidden={props.sidebarCollapsed && !peeking() ? 'true' : undefined}
         onPointerEnter={clearHide}
-        onPointerLeave={hide}
+        onPointerLeave={(event) => {
+          if (event.relatedTarget instanceof Node && slot?.contains(event.relatedTarget)) return;
+          pointer = { x: event.clientX, y: event.clientY };
+          if (event.clientX > 14) {
+            pointer = { x: Infinity, y: Infinity };
+          }
+          hide();
+        }}
         onFocusOut={hide}
         onPointerDown={() => {
           keyboardNavigation = false;

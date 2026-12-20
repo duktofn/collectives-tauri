@@ -910,6 +910,7 @@ export default function App() {
               activePath={() => editorStore.state.openFilePath}
               onSelectTab={handleSelectTab}
               onCloseTab={(tab) => void handleCloseTab(tab)}
+              onQuickNotes={() => { void openQuickNotesWindow().catch(error => showAppNotice('Quick Notes could not open', String(error))); }}
             />
           </Show>
         </WorkspaceHeader>
