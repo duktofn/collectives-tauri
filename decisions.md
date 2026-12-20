@@ -35,6 +35,7 @@
 | DEC-024 | Compact resizable Quick Notes geometry | Superseded by DEC-025 | Quarter-width/half-height defaults; collapsible library; native companion uses monitor work area when implemented. | 2026-10-27 |
 
 | DEC-025 | Always open Quick Notes in a native companion | Accepted | Dedicated singleton window with safe close, custom drag bar and persisted pin/position preferences. | 2026-10-27 |
+| DEC-026 | Rewrite frontend in Rust GPUI with Tauri-decoupled Windows/Linux backend | Accepted | Use `gpui-kit` 1.0 (`gpui` 0.3) in `crates/collectives-gpui` over in-process `AppServices` + `EventSink` supporting Windows and Linux without WebView dependencies. | 2026-12-20 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -376,3 +377,18 @@ Date: 2026-10-27 · Status: Accepted · Related: TASK-128; supersedes DEC-023/02
 Persist pin and logical outer position under versioned companion-only localStorage keys; restore/clamp position to available monitor work areas, falling back to the current monitor. Generation checks prevent stale movement reads from overwriting later positions. A pending/failed native pin update is visible and rolls back its checkbox/preference. The dedicated capability exposes only required window actions; window creation is granted to main. Global shortcut/tray/autostart and port are still separate future work.
 
 **Reason** — A native window supports real OS z-order, free movement and independent lifetime. Dedicated preference keys avoid overwriting theme/settings snapshots across windows. Existing SQLite/recovery ownership and data-safety rules from DEC-021/023 remain unchanged; only the surface and close owner move.
+
+## DEC-026 — Rewrite frontend in Rust GPUI with Tauri-decoupled Windows/Linux backend
+Date: 2026-12-20 · Status: Accepted · Related: `docs/gpui-frontend-spec.md`, `src-tauri`, `crates/collectives-gpui`, TASK-144..TASK-150
+
+**Problem** — On branch `GPUI`, the entire SolidJS/CodeMirror/Tauri-WebView frontend must be rewritten in Rust using Zed's GPUI framework with full feature parity, while ensuring any backend changes run cleanly on both Windows and Linux without requiring WebView runtimes (`WebView2` / `webkit2gtk`).
+
+**Options**
+- A — Build raw custom widgets directly on bare `gpui = "0.3.0"` while keeping `tauri` unconditionally linked in `src-tauri`. Pros: direct low-level GPUI API. Cons: requires rebuilding basic scrollbars, virtual trees, text/rope inputs, syntax highlighting, menus, and dialogs from scratch; unconditional `tauri` dependency pulls `webkit2gtk` sys crates on Linux even when no WebView is used.
+- B — Introduce a Cargo workspace with `crates/collectives-gpui` built on `gpui-kit = "1.0.0"` (`gpui = "=0.3.0"` + `gpui-component` + `gpui-base` + `syntect`, X11 + Wayland on Linux, DirectX 11 + DirectWrite on Windows) calling `tauri_app_lib::application::services::AppServices` directly in-process, with `tauri` gated behind an optional `tauri-runtime` feature and replaced at the service boundary by cross-platform `AppPaths` (`%APPDATA%` / `$XDG_DATA_HOME`) and a pure-Rust `EventSink` channel. Pros: zero IPC serialization overhead, zero Linux WebKitGTK build coupling, battle-tested GPUI text/rope/virtual-list/dialog primitives alongside custom Collectives Markdown live-preview/table/chart views, and 100% reuse of existing SQLite/document/watcher repositories and tests. Cons: requires a clean feature boundary in `src-tauri`.
+
+**Decision** — Use B. Gate `tauri` and `ipc/` behind an optional `tauri-runtime` feature in `src-tauri`, add cross-platform `AppPaths` and `EventSink` constructors to `AppServices` and `WatchManager` for Windows and Linux, and implement the full Collectives UI in `crates/collectives-gpui` using `gpui-kit = "1.0.0"`, `rfd`, and `open` per `docs/gpui-frontend-spec.md`.
+
+**Reason** — Calling `AppServices` in-process eliminates WebView IPC latency and JSON serialization while preserving every existing data-safety invariant (`DEC-001`..`DEC-025`). Feature-gating `tauri` guarantees Linux builds only need standard Rust + Wayland/X11 libraries, and `gpui-kit` provides verified GPUI 0.3 primitives and headless test support on Rust 1.99.0.
+
+**Consequences** — `rust-toolchain.toml` advances to `1.99.0` on branch `GPUI` for Rust 2024 edition support in GPUI 0.3. WebView `localStorage` keys move to atomic JSON files under `<app_data_dir>/ui-state/`. Existing backend tests continue running against `tauri_app_lib`.
