@@ -114,13 +114,12 @@ test("blockquotes hide > markers when inactive and render modes expose bottom-le
   await expect(lines.nth(2)).toHaveText("");
   await expect(lines.nth(3)).toHaveText("Nested quote");
 
-  // Bottom-left Refresh render button is visible in Write and Read, hidden in Source.
-  const refresh = page.getByRole("button", { name: "Refresh render", exact: true });
+  // Refresh render button sits in the left section of the topbar in Write and Read, hidden in Source.
+  const refresh = page.locator(".window-titlebar").getByRole("button", { name: "Refresh render", exact: true });
   await expect(refresh).toBeVisible();
-  const paneBox = (await page.locator(".editor-writing-pane").boundingBox())!;
+  const leftToggleBox = (await page.locator(".window-titlebar").getByRole("button", { name: "Collapse sidebar", exact: true }).boundingBox())!;
   const refreshBox = (await refresh.boundingBox())!;
-  expect(refreshBox.x - paneBox.x).toBeLessThan(40);
-  expect(paneBox.y + paneBox.height - (refreshBox.y + refreshBox.height)).toBeLessThan(40);
+  expect(refreshBox.x).toBeGreaterThan(leftToggleBox.x);
   await refresh.click();
   await expect(lines.nth(1)).toHaveText("Primary quote");
 

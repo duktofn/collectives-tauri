@@ -15,9 +15,14 @@ test("sidebar stays compact and keeps Files add/group controls pinned while scro
   // Compact sidebar leaves the file actions bar well within the upper 140px of the window.
   expect(beforeScroll.y).toBeLessThan(140);
 
-  // Brand and collection picker live in the window topbar instead of the sidebar.
-  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Choose collection" })).toBeVisible();
-  await expect(page.locator(".sidebar").getByRole("button", { name: "Choose collection" })).toHaveCount(0);
+  // Collection picker lives at the bottom of the left sidebar; tabs and workspace buttons live in the topbar.
+  await expect(page.locator(".sidebar-footer").getByRole("button", { name: "Choose collection" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Refresh render" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("tablist", { name: "Open files" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Quick Notes" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Outline and backlinks" })).toBeVisible();
+  await expect(page.locator(".window-titlebar").getByRole("button", { name: "Settings" })).toBeVisible();
 
   // Scroll the file tree all the way to the bottom; add-file and create-group bar stays pinned.
   await page.locator(".tree-content-container").evaluate((el) => {
@@ -101,4 +106,59 @@ test("top bar renders VS Code-style tabs with switching, inactive close, active 
   await page.keyboard.press("Control+w");
   await expect(tablist).toHaveCount(0);
   await expect(page.locator(".cm-content")).toHaveCount(0);
+});
+
+test("topbar order matches left-to-right spec and tables fit 1-4 columns without horizontal scroll while 5+ columns scroll", async ({
+  page,
+}) => {
+  const fourCol = [
+    "| Stage | Metric | Value | Notes |",
+    "| --- | --- | --- | --- |",
+    "| Orbit | Delta-V | 3.2 km/s | Nominal trajectory burn with reserve |",
+  ].join("\n");
+  const fiveCol = [
+    "| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 |",
+    "| --- | --- | --- | --- | --- |",
+    "| Alpha value | Beta value | Gamma value | Delta value | Epsilon value |",
+  ].join("\n");
+  await installWorkspaceMock(
+    page,
+    "dark",
+    false,
+    false,
+    `# Tables\n\n${fourCol}\n\n${fiveCol}`
+  );
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/e2e/workspace.html");
+
+  const titlebar = page.locator(".window-titlebar");
+  const leftToggle = (await titlebar.getByRole("button", { name: "Collapse sidebar" }).boundingBox())!;
+  const refresh = (await titlebar.getByRole("button", { name: "Refresh render" }).boundingBox())!;
+  const tablist = (await titlebar.getByRole("tablist", { name: "Open files" }).boundingBox())!;
+  const quickNotes = (await titlebar.getByRole("button", { name: "Quick Notes" }).boundingBox())!;
+  const outline = (await titlebar.getByRole("button", { name: "Outline and backlinks" }).boundingBox())!;
+  const settings = (await titlebar.getByRole("button", { name: "Settings" }).boundingBox())!;
+
+  expect(leftToggle.x).toBeLessThan(refresh.x);
+  expect(refresh.x).toBeLessThan(tablist.x);
+  expect(tablist.x).toBeLessThan(quickNotes.x);
+  expect(quickNotes.x).toBeLessThan(outline.x);
+  expect(outline.x).toBeLessThan(settings.x);
+
+  const containers = page.locator(".cm-table-widget-container");
+  await expect(containers).toHaveCount(2);
+  await expect(containers.nth(0)).toHaveAttribute("data-wide-columns", "false");
+  await expect(containers.nth(1)).toHaveAttribute("data-wide-columns", "true");
+
+  const metrics = await containers.evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const scroll = node.querySelector(".cm-table-scroll") as HTMLElement;
+      return {
+        clientWidth: scroll.clientWidth,
+        scrollWidth: scroll.scrollWidth,
+      };
+    })
+  );
+  expect(metrics[0].scrollWidth).toBeLessThanOrEqual(metrics[0].clientWidth + 1);
+  expect(metrics[1].scrollWidth).toBeGreaterThanOrEqual(metrics[1].clientWidth);
 });

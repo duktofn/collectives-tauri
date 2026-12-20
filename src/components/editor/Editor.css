@@ -978,10 +978,9 @@
 }
 
 .app-shell-main .editor-workspace .cm-content .cm-table-widget-container {
-  --table-breakout-width: max(100%, min(calc(100% + 260px), calc(100cqw - 48px)));
-  width: var(--table-breakout-width);
-  max-width: none;
-  margin-inline: calc((100% - var(--table-breakout-width)) / 2);
+  width: 100%;
+  max-width: 100%;
+  margin-inline: 0;
 }
 
 .cm-table-scroll {
@@ -1010,21 +1009,40 @@
   font-size: 14px;
 }
 
-.app-shell-main .editor-workspace .cm-content .cm-table-widget {
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="false"] .cm-table-widget {
   width: 100%;
-  min-width: max-content;
+  min-width: 0;
+  table-layout: auto;
+}
+
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="true"] .cm-table-widget {
+  width: max-content;
+  min-width: 100%;
 }
 
 .cm-table-widget th,
 .cm-table-widget td {
   border: 1px solid var(--color-border);
-  padding: 9px 14px;
+  padding: 8px 12px;
   text-align: left;
   outline: none;
-  min-width: 104px;
+  min-width: 84px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   transition: background-color 120ms ease;
+}
+
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="false"] .cm-table-widget th,
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="false"] .cm-table-widget td {
+  min-width: 0;
+  padding: 8px 10px;
+  word-break: break-word;
+}
+
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="true"] .cm-table-widget th,
+.app-shell-main .editor-workspace .cm-content .cm-table-widget-container[data-wide-columns="true"] .cm-table-widget td {
+  min-width: 132px;
+  padding: 8px 12px;
 }
 
 .cm-table-widget .cm-table-cell-active-row,

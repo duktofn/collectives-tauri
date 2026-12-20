@@ -4,7 +4,9 @@ import './WindowFrame.css';
 
 export function WindowFrame(props: {
   title: string;
-  headerSlot?: JSX.Element;
+  leftSlot?: JSX.Element;
+  centerSlot?: JSX.Element;
+  rightSlot?: JSX.Element;
   children: JSX.Element;
   onError: (error: unknown) => void;
 }) {
@@ -33,6 +35,12 @@ export function WindowFrame(props: {
       await getCurrentAppWindow().toggleMaximize();
       await refreshState();
     });
+  const handleDragMouseDown = (event: MouseEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    if (event.detail === 2) void toggleMaximize();
+    else void action(() => getCurrentAppWindow().startDragging());
+  };
   onMount(() => {
     document.documentElement.dataset.windowFrame = 'custom';
     if (!desktop) return;
@@ -56,31 +64,51 @@ export function WindowFrame(props: {
   });
   return (
     <div class="app-window-frame" classList={{ 'is-maximized': maximized() }}>
-      <header class="window-titlebar" aria-label="Window title bar">
-        <Show when={props.headerSlot}>
-          <div class="window-titlebar-left">
+      <header
+        class="window-titlebar"
+        aria-label="Window title bar"
+        data-shell-slot={props.leftSlot || props.centerSlot || props.rightSlot ? 'workspaceHeader' : undefined}
+      >
+        <div class="window-titlebar-left-zone">
+          <Show when={props.leftSlot}>
             <div
-              class="window-header-slot"
+              class="window-titlebar-actions window-titlebar-left-actions"
               onMouseDown={(event) => event.stopPropagation()}
               onDblClick={(event) => event.stopPropagation()}
             >
-              {props.headerSlot}
+              {props.leftSlot}
             </div>
+          </Show>
+          <div class="window-drag-spacer" onMouseDown={handleDragMouseDown} />
+        </div>
+
+        <Show when={props.centerSlot}>
+          <div
+            class="window-titlebar-center editor-document-context"
+            onMouseDown={(event) => event.stopPropagation()}
+            onDblClick={(event) => event.stopPropagation()}
+          >
+            {props.centerSlot}
           </div>
         </Show>
-        <div
-          class="window-drag-region"
-          onMouseDown={(event) => {
-            if (event.button !== 0) return;
-            event.preventDefault();
-            if (event.detail === 2) void toggleMaximize();
-            else void action(() => getCurrentAppWindow().startDragging());
-          }}
-        >
-          <Show when={!props.headerSlot && props.title}>
+
+        <div class="window-drag-region" onMouseDown={handleDragMouseDown}>
+          <Show when={!props.centerSlot && props.title}>
             <span class="window-title">{props.title}</span>
           </Show>
         </div>
+
+        <Show when={props.rightSlot}>
+          <div
+            class="window-titlebar-actions window-titlebar-right-actions editor-actions"
+            onMouseDown={(event) => event.stopPropagation()}
+            onDblClick={(event) => event.stopPropagation()}
+          >
+            {props.rightSlot}
+          </div>
+          <span class="window-titlebar-sep" aria-hidden="true" />
+        </Show>
+
         <div class="window-controls" aria-label="Window controls">
           <button
             type="button"

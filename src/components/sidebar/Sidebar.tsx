@@ -4,6 +4,7 @@ import { isMarkdownPath } from "../../shared/fileCapabilities.generated";
 import { collectionsStore } from "../../stores/collections";
 import { uiStore } from "../../stores/ui";
 import { Icon } from "../common/Icon";
+import { CollectionPicker } from "./CollectionPicker";
 import { TreeNode } from "../tree/TreeNode";
 import { Dialog } from "../common/Dialog";
 import { pickFiles, pickDirectory } from "../../platform";
@@ -16,9 +17,11 @@ interface SidebarProps {
   onQuickOpen?: () => void;
   onContentSearch?: () => void;
   onNewCollectionClick: () => void;
-  onSettingsClick: () => void;
+  onImportFolderClick: () => void;
+  onImportZipClick: () => void;
   requestSelect: (entryId: string | null) => Promise<boolean>;
   requestFolderRefSelect: (intent: import("../../features/filesystem/folderRefReadiness").FolderRefIntentInput) => Promise<boolean>;
+  requestSwitch: (collectionId: string) => Promise<boolean>;
   onReviewMovePrompt: () => void;
   recoveryDraftCount: number;
   onReviewRecovery: () => void;
@@ -175,23 +178,17 @@ export function Sidebar(props: SidebarProps) {
             </button>
           </Show>
         </Show>
-        <button
-          type="button"
-          class="sidebar-icon-action sidebar-toggle-btn"
-          onClick={(event) => {
-            const open = uiStore.state.isSidebarOpen;
-            uiStore.toggleSidebar();
-            if (open && event.detail === 0) {
-              queueMicrotask(() =>
-                document.querySelector<HTMLButtonElement>('[aria-label="Expand sidebar"]')?.focus(),
-              );
-            }
-          }}
-          aria-label={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Pin sidebar"}
-          title={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Pin sidebar"}
-        >
-          <Icon name="panel-left" size={15} />
-        </button>
+        <Show when={!uiStore.state.isSidebarOpen}>
+          <button
+            type="button"
+            class="sidebar-icon-action sidebar-toggle-btn"
+            onClick={() => uiStore.toggleSidebar()}
+            aria-label="Pin sidebar"
+            title="Pin sidebar"
+          >
+            <Icon name="panel-left" size={15} />
+          </button>
+        </Show>
       </div>
 
       <Show when={props.recoveryDraftCount > 0}>
@@ -310,18 +307,14 @@ export function Sidebar(props: SidebarProps) {
         </Show>
       </div>
 
-      {/* Footer actions */}
-      <div class="sidebar-footer">
-        <button
-          class="btn btn-text"
-          type="button"
-          onClick={() => props.onSettingsClick()}
-          aria-label="Settings"
-          title="Settings"
-        >
-          <Icon name="settings" size={16} /><span>Settings</span>
-        </button>
-        <span class="sidebar-local-label"><span aria-hidden="true" />Local workspace</span>
+      {/* Footer collection switcher */}
+      <div class="sidebar-footer sidebar-footer-collection">
+        <CollectionPicker
+          onNewCollectionClick={props.onNewCollectionClick}
+          onImportFolderClick={props.onImportFolderClick}
+          onImportZipClick={props.onImportZipClick}
+          requestSwitch={props.requestSwitch}
+        />
       </div>
 
       {/* Resize handle */}

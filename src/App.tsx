@@ -13,9 +13,11 @@ import { editorStore } from "./stores/editor";
 import { EditorToolbar } from "./components/editor/EditorToolbar";
 import { AppShell } from "./components/shell/AppShell";
 import { WindowFrame } from './components/shell/WindowFrame';
-import { CollectionPicker } from "./components/sidebar/CollectionPicker";
 import { FILE_PICKER_EXTENSIONS, fileExtension } from "./shared/fileCapabilities.generated";
-import { WorkspaceHeader } from "./components/shell/WorkspaceHeader";
+import { isHtmlPreviewMode } from "./shared/htmlPreview";
+import { requestEditorRenderRefresh } from "./lib/editorRefresh";
+import { canFormatDocument } from "./lib/documentFormatting";
+import { requestDocumentFormat } from "./lib/editorCommands";
 import { EmptyWorkspace } from "./components/shell/EmptyWorkspace";
 import { WorkspaceHome } from "./components/shell/WorkspaceHome";
 import * as settingsApi from "./features/settings";
@@ -121,6 +123,50 @@ export default function App() {
 
   const [globalError, setGlobalError] = createSignal<{ message: string; stack?: string } | null>(null);
   const [startupProgress, setStartupProgress] = createSignal<StartupProgress>(READY_STARTUP_PROGRESS);
+  const [isRefreshingRender, setIsRefreshingRender] = createSignal(false);
+  const [isFormattingDocument, setIsFormattingDocument] = createSignal(false);
+  let refreshSpinTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(refreshSpinTimer));
+
+  const isRenderMode = () =>
+    Boolean(editorStore.state.openFilePath) &&
+    ((editorStore.state.fileKind === "markdown" && editorStore.state.mode !== "edit-source") ||
+      isHtmlPreviewMode(
+        editorStore.state.fileKind,
+        editorStore.state.openFilePath,
+        editorStore.state.mode
+      ));
+
+  const triggerTopbarRefresh = () => {
+    requestEditorRenderRefresh();
+    setIsRefreshingRender(false);
+    clearTimeout(refreshSpinTimer);
+    queueMicrotask(() => setIsRefreshingRender(true));
+    refreshSpinTimer = setTimeout(() => setIsRefreshingRender(false), 380);
+  };
+
+  const canFormatTopbarDocument = () =>
+    Boolean(editorStore.state.openFilePath) &&
+    editorStore.state.fileKind === "text-source" &&
+    !editorStore.state.isReadOnly &&
+    !isHtmlPreviewMode(
+      editorStore.state.fileKind,
+      editorStore.state.openFilePath,
+      editorStore.state.mode
+    ) &&
+    canFormatDocument(editorStore.state.openFilePath ?? "");
+
+  const handleTopbarFormatDocument = async () => {
+    if (isFormattingDocument()) return;
+    setIsFormattingDocument(true);
+    try {
+      await requestDocumentFormat();
+    } catch (error) {
+      showAppNotice("Could not format document", error);
+    } finally {
+      setIsFormattingDocument(false);
+    }
+  };
 
   const showAppNotice = (title: string, err: unknown) => {
     const message = formatIpcError(err) || "Something went wrong";
@@ -859,24 +905,106 @@ export default function App() {
   return (
     <WindowFrame
       title={editorStore.currentFileName ? `${editorStore.currentFileName} — Collectives` : 'Collectives'}
-      headerSlot={
-        <CollectionPicker
-          onNewCollectionClick={() => {
-            setNewCollectionError("");
-            setIsNewCollectionOpen(true);
-          }}
-          onImportFolderClick={handleImportFolderClick}
-          onImportZipClick={handleImportZipClick}
-          requestSwitch={async (collectionId) => {
-            try {
-              await collectionsStore.openCollection(collectionId);
-              return true;
-            } catch (error) {
-              showAppNotice("Collection switch failed", error);
-              return false;
-            }
-          }}
-        />
+      leftSlot={
+        <>
+          <button
+            type="button"
+            class="window-titlebar-btn"
+            aria-label={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            title={uiStore.state.isSidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            onClick={() => uiStore.toggleSidebar()}
+          >
+            <Icon name="panel-left" size={15} />
+          </button>
+          <Show when={isRenderMode()}>
+            <button
+              type="button"
+              class="window-titlebar-btn"
+              classList={{ "is-refreshing": isRefreshingRender() }}
+              aria-label="Refresh render"
+              title="Refresh render"
+              onClick={triggerTopbarRefresh}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+            </button>
+          </Show>
+        </>
+      }
+      centerSlot={
+        <Show when={editorStore.state.openFilePath || activeCollectionTabs().length > 0}>
+          <EditorToolbar
+            tabs={activeCollectionTabs}
+            activePath={() => editorStore.state.openFilePath}
+            onSelectTab={handleSelectTab}
+            onCloseTab={(tab) => void handleCloseTab(tab)}
+          />
+        </Show>
+      }
+      rightSlot={
+        <>
+          <Show when={canFormatTopbarDocument()}>
+            <button
+              type="button"
+              class="editor-template-btn"
+              aria-label="Format document"
+              disabled={isFormattingDocument()}
+              onClick={() => void handleTopbarFormatDocument()}
+            >
+              {isFormattingDocument() ? "Formatting…" : "Format"}
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="window-titlebar-btn quick-notes-launch"
+            aria-label="Quick Notes"
+            title="Quick Notes"
+            aria-description="Opens a separate Quick Notes companion window"
+            onClick={() => {
+              void openQuickNotesWindow().catch((error) =>
+                showAppNotice("Quick Notes could not open", String(error))
+              );
+            }}
+          >
+            <Icon name="edit" size={15} />
+          </button>
+          <Show when={editorStore.state.fileKind === "markdown"}>
+            <button
+              type="button"
+              class="window-titlebar-btn editor-reference-toggle"
+              aria-label="Outline and backlinks"
+              title="Outline and backlinks"
+              aria-expanded={uiStore.state.isReferencePanelOpen}
+              onClick={() => uiStore.toggleReferencePanel()}
+            >
+              <Icon name="panel-right" size={15} />
+            </button>
+          </Show>
+          <button
+            type="button"
+            class="window-titlebar-btn"
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => {
+              if (settingsLoadIssue()) setIsSettingsRecoveryDialogOpen(true);
+              else setIsSettingsOpen(true);
+            }}
+          >
+            <Icon name="settings" size={15} />
+          </button>
+        </>
       }
       onError={error => showAppNotice('Window action failed', error)}
     >
@@ -892,28 +1020,22 @@ export default function App() {
             setNewCollectionError("");
             setIsNewCollectionOpen(true);
           }}
-          onSettingsClick={() => {
-            if (settingsLoadIssue()) setIsSettingsRecoveryDialogOpen(true);
-            else setIsSettingsOpen(true);
-          }}
+          onImportFolderClick={handleImportFolderClick}
+          onImportZipClick={handleImportZipClick}
           requestSelect={(entryId) => editorStore.selectEntry(entryId)}
           requestFolderRefSelect={requestFolderRefChild}
+          requestSwitch={async (collectionId) => {
+            try {
+              await collectionsStore.openCollection(collectionId);
+              return true;
+            } catch (error) {
+              showAppNotice("Collection switch failed", error);
+              return false;
+            }
+          }}
           onReviewMovePrompt={() => collectionsStore.reviewMovePrompt()}
           operationLeaseRegistry={operationLeaseRegistry}
         />
-      }
-      workspaceHeader={
-        <WorkspaceHeader isEditorOpen={Boolean(editorStore.state.openFilePath || activeCollectionTabs().length > 0)} onQuickNotes={() => { void openQuickNotesWindow().catch(error => showAppNotice('Quick Notes could not open', String(error))); }}>
-          <Show when={editorStore.state.openFilePath || activeCollectionTabs().length > 0}>
-            <EditorToolbar
-              tabs={activeCollectionTabs}
-              activePath={() => editorStore.state.openFilePath}
-              onSelectTab={handleSelectTab}
-              onCloseTab={(tab) => void handleCloseTab(tab)}
-              onQuickNotes={() => { void openQuickNotesWindow().catch(error => showAppNotice('Quick Notes could not open', String(error))); }}
-            />
-          </Show>
-        </WorkspaceHeader>
       }
       activityStatus={
         !startupProgress().blockingShell && startupProgress().stage === "hydrating" ? (
@@ -1012,7 +1134,6 @@ export default function App() {
       }
       sidebarCollapsed={!uiStore.state.isSidebarOpen}
       sidebarHoverEnabled={settings().sidebarHoverReveal ?? true}
-      onExpandSidebar={() => uiStore.toggleSidebar()}
       notice={
         <>
           <Show when={appNotice()}>

@@ -59,18 +59,18 @@ test('sidebar focus ring stays clear of the toolbar while Source scrolls horizon
       const bounds = button.getBoundingClientRect();
       const style = getComputedStyle(button);
       const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
-      const toolbar = document.querySelector('.workspace-header')!.getBoundingClientRect();
+      const tabbar = document.querySelector('.topbar-tabbar')!.getBoundingClientRect();
       return {
         visibleFocus: button.matches(':focus-visible'),
         ringRight: bounds.right + Math.max(0, ring),
-        toolbarLeft: toolbar.left,
+        toolbarLeft: tabbar.left,
         outerScroll: document.documentElement.scrollLeft,
       };
     });
     expect(geometry.visibleFocus).toBe(true);
     expect(geometry.ringRight).toBeLessThanOrEqual(geometry.toolbarLeft);
     expect(geometry.outerScroll).toBe(0);
-    if (cycle === 2) await page.locator('.app-shell-header').screenshot({ path: 'artifacts/ux-islands/sidebar-focus-source.png' });
+    if (cycle === 2) await page.locator('.window-titlebar').screenshot({ path: 'artifacts/ux-islands/sidebar-focus-source.png' });
     await expand.click();
   }
 });

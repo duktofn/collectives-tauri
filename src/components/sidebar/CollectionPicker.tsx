@@ -181,11 +181,11 @@ export function CollectionPicker(props: CollectionPickerProps) {
   );
 
   return (
-    <div class="topbar-collection-picker" ref={dropdownRef}>
+    <div class="sidebar-collection-picker" ref={dropdownRef}>
       <button
         ref={collectionPickerRef}
         type="button"
-        class="topbar-collection-trigger"
+        class="sidebar-collection-trigger"
         onClick={(event) => {
           event.stopPropagation();
           setIsDropdownOpen(!isDropdownOpen());
@@ -203,7 +203,7 @@ export function CollectionPicker(props: CollectionPickerProps) {
         <Icon name="chevron-down" size={12} class="topbar-collection-chevron" />
       </button>
       <Show when={isDropdownOpen()}>
-        <div class="sidebar-dropdown topbar-collection-dropdown">
+        <div class="sidebar-dropdown sidebar-collection-dropdown">
           <span class="dropdown-header">Collections</span>
           <div id="collection-picker-listbox" role="listbox" aria-label="Collections">
             <For each={collectionsStore.state.collections}>

@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Place open-file tabs directly in the top title bar aligned with the editor span (with non-shrinking horizontal scroll), move `[Left Sidebar, Refresh]` to the top-left and `[Quick Notes, Right Sidebar, Settings]` before window controls on the top-right, and place the prominent Collection switcher at the bottom of the left sidebar (opening upward).
+- Constrain Markdown tables to the text column width so 1–4 column tables fit cleanly without horizontal scrolling, enabling horizontal scroll only for 5+ column tables.
 - Remove the app logo and name from the top title bar so the Collection switcher pill leads cleanly on the top left.
 - Float the editor tab strip and top-right utility icons (icon-only Quick Notes on the left, Outline & Backlinks on the right, without the path breadcrumb) as compact floating islands over the full-height editor canvas, matching the bottom Refresh and mode-switcher islands.
 - Refine the topbar, sidebar, and editor header into a cleaner, unified 40px-aligned layout: highlight the topbar Collection switcher with a distinct accent-tinted pill, replace ambiguous three-bar icons with distinct `panel-left`, `panel-right`, and `file-search` icons, simplify the editor tab strip into aligned pill tabs merged directly onto the editor canvas, and remove browser-style keyboard focus outlines across UI controls.

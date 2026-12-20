@@ -6,6 +6,7 @@ import { modeCompartment, getExtensionsForMode, getBaseExtensionsForFile } from 
 import { editorSessionKeyFacet } from "../../lib/cm-extensions/editor-session";
 import { navigateToFragment } from "../../lib/wikilink/resolver";
 import { registerEditorMeasureRequest } from "../../lib/editorMeasure";
+import { registerEditorRenderRefresh } from "../../lib/editorRefresh";
 import { ModalLayer } from "../common/ModalLayer";
 import { Icon } from "../common/Icon";
 import * as editorApi from "../../features/editor";
@@ -86,6 +87,7 @@ export function Editor() {
   let autoSaveTimeout: ReturnType<typeof setTimeout> | null = null;
   let forceSaveTimeout: ReturnType<typeof setTimeout> | null = null;
   let unregisterMeasure: (() => void) | undefined;
+  let unregisterRefresh: (() => void) | undefined;
   let unregisterContentReader: (() => void) | undefined;
   let unregisterEditorContributions: (() => void) | undefined;
   let resizeObserver: ResizeObserver | undefined;
@@ -425,6 +427,7 @@ export function Editor() {
     unregisterMeasure = registerEditorMeasureRequest(() => {
       view?.requestMeasure();
     });
+    unregisterRefresh = registerEditorRenderRefresh(handleRefreshRender);
 
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
@@ -442,6 +445,7 @@ export function Editor() {
     }));
     setActiveView(undefined);
     unregisterMeasure?.();
+    unregisterRefresh?.();
     unregisterContentReader?.();
     unregisterEditorContributions?.();
     resizeObserver?.disconnect();
@@ -669,7 +673,7 @@ export function Editor() {
         {editorStore.state.isReadOnly ? "Read-only document." : "Editable document."} Use standard text editing keys. {modeDescription()} preserves Markdown and text-source source positions.
       </p>
       <div class="editor-main-layout">
-        <EditorSurface view={activeView} onRefreshRender={handleRefreshRender}>
+        <EditorSurface view={activeView}>
           <div
             class="editor-workspace"
             classList={{ "is-hidden": isHtmlPreview() }}

@@ -4,6 +4,7 @@ import { undo } from "@codemirror/commands";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "./Editor";
 import { editorStore } from "../../stores/editor";
+import { requestEditorRenderRefresh } from "../../lib/editorRefresh";
 
 vi.mock("../../features/editor", () => ({
   readFile: vi.fn(async (path: string) => {
@@ -156,18 +157,16 @@ describe("standalone HTML View/Source modes", () => {
     expect(iframe?.getAttribute("srcdoc")).not.toContain("# Markdown");
   });
 
-  it("shows the Refresh render button in render modes, hides it in Source, and refreshes HTML preview", async () => {
+  it("refreshes the HTML preview iframe cleanly when render refresh is requested", async () => {
     await editorStore.openFile("demo.html");
     render(() => <Editor />);
-
-    const refreshButton = () =>
-      document.querySelector<HTMLButtonElement>('button[aria-label="Refresh render"]');
-    expect(refreshButton()).not.toBeNull();
 
     const initialIframe = document.querySelector<HTMLIFrameElement>(
       '[data-testid="html-preview"] iframe'
     );
-    fireEvent.click(refreshButton()!);
+    expect(initialIframe).not.toBeNull();
+
+    requestEditorRenderRefresh();
     await waitFor(() => {
       const nextIframe = document.querySelector<HTMLIFrameElement>(
         '[data-testid="html-preview"] iframe'
@@ -177,22 +176,11 @@ describe("standalone HTML View/Source modes", () => {
       expect(nextIframe?.getAttribute("srcdoc")).toContain("<h1>Hello HTML</h1>");
     });
 
-    // Source mode hides the Refresh render button.
-    editorStore.setMode("edit-source");
-    await waitFor(() => expect(refreshButton()).toBeNull());
-
-    // Markdown Write & Read modes both expose the Refresh render button, while Markdown Source hides it.
+    // Also safely handles Markdown Write/Read refresh without losing document state.
     await editorStore.openFile("note.md");
     await waitFor(() => expect(editorStore.state.openFilePath).toBe("note.md"));
     expect(editorStore.state.mode).toBe("edit-render");
-    expect(refreshButton()).not.toBeNull();
-    fireEvent.click(refreshButton()!);
-
-    editorStore.setMode("view");
-    await waitFor(() => expect(editorStore.state.mode).toBe("view"));
-    expect(refreshButton()).not.toBeNull();
-
-    editorStore.setMode("edit-source");
-    await waitFor(() => expect(refreshButton()).toBeNull());
+    requestEditorRenderRefresh();
+    expect(editorStore.getCurrentContent()).toContain("# Markdown");
   });
 });

@@ -24,21 +24,22 @@ describe("Sidebar & CollectionPicker accessibility contract", () => {
     expect(document.querySelector('[aria-label="New Collection"]')?.closest('[role="listbox"]')).toBeNull();
   });
 
-  it("renders sidebar navigation without duplicating the collection picker", () => {
+  it("renders sidebar navigation with the collection picker in its footer", () => {
     render(() => (
       <Sidebar
         onNewNoteClick={vi.fn()}
         recoveryDraftCount={0}
         onReviewRecovery={vi.fn()}
         onNewCollectionClick={vi.fn()}
-        onSettingsClick={vi.fn()}
+        onImportFolderClick={vi.fn()}
+        onImportZipClick={vi.fn()}
         requestSelect={vi.fn(async () => true)}
         requestFolderRefSelect={vi.fn(async () => true)}
+        requestSwitch={vi.fn(async () => true)}
         onReviewMovePrompt={vi.fn()}
       />
     ));
     expect(document.querySelector('[aria-label="Collection navigation"]')).toBeTruthy();
-    expect(document.querySelector('[aria-label="Choose collection"]')).toBeNull();
-    expect(document.querySelector('[aria-label="Collapse sidebar"]')).toBeTruthy();
+    expect(document.querySelector('.sidebar-footer [aria-label="Choose collection"]')).toBeTruthy();
   });
 });

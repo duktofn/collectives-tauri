@@ -231,6 +231,8 @@ class TableWidget extends WidgetType {
     widgetForDOM.set(container, this);
     container.dataset.sourceFrom = String(this.table.from);
     container.dataset.sourceTo = String(this.table.to);
+    container.dataset.columnCount = String(this.table.headers.length);
+    container.dataset.wideColumns = this.table.headers.length >= 5 ? "true" : "false";
     const activeCell = container.querySelector<HTMLElement>("[data-editing='true']");
     const focusedElement = container.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     const focusedCell = focusedElement?.closest<HTMLElement>("[data-row-index][data-column-index]") ?? activeCell;
@@ -268,6 +270,8 @@ class TableWidget extends WidgetType {
     container.replaceChildren();
     container.dataset.sourceFrom = String(this.table.from);
     container.dataset.sourceTo = String(this.table.to);
+    container.dataset.columnCount = String(this.table.headers.length);
+    container.dataset.wideColumns = this.table.headers.length >= 5 ? "true" : "false";
     const editable = !view.state.facet(EditorState.readOnly);
     container.dataset.readOnly = String(!editable);
     const scroll = document.createElement("div");

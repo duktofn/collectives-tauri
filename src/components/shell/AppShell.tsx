@@ -5,7 +5,7 @@ import { requestEditorMeasure } from '../../lib/editorMeasure';
 
 interface AppShellProps {
   sidebar: JSX.Element;
-  workspaceHeader: JSX.Element;
+  workspaceHeader?: JSX.Element;
   activityStatus?: JSX.Element;
   workspaceBody: JSX.Element;
   notice?: JSX.Element;
@@ -167,19 +167,21 @@ export function AppShell(props: AppShellProps) {
       </Show>
 
       <main class="app-shell-main" aria-label="Collectives workspace">
-        <header class="app-shell-header" data-shell-slot="workspaceHeader">
-          <Show when={props.sidebarCollapsed && props.onExpandSidebar}>
-            <button
-              class="app-shell-sidebar-expand ds-icon-button"
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-              onClick={() => props.onExpandSidebar?.()}
-            >
-              <Icon name="panel-left" size={16} aria-hidden="true" />
-            </button>
-          </Show>
-          {props.workspaceHeader}
-        </header>
+        <Show when={props.workspaceHeader || (props.sidebarCollapsed && props.onExpandSidebar)}>
+          <header class="app-shell-header" data-shell-slot="workspaceHeader">
+            <Show when={props.sidebarCollapsed && props.onExpandSidebar}>
+              <button
+                class="app-shell-sidebar-expand ds-icon-button"
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                onClick={() => props.onExpandSidebar?.()}
+              >
+                <Icon name="panel-left" size={16} aria-hidden="true" />
+              </button>
+            </Show>
+            {props.workspaceHeader}
+          </header>
+        </Show>
         <div class="app-shell-body" data-shell-slot="workspaceBody">
           {props.workspaceBody}
         </div>

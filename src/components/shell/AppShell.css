@@ -238,8 +238,8 @@
 
 .app-shell-activity:has(.startup-activity-status) {
   position: absolute;
-  left: 62px;
-  bottom: 16px;
+  left: 14px;
+  bottom: 14px;
   z-index: 24;
   border: 1px solid var(--ds-border);
   border-radius: 999px;

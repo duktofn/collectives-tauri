@@ -91,7 +91,7 @@ for (const [collapsed, fontScale] of [
       // Wait for the collapse animation, then measure both boxes in one layout frame.
       await menu.click({ trial: true });
       const geometry = await menu.evaluate((element) => {
-        const header = element.closest('.app-shell-header')!.getBoundingClientRect();
+        const header = element.closest('.window-titlebar')!.getBoundingClientRect();
         const button = element.getBoundingClientRect();
         return {
           headerX: header.x, headerY: header.y,
