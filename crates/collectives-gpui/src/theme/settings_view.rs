@@ -1,0 +1,2336 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction, Textarea,
+    TextareaState,
+};
+use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
+};
+use tauri_app_lib::settings::{CustomFont, CustomTheme, Settings, ThemePalette};
+use tauri_app_lib::theme_io::ImportedThemeFont;
+
+use super::engine::{
+    DEFAULT_BODY_FONTS, DEFAULT_DARK_ACCENT, DEFAULT_FONT_SCALE, DEFAULT_LIGHT_ACCENT,
+    DEFAULT_LINE_HEIGHT, DEFAULT_MONO_FONTS, DEFAULT_NOTE_WIDTH, DEFAULT_SIZE_H1, DEFAULT_SIZE_H2,
+    DEFAULT_SIZE_H3, DEFAULT_SIZE_H4, DEFAULT_TAB_WIDTH, MAX_NOTE_WIDTH, MAX_TAB_WIDTH,
+    MIN_FONT_SCALE, MIN_LINE_HEIGHT, MIN_NOTE_WIDTH, MIN_TAB_WIDTH, STEP_FONT_SCALE,
+    STEP_LINE_HEIGHT, STEP_NOTE_WIDTH, STEP_TAB_WIDTH, apply_palette, builtin_themes,
+    capture_theme, clamp_note_width, clamp_tab_width, default_code_colors,
+    default_interface_colors, effective_is_dark, find_duplicate_themes, hsla_from_css,
+    normalize_accent_color, reset_settings_preserving_library, stable_settings_key,
+    step_setting_value, use_default_theme, validate_settings,
+};
+
+/// Top-level Settings categories. Intentionally excludes Shortcuts per `TASK-004`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Behavior,
+    Templates,
+}
+
+impl SettingsTab {
+    pub const ALL: &'static [SettingsTab] = &[
+        SettingsTab::Appearance,
+        SettingsTab::Behavior,
+        SettingsTab::Templates,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Behavior => "Behavior",
+            SettingsTab::Templates => "Templates",
+        }
+    }
+}
+
+/// Sub-sections within the `Appearance` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceSection {
+    #[default]
+    Theme,
+    Typography,
+}
+
+impl AppearanceSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            AppearanceSection::Theme => "Theme",
+            AppearanceSection::Typography => "Typography",
+        }
+    }
+}
+
+/// Selectable theme item with color swatches for GPUI `Select`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeOptionItem {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub swatches: Vec<String>,
+}
+
+impl SearchableListItem for ThemeOptionItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.name.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(SharedString::from(self.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(self.detail.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(self.swatches.iter().map(|hex| {
+                        let color = hsla_from_css(hex, cx.theme().primary);
+                        div()
+                            .size(px(11.0))
+                            .rounded_full()
+                            .bg(color)
+                            .border_1()
+                            .border_color(border)
+                    })),
+            )
+    }
+}
+
+/// Simple string select item for fonts, layout, weight, style, and replacement target pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimpleOption {
+    pub value: String,
+    pub label: String,
+}
+
+impl SearchableListItem for SimpleOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        SharedString::from(self.label.clone())
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+/// Global custom template record with revision-CAS tracking (`TASK-118`/`TASK-120`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomTemplateRecord {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+    pub revision: u64,
+}
+
+/// Result kinds returned by template CRUD operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateOpOutcome {
+    Created(CustomTemplateRecord),
+    Updated(CustomTemplateRecord),
+    Renamed(CustomTemplateRecord),
+    Replaced(CustomTemplateRecord),
+    Deleted {
+        id: String,
+    },
+    ConflictCreate {
+        existing: CustomTemplateRecord,
+    },
+    ConflictRename {
+        source: CustomTemplateRecord,
+        target: CustomTemplateRecord,
+    },
+    Stale,
+}
+
+/// Pending confirmation prompt capturing the exact revisions reviewed by the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateConfirmation {
+    Overwrite {
+        target: CustomTemplateRecord,
+        content: String,
+    },
+    RenameReplace {
+        source: CustomTemplateRecord,
+        target: CustomTemplateRecord,
+    },
+    Delete {
+        target: CustomTemplateRecord,
+    },
+}
+
+impl TemplateConfirmation {
+    pub fn title(&self) -> &'static str {
+        match self {
+            TemplateConfirmation::Delete { .. } => "Delete template permanently?",
+            TemplateConfirmation::Overwrite { .. } | TemplateConfirmation::RenameReplace { .. } => {
+                "Replace existing template?"
+            }
+        }
+    }
+
+    pub fn confirm_label(&self) -> &'static str {
+        match self {
+            TemplateConfirmation::Delete { .. } => "Delete permanently",
+            TemplateConfirmation::Overwrite { .. } | TemplateConfirmation::RenameReplace { .. } => {
+                "Confirm replacement"
+            }
+        }
+    }
+
+    pub fn body(&self) -> String {
+        match self {
+            TemplateConfirmation::Delete { target } => format!(
+                "Permanently delete “{}”? This cannot be undone.",
+                target.name
+            ),
+            TemplateConfirmation::Overwrite { target, .. } => format!(
+                "Replace “{}” with the selected Markdown source?",
+                target.name
+            ),
+            TemplateConfirmation::RenameReplace { source, target } => format!(
+                "Replace “{}” with “{}” and remove the original?",
+                target.name, source.name
+            ),
+        }
+    }
+
+    pub fn preview_content(&self) -> &str {
+        match self {
+            TemplateConfirmation::Delete { target }
+            | TemplateConfirmation::Overwrite { target, .. }
+            | TemplateConfirmation::RenameReplace { target, .. } => &target.content,
+        }
+    }
+}
+
+/// Pure state machine for immediate-save custom templates (unit-testable without a window).
+#[derive(Debug, Clone, Default)]
+pub struct TemplateManagerState {
+    pub templates: Vec<CustomTemplateRecord>,
+    pub selected_id: Option<String>,
+    pub name: String,
+    pub content: String,
+    pub pending: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub confirmation: Option<TemplateConfirmation>,
+    pub selection_mode: bool,
+}
+
+impl TemplateManagerState {
+    pub fn selected(&self) -> Option<&CustomTemplateRecord> {
+        let id = self.selected_id.as_deref()?;
+        self.templates.iter().find(|t| t.id == id)
+    }
+
+    pub fn choose(&mut self, template: Option<CustomTemplateRecord>) {
+        if let Some(t) = template {
+            self.selected_id = Some(t.id);
+            self.name = t.name;
+            self.content = t.content;
+        } else {
+            self.selected_id = None;
+            self.name.clear();
+            if !self.selection_mode {
+                self.content.clear();
+            }
+        }
+        self.error = None;
+        self.notice = None;
+    }
+
+    pub fn mark_stale(&mut self) {
+        self.confirmation = None;
+        self.error = Some(
+            "This template changed or was deleted. Review the latest version before trying again. Your draft is kept."
+                .into(),
+        );
+    }
+
+    pub fn apply_outcome(&mut self, outcome: TemplateOpOutcome) {
+        self.pending = false;
+        match outcome {
+            TemplateOpOutcome::Created(record) | TemplateOpOutcome::Replaced(record) => {
+                self.upsert_local(record);
+                self.confirmation = None;
+                self.choose(None);
+                self.notice = Some("Template saved.".into());
+            }
+            TemplateOpOutcome::Updated(record) => {
+                let id = record.id.clone();
+                self.upsert_local(record);
+                self.selected_id = Some(id);
+                self.notice = Some("Template saved.".into());
+            }
+            TemplateOpOutcome::Renamed(record) => {
+                let id = record.id.clone();
+                self.upsert_local(record);
+                self.selected_id = Some(id);
+                self.notice = Some("Template renamed.".into());
+            }
+            TemplateOpOutcome::Deleted { id } => {
+                self.templates.retain(|t| t.id != id);
+                self.confirmation = None;
+                self.choose(None);
+                self.notice = Some("Template saved.".into());
+            }
+            TemplateOpOutcome::ConflictCreate { existing } => {
+                self.confirmation = Some(TemplateConfirmation::Overwrite {
+                    target: existing,
+                    content: self.content.clone(),
+                });
+            }
+            TemplateOpOutcome::ConflictRename { source, target } => {
+                self.confirmation = Some(TemplateConfirmation::RenameReplace { source, target });
+            }
+            TemplateOpOutcome::Stale => self.mark_stale(),
+        }
+    }
+
+    pub fn take_confirmation(&mut self) -> Option<TemplateConfirmation> {
+        // Always consume the prompt before dispatch; retries require a fresh review.
+        self.confirmation.take()
+    }
+
+    fn upsert_local(&mut self, record: CustomTemplateRecord) {
+        if let Some(existing) = self.templates.iter_mut().find(|t| t.id == record.id) {
+            *existing = record;
+        } else {
+            self.templates.push(record);
+        }
+        self.templates.sort_by_key(|a| a.name.to_lowercase());
+    }
+}
+
+/// Callback hooks allowing the shell/application layer to wire template persistence.
+#[derive(Clone, Default)]
+pub struct TemplateCallbacks {
+    pub on_list: Option<Rc<dyn Fn() -> Result<Vec<CustomTemplateRecord>, String>>>,
+    pub on_create: Option<Rc<dyn Fn(String, String) -> Result<TemplateOpOutcome, String>>>,
+    pub on_update: Option<Rc<dyn Fn(String, u64, String) -> Result<TemplateOpOutcome, String>>>,
+    pub on_overwrite:
+        Option<Rc<dyn Fn(String, u64, String, bool) -> Result<TemplateOpOutcome, String>>>,
+    pub on_rename: Option<Rc<dyn Fn(String, u64, String) -> Result<TemplateOpOutcome, String>>>,
+    pub on_replace_from_rename: Option<
+        Rc<dyn Fn(String, u64, String, u64, String, bool) -> Result<TemplateOpOutcome, String>>,
+    >,
+    pub on_delete: Option<Rc<dyn Fn(String, u64, bool) -> Result<TemplateOpOutcome, String>>>,
+}
+
+/// Immediate-save global custom templates manager view (used inside `SettingsView` and `SaveSelectionTemplateDialog`).
+pub struct TemplateManagerView {
+    pub state: TemplateManagerState,
+    callbacks: TemplateCallbacks,
+    name_input: Entity<InputState>,
+    content_input: Entity<TextareaState>,
+    on_close_after_selection: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_pending_change: Option<Rc<dyn Fn(bool, &mut App)>>,
+    _subs: Vec<Subscription>,
+}
+
+impl TemplateManagerView {
+    pub fn new(
+        selection_content: Option<String>,
+        callbacks: TemplateCallbacks,
+        on_close_after_selection: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+        on_pending_change: Option<Rc<dyn Fn(bool, &mut App)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selection_mode = selection_content.is_some();
+        let initial_content = selection_content.unwrap_or_default();
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Template name"));
+        let content_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Markdown template source…")
+                .default_value(initial_content.clone())
+        });
+
+        let name_sub = cx.subscribe(&name_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.state.name = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let content_sub = cx.subscribe(&content_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.state.content = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        let mut state = TemplateManagerState {
+            content: initial_content,
+            selection_mode,
+            ..Default::default()
+        };
+        if let Some(list_fn) = &callbacks.on_list {
+            match list_fn() {
+                Ok(items) => state.templates = items,
+                Err(err) => state.error = Some(err),
+            }
+        }
+
+        Self {
+            state,
+            callbacks,
+            name_input,
+            content_input,
+            on_close_after_selection,
+            on_pending_change,
+            _subs: vec![name_sub, content_sub],
+        }
+    }
+
+    fn set_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
+        self.state.pending = pending;
+        if let Some(cb) = &self.on_pending_change {
+            cb(pending, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(list_fn) = self.callbacks.on_list.clone() else {
+            return;
+        };
+        self.set_pending(true, cx);
+        match list_fn() {
+            Ok(items) => {
+                self.state.templates = items;
+                self.state.error = None;
+            }
+            Err(err) => self.state.error = Some(err),
+        }
+        self.set_pending(false, cx);
+    }
+
+    fn apply_and_sync_inputs(
+        &mut self,
+        outcome: TemplateOpOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_success = matches!(
+            outcome,
+            TemplateOpOutcome::Created(_)
+                | TemplateOpOutcome::Updated(_)
+                | TemplateOpOutcome::Renamed(_)
+                | TemplateOpOutcome::Replaced(_)
+                | TemplateOpOutcome::Deleted { .. }
+        );
+        self.state.apply_outcome(outcome);
+        let name_val = self.state.name.clone();
+        let content_val = self.state.content.clone();
+        self.name_input
+            .update(cx, |s, cx| s.set_value(name_val, window, cx));
+        if !self.state.selection_mode {
+            self.content_input
+                .update(cx, |s, cx| s.set_value(content_val, window, cx));
+        }
+        if is_success
+            && self.state.selection_mode
+            && let Some(cb) = self.on_close_after_selection.clone()
+        {
+            cb(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn run_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirmation) = self.state.take_confirmation() else {
+            return;
+        };
+        self.set_pending(true, cx);
+        let result = match confirmation {
+            TemplateConfirmation::Delete { target } => self
+                .callbacks
+                .on_delete
+                .as_ref()
+                .map(|cb| cb(target.id, target.revision, true)),
+            TemplateConfirmation::Overwrite { target, content } => self
+                .callbacks
+                .on_overwrite
+                .as_ref()
+                .map(|cb| cb(target.id, target.revision, content, true)),
+            TemplateConfirmation::RenameReplace { source, target } => {
+                self.callbacks.on_replace_from_rename.as_ref().map(|cb| {
+                    cb(
+                        source.id,
+                        source.revision,
+                        target.id,
+                        target.revision,
+                        target.name,
+                        true,
+                    )
+                })
+            }
+        };
+        match result {
+            Some(Ok(outcome)) => self.apply_and_sync_inputs(outcome, window, cx),
+            Some(Err(err)) => self.state.error = Some(err),
+            None => {
+                self.state.error = Some("Template persistence handler is not connected.".into())
+            }
+        }
+        self.set_pending(false, cx);
+    }
+}
+
+impl Render for TemplateManagerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locked = self.state.pending || self.state.confirmation.is_some();
+        let has_selected = self.state.selected().is_some();
+        let name_empty = self.state.name.trim().is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Global templates, available in every collection. Changes save immediately. Insert with /name or /template:name."),
+            )
+            .when_some(self.state.error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.danger)
+                        .bg(theme.danger.alpha(0.12))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err),
+                )
+            })
+            .when_some(self.state.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.success)
+                        .child(notice),
+                )
+            })
+            .when(!self.state.selection_mode, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("tpl-new")
+                                .outline()
+                                .small()
+                                .label("New template")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.state.choose(None);
+                                    this.name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.content_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("tpl-refresh")
+                                .ghost()
+                                .small()
+                                .label("Refresh library")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("tpl-list")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .p_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .when(self.state.templates.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .p_2()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No custom templates yet."),
+                            )
+                        })
+                        .children(self.state.templates.iter().map(|tpl| {
+                            let is_active = self.state.selected_id.as_deref() == Some(tpl.id.as_str());
+                            let cloned = tpl.clone();
+                            Button::new(SharedString::from(format!("tpl-item-{}", tpl.id)))
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .label(tpl.name.clone())
+                                .disabled(locked)
+                                .when(is_active, |b| b.bg(theme.accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.state.choose(Some(cloned.clone()));
+                                    let n = this.state.name.clone();
+                                    let c = this.state.content.clone();
+                                    this.name_input.update(cx, |s, cx| s.set_value(n, window, cx));
+                                    this.content_input.update(cx, |s, cx| s.set_value(c, window, cx));
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("Template name"))
+                    .child(Input::new(&self.name_input).disabled(locked)),
+            )
+            .child(if self.state.selection_mode {
+                div()
+                    .id("tpl-preview")
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .child(SharedString::from(self.state.content.clone()))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("Template source"))
+                    .child(Textarea::new(&self.content_input).h(px(180.0)).disabled(locked))
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(!has_selected, |row| {
+                        row.child(
+                            Button::new("tpl-save")
+                                .primary()
+                                .label("Save template")
+                                .disabled(locked || name_empty)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(cb) = this.callbacks.on_create.clone() else {
+                                        this.state.error = Some("Template persistence handler is not connected.".into());
+                                        cx.notify();
+                                        return;
+                                    };
+                                    this.set_pending(true, cx);
+                                    match cb(this.state.name.clone(), this.state.content.clone()) {
+                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
+                                        Err(err) => this.state.error = Some(err),
+                                    }
+                                    this.set_pending(false, cx);
+                                })),
+                        )
+                    })
+                    .when(has_selected, |row| {
+                        row.child(
+                            Button::new("tpl-save-content")
+                                .primary()
+                                .label("Save content")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(tpl) = this.state.selected().cloned() else { return; };
+                                    let Some(cb) = this.callbacks.on_update.clone() else { return; };
+                                    this.set_pending(true, cx);
+                                    match cb(tpl.id, tpl.revision, this.state.content.clone()) {
+                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
+                                        Err(err) => this.state.error = Some(err),
+                                    }
+                                    this.set_pending(false, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tpl-rename")
+                                .outline()
+                                .label("Rename template")
+                                .disabled(locked || name_empty)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(tpl) = this.state.selected().cloned() else { return; };
+                                    let Some(cb) = this.callbacks.on_rename.clone() else { return; };
+                                    this.set_pending(true, cx);
+                                    match cb(tpl.id, tpl.revision, this.state.name.clone()) {
+                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
+                                        Err(err) => this.state.error = Some(err),
+                                    }
+                                    this.set_pending(false, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tpl-delete")
+                                .outline()
+                                .label("Delete template")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(target) = this.state.selected().cloned() {
+                                        this.state.confirmation =
+                                            Some(TemplateConfirmation::Delete { target });
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .when_some(self.state.confirmation.clone(), |this, confirm| {
+                this.child(
+                    div()
+                        .p_4()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(confirm.title()))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(confirm.body()))
+                        .child(
+                            div()
+                                .id("tpl-confirm-preview")
+                                .p_2()
+                                .max_h(px(180.0))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .child(SharedString::from(confirm.preview_content().to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("tpl-confirm-cancel")
+                                        .outline()
+                                        .small()
+                                        .label("Cancel")
+                                        .disabled(self.state.pending)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.confirmation = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("tpl-confirm-ok")
+                                        .primary()
+                                        .small()
+                                        .label(confirm.confirm_label())
+                                        .disabled(self.state.pending)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_confirmed(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+/// Callback hooks for applying settings, managing fonts, and importing/exporting themes.
+#[derive(Clone, Default)]
+pub struct SettingsCallbacks {
+    pub on_apply: Option<
+        Rc<
+            dyn Fn(
+                Settings,
+                HashMap<String, PathBuf>,
+                HashMap<String, ImportedThemeFont>,
+            ) -> Result<Settings, String>,
+        >,
+    >,
+    pub on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub on_pick_font: Option<Rc<dyn Fn() -> Option<PathBuf>>>,
+    pub on_export_theme: Option<Rc<dyn Fn(&Settings) -> Result<(), String>>>,
+    pub on_import_theme:
+        Option<Rc<dyn Fn() -> Result<Option<(Settings, Vec<ImportedThemeFont>)>, String>>>,
+    pub templates: TemplateCallbacks,
+}
+
+/// Pending duplicate-color or replace-target modal state inside `ThemeManager`.
+#[derive(Debug, Clone)]
+enum ThemeModalState {
+    Replace {
+        target_id: String,
+    },
+    Duplicate {
+        name: String,
+        palette: Box<ThemePalette>,
+        matches: Vec<(String, String)>,
+        target_id: String,
+    },
+}
+
+/// Slide-over Settings drawer view (`Appearance`, `Behavior`, `Templates`; NO Shortcuts tab).
+pub struct SettingsView {
+    pub active_tab: SettingsTab,
+    pub appearance_section: AppearanceSection,
+    pub baseline: Settings,
+    pub draft: Settings,
+    pub system_is_dark: bool,
+    pub editing_colors: bool,
+    pub is_applying: bool,
+    pub is_long_op_pending: bool,
+    pub apply_error: Option<String>,
+    pub theme_message: Option<String>,
+    theme_modal: Option<ThemeModalState>,
+
+    // Staged fonts committed only on Apply
+    pending_font_sources: HashMap<String, PathBuf>,
+    pending_theme_fonts: HashMap<String, ImportedThemeFont>,
+    importing_font: bool,
+    import_font_path: Option<PathBuf>,
+    import_font_error: Option<String>,
+    import_font_weight: String,
+    import_font_style: String,
+
+    callbacks: SettingsCallbacks,
+    theme_select: Entity<SelectState<SearchableVec<ThemeOptionItem>>>,
+    body_font_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
+    mono_font_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
+    layout_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
+    line_height_input: Entity<InputState>,
+    font_scale_input: Entity<InputState>,
+    note_width_slider: Entity<SliderState>,
+    tab_width_slider: Entity<SliderState>,
+    accent_input: Entity<InputState>,
+    theme_name_input: Entity<InputState>,
+    font_family_input: Entity<InputState>,
+    h1_input: Entity<InputState>,
+    h2_input: Entity<InputState>,
+    h3_input: Entity<InputState>,
+    h4_input: Entity<InputState>,
+    templates_view: Entity<TemplateManagerView>,
+    _subs: Vec<Subscription>,
+}
+
+impl SettingsView {
+    pub fn new(
+        initial: Settings,
+        system_is_dark: bool,
+        callbacks: SettingsCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme_items = build_theme_options(&initial);
+        let selected_theme_ix = initial
+            .active_theme_id
+            .as_deref()
+            .and_then(|id| theme_items.iter().position(|t| t.id == id))
+            .map(|row| gpui_kit::component::IndexPath::default().row(row));
+        let theme_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(theme_items),
+                selected_theme_ix,
+                window,
+                cx,
+            )
+        });
+
+        let body_opts = build_font_options(
+            DEFAULT_BODY_FONTS,
+            &initial,
+            initial.font_body.as_deref(),
+            "System default",
+        );
+        let body_font_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(body_opts), None, window, cx));
+        let mono_opts = build_font_options(
+            DEFAULT_MONO_FONTS,
+            &initial,
+            initial.font_mono.as_deref(),
+            "System monospace",
+        );
+        let mono_font_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(mono_opts), None, window, cx));
+        let layout_opts = vec![
+            SimpleOption {
+                value: "centered".into(),
+                label: "Centered column".into(),
+            },
+            SimpleOption {
+                value: "wide".into(),
+                label: "Full width".into(),
+            },
+        ];
+        let layout_ix = Some(gpui_kit::component::IndexPath::default().row(
+            if initial.note_layout.as_deref() == Some("wide") {
+                1
+            } else {
+                0
+            },
+        ));
+        let layout_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(layout_opts), layout_ix, window, cx));
+
+        let lh = initial.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
+        let fs = if initial.font_scale.is_finite() && initial.font_scale > 0.0 {
+            initial.font_scale
+        } else {
+            DEFAULT_FONT_SCALE
+        };
+        let nw = clamp_note_width(initial.note_width);
+        let tw = clamp_tab_width(initial.tab_width);
+
+        let line_height_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(format!("{lh}")));
+        let font_scale_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(format!("{fs}")));
+        let note_width_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_NOTE_WIDTH)
+                .max(MAX_NOTE_WIDTH)
+                .step(STEP_NOTE_WIDTH)
+                .default_value(nw)
+        });
+        let tab_width_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_TAB_WIDTH)
+                .max(MAX_TAB_WIDTH)
+                .step(STEP_TAB_WIDTH)
+                .default_value(tw)
+        });
+        let accent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(if effective_is_dark(&initial, system_is_dark) {
+                    DEFAULT_DARK_ACCENT
+                } else {
+                    DEFAULT_LIGHT_ACCENT
+                })
+                .default_value(initial.color_accent.clone().unwrap_or_default())
+        });
+        let theme_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("My theme"));
+        let font_family_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Fira Sans"));
+        let h1_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.2}", DEFAULT_SIZE_H1 * fs))
+                .default_value(initial.size_h1.map(|v| format!("{v}")).unwrap_or_default())
+        });
+        let h2_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.2}", DEFAULT_SIZE_H2 * fs))
+                .default_value(initial.size_h2.map(|v| format!("{v}")).unwrap_or_default())
+        });
+        let h3_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.2}", DEFAULT_SIZE_H3 * fs))
+                .default_value(initial.size_h3.map(|v| format!("{v}")).unwrap_or_default())
+        });
+        let h4_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.2}", DEFAULT_SIZE_H4 * fs))
+                .default_value(initial.size_h4.map(|v| format!("{v}")).unwrap_or_default())
+        });
+
+        let weak_self = cx.entity().downgrade();
+        let templates_view = cx.new(|cx| {
+            TemplateManagerView::new(
+                None,
+                callbacks.templates.clone(),
+                None,
+                Some(Rc::new(move |pending, cx| {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.is_long_op_pending = pending;
+                        cx.notify();
+                    });
+                })),
+                window,
+                cx,
+            )
+        });
+
+        let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe(&theme_select, |this, _, event: &SelectEvent<_>, cx| {
+                let SelectEvent::Confirm(Some(id)) = event else {
+                    return;
+                };
+                this.select_theme_id(id, cx);
+            }),
+        );
+        subs.push(
+            cx.subscribe(&body_font_select, |this, _, event: &SelectEvent<_>, cx| {
+                let SelectEvent::Confirm(Some(val)) = event else {
+                    return;
+                };
+                this.draft.font_body = (!val.is_empty()).then(|| val.clone());
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(&mono_font_select, |this, _, event: &SelectEvent<_>, cx| {
+                let SelectEvent::Confirm(Some(val)) = event else {
+                    return;
+                };
+                this.draft.font_mono = (!val.is_empty()).then(|| val.clone());
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(&layout_select, |this, _, event: &SelectEvent<_>, cx| {
+                let SelectEvent::Confirm(Some(val)) = event else {
+                    return;
+                };
+                this.draft.note_layout = Some(val.clone());
+                cx.notify();
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &line_height_input,
+            window,
+            |this, input, event: &NumberInputEvent, window, cx| {
+                let current = this.draft.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
+                let dir = match event {
+                    NumberInputEvent::Step(StepAction::Increment) => 1,
+                    NumberInputEvent::Step(StepAction::Decrement) => -1,
+                };
+                let next = step_setting_value(
+                    current,
+                    DEFAULT_LINE_HEIGHT,
+                    MIN_LINE_HEIGHT,
+                    STEP_LINE_HEIGHT,
+                    dir,
+                );
+                this.draft.line_height = Some(next);
+                input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                cx.notify();
+            },
+        ));
+        subs.push(
+            cx.subscribe(&line_height_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(v) = parse_size_input(&input.read(cx).value())
+                {
+                    this.draft.line_height = Some(v);
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &font_scale_input,
+            window,
+            |this, input, event: &NumberInputEvent, window, cx| {
+                let current = this.draft.font_scale;
+                let dir = match event {
+                    NumberInputEvent::Step(StepAction::Increment) => 1,
+                    NumberInputEvent::Step(StepAction::Decrement) => -1,
+                };
+                let next = step_setting_value(
+                    current,
+                    DEFAULT_FONT_SCALE,
+                    MIN_FONT_SCALE,
+                    STEP_FONT_SCALE,
+                    dir,
+                );
+                this.draft.font_scale = next;
+                input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                cx.notify();
+            },
+        ));
+        subs.push(
+            cx.subscribe(&font_scale_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(v) = parse_size_input(&input.read(cx).value())
+                {
+                    this.draft.font_scale = v;
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&note_width_slider, |this, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+                let v = slider_scalar(val).clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH);
+                this.draft.note_width = Some(v);
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(&tab_width_slider, |this, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+                let v = slider_scalar(val).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
+                this.draft.tab_width = Some(v);
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(&accent_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().trim().to_string();
+                    this.draft.color_accent = (!raw.is_empty()).then_some(raw);
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&h1_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.draft.size_h1 = parse_size_input(&input.read(cx).value());
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&h2_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.draft.size_h2 = parse_size_input(&input.read(cx).value());
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&h3_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.draft.size_h3 = parse_size_input(&input.read(cx).value());
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&h4_input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.draft.size_h4 = parse_size_input(&input.read(cx).value());
+                    cx.notify();
+                }
+            }),
+        );
+
+        Self {
+            active_tab: SettingsTab::Appearance,
+            appearance_section: AppearanceSection::Theme,
+            baseline: initial.clone(),
+            draft: initial,
+            system_is_dark,
+            editing_colors: false,
+            is_applying: false,
+            is_long_op_pending: false,
+            apply_error: None,
+            theme_message: None,
+            theme_modal: None,
+            pending_font_sources: HashMap::new(),
+            pending_theme_fonts: HashMap::new(),
+            importing_font: false,
+            import_font_path: None,
+            import_font_error: None,
+            import_font_weight: "400".into(),
+            import_font_style: "normal".into(),
+            callbacks,
+            theme_select,
+            body_font_select,
+            mono_font_select,
+            layout_select,
+            line_height_input,
+            font_scale_input,
+            note_width_slider,
+            tab_width_slider,
+            accent_input,
+            theme_name_input,
+            font_family_input,
+            h1_input,
+            h2_input,
+            h3_input,
+            h4_input,
+            templates_view,
+            _subs: subs,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        stable_settings_key(&self.draft) != stable_settings_key(&self.baseline)
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        validate_settings(&self.draft).err()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.is_applying || self.is_long_op_pending
+    }
+
+    pub fn can_apply(&self) -> bool {
+        !self.is_locked() && self.is_dirty() && self.validation_error().is_none()
+    }
+
+    fn custom_themes(&self) -> Vec<CustomTheme> {
+        self.draft
+            .custom_themes
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.id.starts_with("default:"))
+            .collect()
+    }
+
+    fn select_theme_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(mode) = id.strip_prefix("default:") {
+            if matches!(mode, "dark" | "light" | "system") {
+                self.draft = use_default_theme(&self.draft, mode);
+            } else if let Some(builtin) = builtin_themes().into_iter().find(|t| t.id == id)
+                && let Some(palette) = builtin.palette
+            {
+                self.draft = apply_palette(&self.draft, &palette, id);
+            }
+        } else if let Some(custom) = self.custom_themes().into_iter().find(|t| t.id == id) {
+            self.draft = apply_palette(&self.draft, &custom.palette, id);
+        }
+        self.theme_message = None;
+        self.editing_colors = true;
+        cx.notify();
+    }
+
+    fn save_custom_theme(
+        &mut self,
+        palette: ThemePalette,
+        new_name: &str,
+        replace_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(err) = self.validation_error() {
+            self.theme_message = Some(err);
+            cx.notify();
+            return;
+        }
+        let mut custom = self.custom_themes();
+        let saved_name = new_name.trim().chars().take(64).collect::<String>();
+        let saved = if let Some(rid) = replace_id {
+            let Some(pos) = custom.iter().position(|t| t.id == rid) else {
+                return;
+            };
+            custom[pos].palette = palette;
+            custom[pos].clone()
+        } else {
+            let item = CustomTheme {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: saved_name,
+                palette,
+            };
+            custom.push(item.clone());
+            item
+        };
+        self.draft.active_theme_id = Some(saved.id);
+        self.draft.custom_themes = Some(custom);
+        self.theme_message = Some(if replace_id.is_some() {
+            "Theme replaced.".into()
+        } else {
+            "Theme added.".into()
+        });
+        self.theme_modal = None;
+        cx.notify();
+    }
+
+    fn handle_apply(&mut self, cx: &mut Context<Self>) {
+        if !self.can_apply() {
+            return;
+        }
+        self.is_applying = true;
+        self.apply_error = None;
+        let next = self.draft.clone();
+        if let Some(cb) = self.callbacks.on_apply.clone() {
+            match cb(
+                next.clone(),
+                self.pending_font_sources.clone(),
+                self.pending_theme_fonts.clone(),
+            ) {
+                Ok(saved) => {
+                    self.baseline = saved.clone();
+                    self.draft = saved;
+                    self.pending_font_sources.clear();
+                    self.pending_theme_fonts.clear();
+                }
+                Err(err) => {
+                    self.apply_error = Some(format!("Could not apply settings: {err}"));
+                }
+            }
+        } else {
+            self.baseline = next;
+        }
+        self.is_applying = false;
+        cx.notify();
+    }
+}
+
+fn slider_scalar(val: &SliderValue) -> f32 {
+    match val {
+        SliderValue::Single(v) => *v,
+        SliderValue::Range(_, end) => *end,
+    }
+}
+
+fn parse_size_input(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .replace(',', ".")
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn build_theme_options(settings: &Settings) -> Vec<ThemeOptionItem> {
+    let mut items = Vec::new();
+    for builtin in builtin_themes() {
+        let (detail, swatches) = if let Some(p) = &builtin.palette {
+            (
+                if p.mode == "dark" { "Dark" } else { "Light" },
+                vec![
+                    p.interface.background.clone().unwrap_or_default(),
+                    p.interface.surface.clone().unwrap_or_default(),
+                    p.accent.clone(),
+                ],
+            )
+        } else {
+            ("Auto", Vec::new())
+        };
+        items.push(ThemeOptionItem {
+            id: builtin.id,
+            name: builtin.name,
+            detail: detail.into(),
+            swatches,
+        });
+    }
+    for custom in settings.custom_themes.clone().unwrap_or_default() {
+        if custom.id.starts_with("default:") {
+            continue;
+        }
+        items.push(ThemeOptionItem {
+            id: custom.id,
+            name: custom.name,
+            detail: if custom.palette.mode == "dark" {
+                "Dark".into()
+            } else {
+                "Light".into()
+            },
+            swatches: vec![
+                custom.palette.interface.background.unwrap_or_default(),
+                custom.palette.interface.surface.unwrap_or_default(),
+                custom.palette.accent,
+            ],
+        });
+    }
+    items
+}
+
+fn build_font_options(
+    defaults: &[&str],
+    settings: &Settings,
+    current: Option<&str>,
+    default_label: &str,
+) -> Vec<SimpleOption> {
+    let mut seen = Vec::<String>::new();
+    let mut opts = vec![SimpleOption {
+        value: String::new(),
+        label: default_label.into(),
+    }];
+    let mut push_unique = |name: &str| {
+        if !name.is_empty() && !seen.iter().any(|s| s == name) {
+            seen.push(name.to_string());
+            opts.push(SimpleOption {
+                value: name.to_string(),
+                label: name.to_string(),
+            });
+        }
+    };
+    for f in defaults {
+        push_unique(f);
+    }
+    for f in settings.custom_fonts.as_deref().unwrap_or(&[]) {
+        push_unique(&f.family);
+    }
+    if let Some(c) = current {
+        push_unique(c);
+    }
+    opts
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let locked = self.is_locked();
+        let is_dark = effective_is_dark(&self.draft, self.system_is_dark);
+        let preview = capture_theme(&self.draft, is_dark);
+        let custom_themes = self.custom_themes();
+        let can_apply = self.can_apply();
+        let validation_err = self.validation_error();
+        let is_dirty = self.is_dirty();
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(480.0))
+            .h_full()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(px(10.0))
+            .shadow_lg()
+            .overflow_hidden()
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_6()
+                    .py_5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(
+                        Button::new("settings-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::X)
+                            .disabled(locked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.is_locked()
+                                    && let Some(cb) = &this.callbacks.on_close
+                                {
+                                    cb(window, cx);
+                                }
+                            })),
+                    ),
+            )
+            // 3 category tabs ONLY (Appearance, Behavior, Templates — NO Shortcuts tab)
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(theme.secondary)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .children(SettingsTab::ALL.iter().copied().map(|tab| {
+                        let active = self.active_tab == tab;
+                        Button::new(SharedString::from(format!("settings-tab-{}", tab.label())))
+                            .ghost()
+                            .small()
+                            .flex_1()
+                            .label(tab.label())
+                            .disabled(locked)
+                            .when(active, |b| b.bg(theme.background).border_1().border_color(theme.border))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_tab = tab;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            // Body
+            .child(
+                div()
+                    .id("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .child(match self.active_tab {
+                        SettingsTab::Templates => self.templates_view.clone().into_any_element(),
+                        SettingsTab::Appearance => {
+                            let is_default_preset = self
+                                .draft
+                                .active_theme_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("default:"));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                // Sub-section pills
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .pb_3()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .children([AppearanceSection::Theme, AppearanceSection::Typography].into_iter().map(|sec| {
+                                            let active = self.appearance_section == sec;
+                                            Button::new(SharedString::from(format!("app-sec-{}", sec.label())))
+                                                .ghost()
+                                                .small()
+                                                .label(sec.label())
+                                                .disabled(locked)
+                                                .when(active, |b| b.bg(theme.accent).text_color(theme.accent_foreground))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.appearance_section = sec;
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                )
+                                .child(match self.appearance_section {
+                                    AppearanceSection::Theme => {
+                                        let swatches = [
+                                            preview.interface.background.clone().unwrap_or_default(),
+                                            preview.interface.surface.clone().unwrap_or_default(),
+                                            preview.accent.clone(),
+                                            preview.code.r#type.clone().unwrap_or_default(),
+                                            preview.code.string.clone().unwrap_or_default(),
+                                        ];
+                                        let default_ui = default_interface_colors(is_dark);
+                                        let default_code = default_code_colors(is_dark);
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_4()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Theme"))
+                                                    .child(Select::new(&self.theme_select).disabled(locked)),
+                                            )
+                                            // Preview card
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .p_3()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(hsla_from_css(
+                                                        preview.interface.border.as_deref().unwrap_or("#33312e"),
+                                                        theme.border,
+                                                    ))
+                                                    .bg(hsla_from_css(
+                                                        preview.interface.background.as_deref().unwrap_or("#191816"),
+                                                        theme.background,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(hsla_from_css(
+                                                                        preview.interface.text.as_deref().unwrap_or("#e6e3dd"),
+                                                                        theme.foreground,
+                                                                    ))
+                                                                    .child(
+                                                                        self.draft
+                                                                            .active_theme_id
+                                                                            .as_deref()
+                                                                            .unwrap_or("Current colors")
+                                                                            .to_string(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme.muted_foreground)
+                                                                    .child(if preview.mode == "dark" { "Dark" } else { "Light" }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div().flex().gap_1().children(swatches.into_iter().map(|hex| {
+                                                            div()
+                                                                .size(px(18.0))
+                                                                .rounded_full()
+                                                                .bg(hsla_from_css(&hex, theme.primary))
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                        })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("theme-edit-colors")
+                                                            .outline()
+                                                            .small()
+                                                            .label(if self.editing_colors { "Hide colors" } else { "Edit colors" })
+                                                            .disabled(locked)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.editing_colors = !this.editing_colors;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .when(is_default_preset, |row| {
+                                                        row.child(
+                                                            Button::new("theme-reset-preset")
+                                                                .outline()
+                                                                .small()
+                                                                .label("Reset preset")
+                                                                .disabled(locked)
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    if let Some(id) = this.draft.active_theme_id.clone() {
+                                                                        this.select_theme_id(&id, cx);
+                                                                    }
+                                                                })),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(self.editing_colors, |this| {
+                                                this.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_3()
+                                                        .p_3()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .bg(theme.secondary)
+                                                        // Theme mode
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .gap_2()
+                                                                .children([
+                                                                    ("light", "Light", IconName::Sun),
+                                                                    ("dark", "Dark", IconName::Moon),
+                                                                    ("system", "System", IconName::Monitor),
+                                                                ].into_iter().map(|(mode, label, icon)| {
+                                                                    let active = self.draft.theme == mode;
+                                                                    Button::new(SharedString::from(format!("mode-{mode}")))
+                                                                        .outline()
+                                                                        .small()
+                                                                        .flex_1()
+                                                                        .icon(icon)
+                                                                        .label(label)
+                                                                        .disabled(locked)
+                                                                        .when(active, |b| b.bg(theme.background))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.draft.theme = mode.to_string();
+                                                                            cx.notify();
+                                                                        }))
+                                                                })),
+                                                        )
+                                                        // Accent color
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .child(div().text_xs().text_color(theme.muted_foreground).child("Accent color hex"))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .gap_2()
+                                                                        .items_center()
+                                                                        .child(
+                                                                            div()
+                                                                                .size(px(28.0))
+                                                                                .rounded_sm()
+                                                                                .border_1()
+                                                                                .border_color(theme.border)
+                                                                                .bg(hsla_from_css(
+                                                                                    self.draft
+                                                                                        .color_accent
+                                                                                        .as_deref()
+                                                                                        .and_then(normalize_accent_color)
+                                                                                        .as_deref()
+                                                                                        .unwrap_or(if is_dark { DEFAULT_DARK_ACCENT } else { DEFAULT_LIGHT_ACCENT }),
+                                                                                    theme.primary,
+                                                                                )),
+                                                                        )
+                                                                        .child(div().flex_1().child(Input::new(&self.accent_input).disabled(locked)))
+                                                                        .child(
+                                                                            Button::new("accent-default")
+                                                                                .outline()
+                                                                                .small()
+                                                                                .label("Use default")
+                                                                                .disabled(locked || self.draft.color_accent.is_none())
+                                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                                    this.draft.color_accent = None;
+                                                                                    this.accent_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                                                    cx.notify();
+                                                                                })),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!(
+                                                                    "Palette: {} · Surface {} · Code bg {}",
+                                                                    default_ui.background.as_deref().unwrap_or(""),
+                                                                    default_ui.surface.as_deref().unwrap_or(""),
+                                                                    default_code.background.as_deref().unwrap_or(""),
+                                                                )),
+                                                        ),
+                                                )
+                                            })
+                                            // Save / Replace custom theme
+                                            .child(
+                                                div()
+                                                    .pt_3()
+                                                    .border_t_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Theme name"))
+                                                    .child(Input::new(&self.theme_name_input).disabled(locked))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_2()
+                                                            .child(
+                                                                Button::new("theme-save-new")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .label("Save new")
+                                                                    .disabled(locked || validation_err.is_some())
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        let name = this.theme_name_input.read(cx).value().trim().to_string();
+                                                                        if name.is_empty() {
+                                                                            this.theme_message = Some("Enter a theme name.".into());
+                                                                            cx.notify();
+                                                                            return;
+                                                                        }
+                                                                        let pal = capture_theme(&this.draft, effective_is_dark(&this.draft, this.system_is_dark));
+                                                                        let matches = find_duplicate_themes(&pal, &this.custom_themes());
+                                                                        if !matches.is_empty() {
+                                                                            let target_id = matches
+                                                                                .iter()
+                                                                                .find(|(id, _)| !id.starts_with("default:"))
+                                                                                .map(|(id, _)| id.clone())
+                                                                                .unwrap_or_default();
+                                                                            this.theme_modal = Some(ThemeModalState::Duplicate {
+                                                                                name,
+                                                                                palette: Box::new(pal),
+                                                                                matches,
+                                                                                target_id,
+                                                                            });
+                                                                            cx.notify();
+                                                                        } else {
+                                                                            this.save_custom_theme(pal, &name, None, cx);
+                                                                        }
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                Button::new("theme-replace")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .label("Replace")
+                                                                    .disabled(locked || custom_themes.is_empty() || validation_err.is_some())
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        let custom = this.custom_themes();
+                                                                        let target_id = custom
+                                                                            .iter()
+                                                                            .find(|t| Some(t.id.as_str()) == this.draft.active_theme_id.as_deref())
+                                                                            .or_else(|| custom.first())
+                                                                            .map(|t| t.id.clone())
+                                                                            .unwrap_or_default();
+                                                                        this.theme_modal = Some(ThemeModalState::Replace { target_id });
+                                                                        cx.notify();
+                                                                    })),
+                                                            ),
+                                                    )
+                                                    .when_some(self.theme_message.clone(), |this, msg| {
+                                                        this.child(div().text_xs().text_color(theme.muted_foreground).child(msg))
+                                                    }),
+                                            )
+                                            .when_some(self.theme_modal.clone(), |this, modal| {
+                                                this.child(match modal {
+                                                    ThemeModalState::Replace { target_id } => div()
+                                                        .p_3()
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .bg(theme.popover)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_2()
+                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Replace custom theme?"))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .gap_2()
+                                                                .justify_end()
+                                                                .child(Button::new("tr-cancel").outline().small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.theme_modal = None;
+                                                                    cx.notify();
+                                                                })))
+                                                                .child(Button::new("tr-confirm").primary().small().label("Replace").on_click(cx.listener(move |this, _, _, cx| {
+                                                                    let pal = capture_theme(&this.draft, effective_is_dark(&this.draft, this.system_is_dark));
+                                                                    this.save_custom_theme(pal, "", Some(&target_id), cx);
+                                                                }))),
+                                                        ),
+                                                    ThemeModalState::Duplicate { name, palette, matches, target_id } => {
+                                                        let names = matches.iter().map(|(_, n)| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+                                                        let can_replace = !target_id.is_empty();
+                                                        div()
+                                                            .p_3()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(theme.warning)
+                                                            .bg(theme.warning.alpha(0.12))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_2()
+                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Matching colors"))
+                                                            .child(div().text_xs().child(format!("Same colors as {names}.")))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_wrap()
+                                                                    .gap_2()
+                                                                    .justify_end()
+                                                                    .child(Button::new("td-cancel").outline().small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.theme_modal = None;
+                                                                        cx.notify();
+                                                                    })))
+                                                                    .when(can_replace, |row| {
+                                                                        let pal = (*palette).clone();
+                                                                        let tid = target_id.clone();
+                                                                        let nm = name.clone();
+                                                                        row.child(Button::new("td-replace").outline().small().label("Replace existing").on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.save_custom_theme(pal.clone(), &nm, Some(&tid), cx);
+                                                                        })))
+                                                                    })
+                                                                    .child(Button::new("td-save").primary().small().label("Save anyway").on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.save_custom_theme((*palette).clone(), &name, None, cx);
+                                                                    }))),
+                                                            )
+                                                    }
+                                                })
+                                            })
+                                            // Import / Export
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("theme-export")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Export theme")
+                                                            .disabled(locked)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if let Some(cb) = this.callbacks.on_export_theme.clone() {
+                                                                    this.is_long_op_pending = true;
+                                                                    cx.notify();
+                                                                    match cb(&this.baseline) {
+                                                                        Ok(()) => this.theme_message = Some("Theme exported successfully!".into()),
+                                                                        Err(err) => this.theme_message = Some(format!("Export failed: {err}")),
+                                                                    }
+                                                                    this.is_long_op_pending = false;
+                                                                    cx.notify();
+                                                                }
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("theme-import")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Import theme")
+                                                            .disabled(locked)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if let Some(cb) = this.callbacks.on_import_theme.clone() {
+                                                                    this.is_long_op_pending = true;
+                                                                    cx.notify();
+                                                                    match cb() {
+                                                                        Ok(Some((imported, fonts))) => {
+                                                                            this.pending_font_sources.clear();
+                                                                            this.pending_theme_fonts.clear();
+                                                                            for f in fonts {
+                                                                                this.pending_theme_fonts.insert(f.file_name.clone(), f);
+                                                                            }
+                                                                            let mut merged = this.custom_themes();
+                                                                            for t in imported.custom_themes.clone().unwrap_or_default() {
+                                                                                if !merged.iter().any(|e| e.id == t.id) {
+                                                                                    merged.push(t);
+                                                                                }
+                                                                            }
+                                                                            this.draft = imported;
+                                                                            this.draft.custom_themes = (!merged.is_empty()).then_some(merged);
+                                                                            this.theme_message = Some("Theme imported into draft. Click Apply to save.".into());
+                                                                        }
+                                                                        Ok(None) => {}
+                                                                        Err(err) => this.theme_message = Some(format!("Import failed: {err}")),
+                                                                    }
+                                                                    this.is_long_op_pending = false;
+                                                                    cx.notify();
+                                                                }
+                                                            })),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    AppearanceSection::Typography => {
+                                        let fonts = self.draft.custom_fonts.clone().unwrap_or_default();
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_4()
+                                            .child(
+                                                div().flex().flex_col().gap_1()
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Body font"))
+                                                    .child(Select::new(&self.body_font_select).disabled(locked)),
+                                            )
+                                            .child(
+                                                div().flex().flex_col().gap_1()
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Code font"))
+                                                    .child(Select::new(&self.mono_font_select).disabled(locked)),
+                                            )
+                                            .child(
+                                                div().flex().gap_3()
+                                                    .child(
+                                                        div().flex_1().flex().flex_col().gap_1()
+                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Line height"))
+                                                            .child(NumberInput::new(&self.line_height_input).disabled(locked)),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().flex().flex_col().gap_1()
+                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Font scale"))
+                                                            .child(NumberInput::new(&self.font_scale_input).disabled(locked)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div().flex().gap_2()
+                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H1 (em)")).child(Input::new(&self.h1_input).disabled(locked)))
+                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H2 (em)")).child(Input::new(&self.h2_input).disabled(locked)))
+                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H3 (em)")).child(Input::new(&self.h3_input).disabled(locked)))
+                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H4 (em)")).child(Input::new(&self.h4_input).disabled(locked))),
+                                            )
+                                            // Custom fonts management
+                                            .child(
+                                                div().flex().flex_col().gap_2()
+                                                    .child(
+                                                        div().flex().items_center().justify_between()
+                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Custom fonts"))
+                                                            .child(
+                                                                Button::new("font-add-toggle")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .icon(IconName::Plus)
+                                                                    .label(if self.importing_font { "Cancel" } else { "Add font" })
+                                                                    .disabled(locked)
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.importing_font = !this.importing_font;
+                                                                        this.import_font_error = None;
+                                                                        cx.notify();
+                                                                    })),
+                                                            ),
+                                                    )
+                                                    .when(self.importing_font, |col| {
+                                                        let file_label = self
+                                                            .import_font_path
+                                                            .as_ref()
+                                                            .and_then(|p| p.file_name())
+                                                            .map(|n| n.to_string_lossy().into_owned())
+                                                            .unwrap_or_else(|| "Select .ttf, .otf, .woff, .woff2".into());
+                                                        col.child(
+                                                            div().p_3().rounded_md().border_1().border_color(theme.border).bg(theme.secondary).flex().flex_col().gap_2()
+                                                                .when_some(self.import_font_error.clone(), |box_, e| {
+                                                                    box_.child(div().text_xs().text_color(theme.danger).child(e))
+                                                                })
+                                                                .child(
+                                                                    div().flex().items_center().justify_between().gap_2()
+                                                                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(file_label))
+                                                                        .child(Button::new("font-browse").outline().small().label("Browse").on_click(cx.listener(|this, _, window, cx| {
+                                                                            if let Some(pick) = &this.callbacks.on_pick_font
+                                                                                && let Some(path) = pick()
+                                                                            {
+                                                                                let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_else(|| "CustomFont".into());
+                                                                                let first = stem.split_whitespace().next().unwrap_or("CustomFont").to_string();
+                                                                                this.import_font_path = Some(path);
+                                                                                this.font_family_input.update(cx, |s, cx| s.set_value(first, window, cx));
+                                                                                cx.notify();
+                                                                            }
+                                                                        }))),
+                                                                )
+                                                                .child(Input::new(&self.font_family_input).disabled(locked))
+                                                                .child(Button::new("font-import-confirm").primary().small().label("Import font").on_click(cx.listener(|this, _, window, cx| {
+                                                                    let Some(src) = this.import_font_path.clone() else {
+                                                                        this.import_font_error = Some("Please select a font file".into());
+                                                                        cx.notify();
+                                                                        return;
+                                                                    };
+                                                                    let fam = this.font_family_input.read(cx).value().trim().to_string();
+                                                                    if fam.is_empty() {
+                                                                        this.import_font_error = Some("Family name cannot be empty".into());
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
+                                                                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("ttf").to_ascii_lowercase();
+                                                                    let pending_name = format!("pending-{}.{}", uuid::Uuid::new_v4(), ext);
+                                                                    this.pending_font_sources.insert(pending_name.clone(), src);
+                                                                    let list = this.draft.custom_fonts.get_or_insert_with(Vec::new);
+                                                                    list.push(CustomFont {
+                                                                        family: fam,
+                                                                        file_name: pending_name,
+                                                                        weight: this.import_font_weight.clone(),
+                                                                        style: this.import_font_style.clone(),
+                                                                    });
+                                                                    this.importing_font = false;
+                                                                    this.import_font_path = None;
+                                                                    this.import_font_error = None;
+                                                                    this.font_family_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                                    cx.notify();
+                                                                }))),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div().id("fonts-list").max_h(px(160.0)).overflow_y_scroll().rounded_md().border_1().border_color(theme.border).bg(theme.secondary)
+                                                            .when(fonts.is_empty(), |box_| {
+                                                                box_.child(div().p_3().text_xs().text_color(theme.muted_foreground).child("No custom fonts imported."))
+                                                            })
+                                                            .children(fonts.into_iter().map(|font| {
+                                                                let fname = font.file_name.clone();
+                                                                div().flex().items_center().justify_between().px_3().py_2().border_b_1().border_color(theme.border)
+                                                                    .child(
+                                                                        div().flex().flex_col()
+                                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child(font.family))
+                                                                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} / {}", font.weight, font.style))),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new(SharedString::from(format!("font-del-{fname}")))
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .icon(Icon::new(IconName::Trash))
+                                                                            .disabled(locked)
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                this.pending_font_sources.remove(&fname);
+                                                                                if let Some(list) = &mut this.draft.custom_fonts {
+                                                                                    list.retain(|item| item.file_name != fname);
+                                                                                }
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                            })),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })
+                                .into_any_element()
+                        }
+                        SettingsTab::Behavior => {
+                            let centered = self.draft.note_layout.as_deref() != Some("wide");
+                            let note_width = clamp_note_width(self.draft.note_width);
+                            let tab_width = clamp_tab_width(self.draft.tab_width);
+                            let hover_reveal = self.draft.sidebar_hover_reveal.unwrap_or(true);
+                            let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
+                            let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                .child(
+                                    div().flex().flex_col().gap_3()
+                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Note layout"))
+                                        .child(Select::new(&self.layout_select).disabled(locked))
+                                        .when(centered, |col| {
+                                            col.child(
+                                                div().flex().flex_col().gap_1()
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Column width · {:.0}px", note_width)))
+                                                    .child(Slider::new(&self.note_width_slider).disabled(locked)),
+                                            )
+                                        })
+                                        .child(
+                                            div().flex().flex_col().gap_1()
+                                                .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Tab width · {:.0}px", tab_width)))
+                                                .child(Slider::new(&self.tab_width_slider).disabled(locked)),
+                                        ),
+                                )
+                                .child(
+                                    div().flex().flex_col().gap_3()
+                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Sidebar"))
+                                        .child(
+                                            Switch::new("sidebar-hover-reveal")
+                                                .checked(hover_reveal)
+                                                .label("Reveal hidden sidebar on hover")
+                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                    if !this.is_locked() {
+                                                        this.draft.sidebar_hover_reveal = Some(*checked);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Move to the left edge to reveal it temporarily. Move away to hide it, or pin it to keep it open.")),
+                                )
+                                .child(
+                                    div().flex().flex_col().gap_3()
+                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Word highlights"))
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words when you place the cursor on a word."))
+                                        .child(
+                                            Switch::new("hl-code")
+                                                .checked(hl_code)
+                                                .label("Code")
+                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                    if !this.is_locked() {
+                                                        this.draft.highlight_code_occurrences = Some(*checked);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Switch::new("hl-md")
+                                                .checked(hl_md)
+                                                .label("Markdown")
+                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                    if !this.is_locked() {
+                                                        this.draft.highlight_markdown_occurrences = Some(*checked);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .when(self.active_tab != SettingsTab::Templates, |body| {
+                        body.child(
+                            Button::new("settings-reset-all")
+                                .outline()
+                                .w_full()
+                                .label("Reset to default settings")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.draft = reset_settings_preserving_library(&this.draft);
+                                    this.note_width_slider.update(cx, |s, cx| s.set_value(DEFAULT_NOTE_WIDTH, window, cx));
+                                    this.tab_width_slider.update(cx, |s, cx| s.set_value(DEFAULT_TAB_WIDTH, window, cx));
+                                    this.line_height_input.update(cx, |s, cx| s.set_value(format!("{DEFAULT_LINE_HEIGHT}"), window, cx));
+                                    this.font_scale_input.update(cx, |s, cx| s.set_value(format!("{DEFAULT_FONT_SCALE}"), window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            // Footer
+            .child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when_some(self.apply_error.clone(), |f, err| {
+                        f.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.danger)
+                                .bg(theme.danger.alpha(0.12))
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err),
+                        )
+                    })
+                    .when(validation_err.is_some() && is_dirty, |f| {
+                        f.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme.danger)
+                                .bg(theme.danger.alpha(0.12))
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(validation_err.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-cancel")
+                                    .outline()
+                                    .label("Cancel")
+                                    .disabled(locked)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.is_locked()
+                                            && let Some(cb) = &this.callbacks.on_close
+                                        {
+                                            cb(window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-apply")
+                                    .primary()
+                                    .label(if self.is_applying { "Applying…" } else { "Apply" })
+                                    .disabled(!can_apply)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.handle_apply(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_exclude_shortcuts() {
+        let labels: Vec<&str> = SettingsTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, vec!["Appearance", "Behavior", "Templates"]);
+        assert!(!labels.iter().any(|l| l.eq_ignore_ascii_case("shortcuts")));
+    }
+
+    #[test]
+    fn template_manager_state_handles_cas_overwrite_rename_delete_and_stale() {
+        let mut state = TemplateManagerState::default();
+        let existing = CustomTemplateRecord {
+            id: "t1".into(),
+            name: "Meeting".into(),
+            content: "# Old".into(),
+            revision: 3,
+        };
+        state.name = "Meeting".into();
+        state.content = "# New".into();
+
+        // Create conflict captures exact revision shown to user.
+        state.apply_outcome(TemplateOpOutcome::ConflictCreate {
+            existing: existing.clone(),
+        });
+        assert!(matches!(
+            &state.confirmation,
+            Some(TemplateConfirmation::Overwrite { target, .. }) if target.revision == 3
+        ));
+
+        // Consuming prompt before IPC clears it.
+        let taken = state.take_confirmation();
+        assert!(taken.is_some());
+        assert!(state.confirmation.is_none());
+
+        // Stale response keeps user draft intact.
+        state.apply_outcome(TemplateOpOutcome::Stale);
+        assert_eq!(state.content, "# New");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Your draft is kept")
+        );
+
+        // Overwrite success clears selection and shows notice.
+        state.apply_outcome(TemplateOpOutcome::Replaced(CustomTemplateRecord {
+            id: "t1".into(),
+            name: "Meeting".into(),
+            content: "# New".into(),
+            revision: 4,
+        }));
+        assert_eq!(state.templates.len(), 1);
+        assert_eq!(state.templates[0].revision, 4);
+        assert_eq!(state.notice.as_deref(), Some("Template saved."));
+
+        // Delete removes item.
+        state.apply_outcome(TemplateOpOutcome::Deleted { id: "t1".into() });
+        assert!(state.templates.is_empty());
+    }
+
+    #[test]
+    fn build_theme_options_includes_all_builtins_and_custom_themes() {
+        let mut s = Settings::default();
+        s.custom_themes = Some(vec![CustomTheme {
+            id: "custom-1".into(),
+            name: "Solar".into(),
+            palette: capture_theme(&s, true),
+        }]);
+        let opts = build_theme_options(&s);
+        assert_eq!(opts.len(), super::super::engine::BUILTIN_THEME_COUNT + 1);
+        assert_eq!(opts.last().unwrap().name, "Solar");
+    }
+
+    #[test]
+    fn parse_size_input_accepts_comma_and_dot() {
+        assert_eq!(parse_size_input("1,65"), Some(1.65));
+        assert_eq!(parse_size_input("2.2"), Some(2.2));
+        assert_eq!(parse_size_input("  "), None);
+        assert_eq!(parse_size_input("abc"), None);
+    }
+}

@@ -1,0 +1,1363 @@
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Context, Entity, Global,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+};
+
+use crate::platform::{QuickNoteJournalEntry, WindowPosition};
+use crate::types::QuickNoteSaveStatus;
+
+pub const QUICK_NOTES_AUTOSAVE_MS: u64 = 200;
+pub const QUICK_NOTES_MIN_WIDTH: f64 = 280.0;
+pub const QUICK_NOTES_MIN_HEIGHT: f64 = 260.0;
+pub const QUICK_NOTES_MARGIN: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuickNotesGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub min_width: f64,
+    pub min_height: f64,
+}
+
+/// Compute Quick Notes companion window geometry matching `src/platform/quickNotesWindow.ts`.
+pub fn compute_quick_notes_geometry(
+    stored: Option<WindowPosition>,
+    monitors: &[MonitorWorkArea],
+    fallback: MonitorWorkArea,
+) -> QuickNotesGeometry {
+    let valid_stored = stored.filter(|p| p.x.is_finite() && p.y.is_finite());
+    let area = valid_stored
+        .and_then(|pos| {
+            monitors.iter().copied().find(|m| {
+                pos.x >= m.x && pos.y >= m.y && pos.x < m.x + m.width && pos.y < m.y + m.height
+            })
+        })
+        .unwrap_or(fallback);
+
+    let avail_w = area.width.max(QUICK_NOTES_MIN_WIDTH + 32.0);
+    let avail_h = area.height.max(QUICK_NOTES_MIN_HEIGHT + 64.0);
+    let width = (avail_w / 4.0)
+        .max(QUICK_NOTES_MIN_WIDTH)
+        .min(avail_w - 32.0);
+    let height = (avail_h / 2.0)
+        .max(QUICK_NOTES_MIN_HEIGHT)
+        .min(avail_h - 64.0);
+    let min_width = QUICK_NOTES_MIN_WIDTH.min(width);
+    let min_height = QUICK_NOTES_MIN_HEIGHT.min(height);
+
+    let (x, y) = if let Some(pos) = valid_stored {
+        let max_x =
+            (area.x + avail_w - width - QUICK_NOTES_MARGIN).max(area.x + QUICK_NOTES_MARGIN);
+        let max_y =
+            (area.y + avail_h - height - QUICK_NOTES_MARGIN).max(area.y + QUICK_NOTES_MARGIN);
+        (
+            pos.x.clamp(area.x + QUICK_NOTES_MARGIN, max_x),
+            pos.y.clamp(area.y + QUICK_NOTES_MARGIN, max_y),
+        )
+    } else {
+        (
+            area.x + (avail_w - width) / 2.0,
+            area.y + (avail_h - height) / 2.0,
+        )
+    };
+
+    QuickNotesGeometry {
+        x,
+        y,
+        width,
+        height,
+        min_width,
+        min_height,
+    }
+}
+
+/// Derive display title matching `quickNoteDisplayTitle` in `src/features/quickNotes/application.ts`.
+pub fn quick_note_display_title(title: Option<&str>, content: &str) -> String {
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    content
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .unwrap_or_else(|| "Untitled".to_string())
+}
+
+/// Exact 7-state `QuickNoteSaveStatus` label and danger flag matching `QuickNoteEditor.tsx`.
+pub fn quick_note_status_label(
+    status: QuickNoteSaveStatus,
+    journal_safe: bool,
+    dirty: bool,
+) -> (&'static str, bool) {
+    match status {
+        QuickNoteSaveStatus::Conflict => ("Save conflict", true),
+        QuickNoteSaveStatus::Missing => ("Saved note missing", true),
+        QuickNoteSaveStatus::Error => ("Save failed", true),
+        QuickNoteSaveStatus::Saving => ("Saving…", false),
+        _ if !journal_safe && dirty => ("Not yet safe — save needed", false),
+        QuickNoteSaveStatus::Journaled | QuickNoteSaveStatus::Unsafe => ("Pending save", false),
+        QuickNoteSaveStatus::Saved if dirty => ("Pending save", false),
+        QuickNoteSaveStatus::Saved => ("Saved", false),
+    }
+}
+
+/// Safe-close barrier check matching `QuickNoteSessionState.canClose`.
+pub fn can_safely_close_quick_note(status: QuickNoteSaveStatus, dirty: bool, saving: bool) -> bool {
+    !dirty
+        && !saving
+        && !matches!(
+            status,
+            QuickNoteSaveStatus::Conflict
+                | QuickNoteSaveStatus::Missing
+                | QuickNoteSaveStatus::Error
+        )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickNoteSummaryItem {
+    pub id: String,
+    pub title: Option<String>,
+    pub display_title: String,
+    pub revision: u64,
+    pub updated_at_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickNoteActiveState {
+    pub id: String,
+    pub revision: u64,
+    pub title: Option<String>,
+    pub content: String,
+    pub saved_content: String,
+    pub dirty: bool,
+    pub saving: bool,
+    pub journal_safe: bool,
+    pub status: QuickNoteSaveStatus,
+    pub error: Option<String>,
+}
+
+impl QuickNoteActiveState {
+    pub fn display_title(&self) -> String {
+        quick_note_display_title(self.title.as_deref(), &self.content)
+    }
+
+    pub fn can_close(&self) -> bool {
+        can_safely_close_quick_note(self.status, self.dirty, self.saving)
+    }
+}
+
+/// Global singleton handle preventing duplicate Quick Notes companion windows.
+#[derive(Default)]
+pub struct QuickNotesWindowHandle {
+    pub handle: Option<AnyWindowHandle>,
+}
+
+impl Global for QuickNotesWindowHandle {}
+
+/// Persistence and platform callback hooks for `QuickNotesCompanionView`.
+#[derive(Clone, Default)]
+pub struct QuickNotesCallbacks {
+    pub on_create: Option<Rc<dyn Fn() -> Result<QuickNoteActiveState, String>>>,
+    pub on_select: Option<Rc<dyn Fn(&str) -> Result<QuickNoteActiveState, String>>>,
+    pub on_save: Option<Rc<dyn Fn(&QuickNoteActiveState) -> Result<QuickNoteActiveState, String>>>,
+    pub on_rename:
+        Option<Rc<dyn Fn(&str, u64, Option<String>) -> Result<QuickNoteActiveState, String>>>,
+    pub on_delete: Option<Rc<dyn Fn(&str, u64) -> Result<(), String>>>,
+    pub on_keep_draft:
+        Option<Rc<dyn Fn(&QuickNoteActiveState) -> Result<QuickNoteActiveState, String>>>,
+    pub on_use_saved: Option<Rc<dyn Fn(&str) -> Result<Option<QuickNoteActiveState>, String>>>,
+    pub on_save_orphan:
+        Option<Rc<dyn Fn(&QuickNoteJournalEntry) -> Result<QuickNoteActiveState, String>>>,
+    pub on_discard_recovery: Option<Rc<dyn Fn(&str) -> Result<(), String>>>,
+    pub on_set_topmost: Option<Rc<dyn Fn(bool) -> Result<(), String>>>,
+    pub on_save_position: Option<Rc<dyn Fn(WindowPosition) -> Result<(), String>>>,
+    pub on_refresh: Option<
+        Rc<
+            dyn Fn() -> Result<
+                (
+                    Vec<QuickNoteSummaryItem>,
+                    Vec<QuickNoteJournalEntry>,
+                    Vec<String>,
+                ),
+                String,
+            >,
+        >,
+    >,
+}
+
+#[derive(Debug, Clone)]
+enum ConfirmModal {
+    DeleteActive,
+    DiscardActiveDraft,
+    DiscardOrphan(QuickNoteJournalEntry),
+}
+
+/// Companion Quick Notes view hosted inside the singleton frameless GPUI window.
+pub struct QuickNotesCompanionView {
+    pub notes: Vec<QuickNoteSummaryItem>,
+    pub active: Option<QuickNoteActiveState>,
+    pub recoveries: Vec<QuickNoteJournalEntry>,
+    pub recovery_errors: Vec<String>,
+    pub orphan: Option<QuickNoteJournalEntry>,
+    pub library_open: bool,
+    pub renaming: bool,
+    pub always_on_top: bool,
+    pub busy: bool,
+    pub window_error: Option<String>,
+    confirm_modal: Option<ConfirmModal>,
+    editor_state: Entity<EditorState>,
+    title_input: Entity<InputState>,
+    _autosave_task: Option<Task<()>>,
+    autosave_gen: u64,
+    syncing_editor: bool,
+    callbacks: QuickNotesCallbacks,
+    _subs: Vec<Subscription>,
+}
+
+impl QuickNotesCompanionView {
+    pub fn new(
+        initial_notes: Vec<QuickNoteSummaryItem>,
+        initial_active: Option<QuickNoteActiveState>,
+        initial_recoveries: Vec<QuickNoteJournalEntry>,
+        always_on_top: bool,
+        callbacks: QuickNotesCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_content = initial_active
+            .as_ref()
+            .map(|a| a.content.clone())
+            .unwrap_or_default();
+        let editor_state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("markdown")
+                .soft_wrap(true)
+                .placeholder("Write a quick note…")
+                .default_value(initial_content)
+        });
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Untitled"));
+
+        let ed_sub = cx.subscribe(&editor_state, |this, ed, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && !this.syncing_editor && !this.busy {
+                let text = ed.read(cx).value().to_string();
+                if let Some(active) = &mut this.active
+                    && active.content != text
+                {
+                    active.content = text;
+                    active.dirty = true;
+                    active.status = QuickNoteSaveStatus::Journaled;
+                    active.error = None;
+                    this.schedule_autosave(cx);
+                    cx.notify();
+                }
+            }
+        });
+
+        let title_sub = cx.subscribe_in(
+            &title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+                InputEvent::Blur => this.commit_rename(window, cx),
+                _ => {}
+            },
+        );
+
+        Self {
+            notes: initial_notes,
+            active: initial_active,
+            recoveries: initial_recoveries,
+            recovery_errors: Vec::new(),
+            orphan: None,
+            library_open: false,
+            renaming: false,
+            always_on_top,
+            busy: false,
+            window_error: None,
+            confirm_modal: None,
+            editor_state,
+            title_input,
+            _autosave_task: None,
+            autosave_gen: 0,
+            syncing_editor: false,
+            callbacks,
+            _subs: vec![ed_sub, title_sub],
+        }
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        let generation = self.autosave_gen;
+        self._autosave_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(QUICK_NOTES_AUTOSAVE_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.autosave_gen == generation {
+                    this.flush_active(cx);
+                }
+            });
+        }));
+    }
+
+    pub fn flush_active(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.active.clone() else {
+            return true;
+        };
+        if !snapshot.dirty {
+            return snapshot.can_close();
+        }
+        if matches!(
+            snapshot.status,
+            QuickNoteSaveStatus::Conflict | QuickNoteSaveStatus::Missing
+        ) {
+            return false;
+        }
+        let Some(on_save) = self.callbacks.on_save.clone() else {
+            if let Some(a) = &mut self.active {
+                a.dirty = false;
+                a.status = QuickNoteSaveStatus::Saved;
+                a.saved_content = a.content.clone();
+            }
+            cx.notify();
+            return true;
+        };
+        if let Some(a) = &mut self.active {
+            a.saving = true;
+            a.status = QuickNoteSaveStatus::Saving;
+            a.error = None;
+        }
+        cx.notify();
+        match on_save(&snapshot) {
+            Ok(saved) => {
+                self.active = Some(saved.clone());
+                self.upsert_summary(&saved);
+                cx.notify();
+                saved.can_close()
+            }
+            Err(err) => {
+                if let Some(a) = &mut self.active {
+                    a.saving = false;
+                    a.status = QuickNoteSaveStatus::Error;
+                    a.error = Some(err);
+                }
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn upsert_summary(&mut self, note: &QuickNoteActiveState) {
+        let item = QuickNoteSummaryItem {
+            id: note.id.clone(),
+            title: note.title.clone(),
+            display_title: note.display_title(),
+            revision: note.revision,
+            updated_at_label: "Just now".into(),
+        };
+        if let Some(existing) = self.notes.iter_mut().find(|n| n.id == note.id) {
+            *existing = item;
+        } else {
+            self.notes.insert(0, item);
+        }
+    }
+
+    fn set_active_note(
+        &mut self,
+        note: QuickNoteActiveState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = note.content.clone();
+        self.upsert_summary(&note);
+        self.active = Some(note);
+        self.orphan = None;
+        self.library_open = false;
+        self.renaming = false;
+        self.syncing_editor = true;
+        self.editor_state
+            .update(cx, |s, cx| s.set_value(content, window, cx));
+        self.syncing_editor = false;
+        self.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let current = active.display_title();
+        self.renaming = true;
+        self.title_input
+            .update(cx, |s, cx| s.set_value(current, window, cx));
+        self.title_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.renaming {
+            return;
+        }
+        let raw = self.title_input.read(cx).value().trim().to_string();
+        let next_title = (!raw.is_empty()).then_some(raw);
+        self.renaming = false;
+        if let Some(active) = &mut self.active {
+            let id = active.id.clone();
+            let rev = active.revision;
+            active.title = next_title.clone();
+            if let Some(cb) = self.callbacks.on_rename.clone() {
+                match cb(&id, rev, next_title) {
+                    Ok(updated) => {
+                        self.upsert_summary(&updated);
+                        self.active = Some(updated);
+                    }
+                    Err(err) => {
+                        active.error = Some(err);
+                    }
+                }
+            } else {
+                let cloned = active.clone();
+                self.upsert_summary(&cloned);
+            }
+        }
+        self.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn toggle_always_on_top(&mut self, next: bool, cx: &mut Context<Self>) {
+        let previous = self.always_on_top;
+        self.always_on_top = next;
+        self.window_error = None;
+        if let Some(cb) = &self.callbacks.on_set_topmost
+            && let Err(err) = cb(next)
+        {
+            // Roll back UI state on persistence/platform failure (DEC-025).
+            self.always_on_top = previous;
+            self.window_error = Some(format!("Could not change Always on top: {err}"));
+        }
+        cx.notify();
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.confirm_modal.is_some() {
+            return;
+        }
+        let bounds = window.bounds();
+        if let Some(save_pos) = &self.callbacks.on_save_position {
+            let _ = save_pos(WindowPosition {
+                x: f64::from(bounds.origin.x),
+                y: f64::from(bounds.origin.y),
+            });
+        }
+        if self.flush_active(cx) {
+            cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = None);
+            window.remove_window();
+        } else {
+            self.window_error = Some("Save needs attention. Your note is kept open.".into());
+            cx.notify();
+        }
+    }
+
+    fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.callbacks.on_refresh {
+            match cb() {
+                Ok((notes, recoveries, errors)) => {
+                    self.notes = notes;
+                    self.recoveries = recoveries;
+                    self.recovery_errors = errors;
+                }
+                Err(err) => self.window_error = Some(err),
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Render for QuickNotesCompanionView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let blocked = self.busy || self.confirm_modal.is_some();
+        let recovery_count = self.recoveries.len();
+
+        let (status_text, status_danger) = self
+            .active
+            .as_ref()
+            .map(|a| quick_note_status_label(a.status, a.journal_safe, a.dirty))
+            .unwrap_or(("", false));
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers.control && key == "s" {
+                    this.flush_active(cx);
+                    return;
+                }
+                if key == "escape" {
+                    if this.renaming {
+                        this.renaming = false;
+                        this.editor_state.update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                    } else if this.confirm_modal.is_some() {
+                        this.confirm_modal = None;
+                        cx.notify();
+                    } else if this.library_open {
+                        this.library_open = false;
+                        cx.notify();
+                    } else {
+                        this.request_close(window, cx);
+                    }
+                }
+            }))
+            // Custom frameless header: New | blank drag bar | Library + recovery badge | Close
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("qn-new")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .disabled(blocked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.flush_active(cx) {
+                                    this.window_error = Some("Save needs attention before creating a new note.".into());
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(cb) = this.callbacks.on_create.clone() {
+                                    match cb() {
+                                        Ok(note) => this.set_active_note(note, window, cx),
+                                        Err(err) => {
+                                            this.window_error = Some(err);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            })),
+                    )
+                    // Blank draggable title bar region
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(48.0))
+                            .h(px(28.0))
+                            .cursor_grab()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("qn-library-toggle")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::List)
+                                    .when(recovery_count > 0, |b| b.label(format!("{recovery_count}")))
+                                    .disabled(blocked)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.library_open = !this.library_open;
+                                        if this.library_open {
+                                            this.refresh_library(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("qn-close")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::X)
+                                    .disabled(blocked)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.request_close(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Error banners
+            .when_some(self.window_error.clone(), |root, err| {
+                root.child(
+                    div()
+                        .mx_4()
+                        .my_1()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.danger)
+                        .bg(theme.danger.alpha(0.12))
+                        .text_xs()
+                        .child(err),
+                )
+            })
+            .when(!self.recovery_errors.is_empty(), |root| {
+                root.child(
+                    div()
+                        .mx_4()
+                        .my_1()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.danger)
+                        .bg(theme.danger.alpha(0.12))
+                        .text_xs()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child("Some recovery data needs attention. Original data has been kept.")
+                        .children(self.recovery_errors.iter().cloned().map(|msg| div().child(msg))),
+                )
+            })
+            // Main content area: editor kept mounted; library overlays seamlessly
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    // Editor / Empty / Orphan surface (always mounted)
+                    .child(if let Some(active) = self.active.clone() {
+                        let is_conflict = active.status == QuickNoteSaveStatus::Conflict;
+                        let is_missing = active.status == QuickNoteSaveStatus::Missing;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            // Inline click-to-edit title
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .child(if self.renaming {
+                                        Input::new(&self.title_input).into_any_element()
+                                    } else {
+                                        div()
+                                            .id("qn-title-btn")
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .cursor_text()
+                                            .hover(|s| s.text_color(theme.primary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if !this.busy {
+                                                    this.begin_rename(window, cx);
+                                                }
+                                            }))
+                                            .child(SharedString::from(active.display_title()))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .when_some(active.error.clone(), |col, err| {
+                                col.child(
+                                    div()
+                                        .mx_3()
+                                        .mb_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme.danger)
+                                        .bg(theme.danger.alpha(0.12))
+                                        .text_xs()
+                                        .child(err),
+                                )
+                            })
+                            .when(is_conflict || is_missing, |col| {
+                                col.child(
+                                    div()
+                                        .id("qn-conflict-box")
+                                        .mx_3()
+                                        .mb_2()
+                                        .p_3()
+                                        .max_h(px(210.0))
+                                        .overflow_y_scroll()
+                                        .rounded_md()
+                                        .bg(theme.warning.alpha(0.12))
+                                        .text_xs()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Review before continuing"))
+                                        .child("Your local text is kept in the editor. The latest saved version is shown below.")
+                                        .child(
+                                            div()
+                                                .p_2()
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .font_family(theme.mono_font_family.clone())
+                                                .child(SharedString::from(active.saved_content.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .when(is_conflict, |row| {
+                                                    row.child(
+                                                        Button::new("qn-keep-draft")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Replace saved version with my draft")
+                                                            .disabled(blocked)
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                let Some(snap) = this.active.clone() else { return; };
+                                                                if let Some(cb) = this.callbacks.on_keep_draft.clone() {
+                                                                    match cb(&snap) {
+                                                                        Ok(updated) => this.set_active_note(updated, window, cx),
+                                                                        Err(err) => {
+                                                                            this.window_error = Some(err);
+                                                                            cx.notify();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("qn-discard-active")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Discard local draft…")
+                                                        .disabled(blocked)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_modal = Some(ConfirmModal::DiscardActiveDraft);
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            })
+                            // Built-in GPUI source editor
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .px_2()
+                                    .pb_2()
+                                    .child(
+                                        Editor::new(&self.editor_state)
+                                            .bordered(false)
+                                            .disabled(blocked),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else if let Some(orphan) = self.orphan.clone() {
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().text_base().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Recovered draft"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("The original saved note is missing. Your recovered text has been kept."))
+                            .child(
+                                div()
+                                    .id("qn-orphan-preview")
+                                    .p_3()
+                                    .min_h(px(180.0))
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.secondary)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .child(SharedString::from(orphan.draft.content.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("qn-orphan-save")
+                                            .primary()
+                                            .small()
+                                            .label("Save as a new Quick Note")
+                                            .disabled(blocked)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(cb) = this.callbacks.on_save_orphan.clone() {
+                                                    match cb(&orphan) {
+                                                        Ok(note) => this.set_active_note(note, window, cx),
+                                                        Err(err) => {
+                                                            this.window_error = Some(err);
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("qn-orphan-discard")
+                                            .ghost()
+                                            .small()
+                                            .label("Discard recovered draft…")
+                                            .disabled(blocked)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(entry) = this.orphan.clone() {
+                                                    this.confirm_modal = Some(ConfirmModal::DiscardOrphan(entry));
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .p_6()
+                            .child(Icon::new(IconName::SquarePen).size(px(28.0)).text_color(theme.muted_foreground))
+                            .child(div().text_base().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Keep a thought close"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("Create a note or open one from your list. You can come back to it from any collection."))
+                            .into_any_element()
+                    })
+                    // Full-width seamless library overlay (editor stays mounted underneath)
+                    .when(self.library_open, |container| {
+                        let active_id = self.active.as_ref().map(|a| a.id.clone());
+                        container.child(
+                            div()
+                                .id("qn-library-list")
+                                .absolute()
+                                .inset_0()
+                                .bg(theme.background)
+                                .p_3()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(self.notes.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .p_4()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No notes yet. Capture your first thought."),
+                                    )
+                                })
+                                .children(self.notes.iter().map(|note| {
+                                    let is_current = active_id.as_deref() == Some(note.id.as_str());
+                                    let title = if is_current {
+                                        self.active
+                                            .as_ref()
+                                            .map(QuickNoteActiveState::display_title)
+                                            .unwrap_or_else(|| note.display_title.clone())
+                                    } else {
+                                        note.display_title.clone()
+                                    };
+                                    let note_id = note.id.clone();
+                                    div()
+                                        .id(SharedString::from(format!("qn-note-{note_id}")))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .when(is_current, |r| {
+                                            r.bg(theme.list_hover)
+                                                .border_l_2()
+                                                .border_color(theme.primary)
+                                        })
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !this.flush_active(cx) {
+                                                this.window_error = Some("Save needs attention before switching notes.".into());
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if let Some(cb) = this.callbacks.on_select.clone() {
+                                                match cb(&note_id) {
+                                                    Ok(selected) => this.set_active_note(selected, window, cx),
+                                                    Err(err) => {
+                                                        this.window_error = Some(err);
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title))
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from(note.updated_at_label.clone())))
+                                }))
+                                .when(!self.recoveries.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .mt_4()
+                                            .pt_3()
+                                            .border_t_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().px_2().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recovered drafts"))
+                                            .children(self.recoveries.iter().map(|entry| {
+                                                let entry_clone = entry.clone();
+                                                let title = quick_note_display_title(entry.draft.title.as_deref(), &entry.draft.content);
+                                                div()
+                                                    .id(SharedString::from(format!("qn-rec-{}", entry.key)))
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded_md()
+                                                    .hover(|s| s.bg(theme.list_hover))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.orphan = Some(entry_clone.clone());
+                                                        this.active = None;
+                                                        this.library_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title))
+                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Review recovered text"))
+                                            })),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            // Bottom footer: Delete | 7-state save status | Always on top
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("qn-delete")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Trash)
+                            .disabled(blocked || self.active.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.active.is_some() {
+                                    this.confirm_modal = Some(ConfirmModal::DeleteActive);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .text_color(if status_danger {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(status_text),
+                    )
+                    .child(
+                        Checkbox::new("qn-topmost")
+                            .checked(self.always_on_top)
+                            .label("Always on top")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.toggle_always_on_top(*checked, cx);
+                            })),
+                    ),
+            )
+            // Delete / discard confirmation overlays
+            .when_some(self.confirm_modal.clone(), |root, modal| {
+                let (title, body, confirm_label, preview) = match &modal {
+                    ConfirmModal::DeleteActive => {
+                        let a = self.active.as_ref();
+                        (
+                            "Delete Quick Note permanently?",
+                            format!(
+                                "“{}” and its recovered drafts will be deleted. This cannot be undone.",
+                                a.map(QuickNoteActiveState::display_title).unwrap_or_default()
+                            ),
+                            "Delete permanently",
+                            a.map(|x| x.content.clone()),
+                        )
+                    }
+                    ConfirmModal::DiscardActiveDraft | ConfirmModal::DiscardOrphan(_) => (
+                        "Discard this local draft?",
+                        "The local recovery text will be removed. The saved note will stay as it is.".to_string(),
+                        "Discard draft",
+                        None,
+                    ),
+                };
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .p_4()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.overlay)
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(400.0))
+                                .p_5()
+                                .rounded_xl()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(div().text_base().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(title))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(body))
+                                .when_some(preview, |c, text| {
+                                    c.child(
+                                        div()
+                                            .id("qn-confirm-preview")
+                                            .p_2()
+                                            .max_h(px(140.0))
+                                            .overflow_y_scroll()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(SharedString::from(text)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("qn-confirm-cancel")
+                                                .outline()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_modal = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("qn-confirm-ok")
+                                                .danger()
+                                                .small()
+                                                .label(confirm_label)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.confirm_modal = None;
+                                                    match &modal {
+                                                        ConfirmModal::DeleteActive => {
+                                                            if let Some(active) = this.active.clone() {
+                                                                if let Some(cb) = this.callbacks.on_delete.clone() {
+                                                                    match cb(&active.id, active.revision) {
+                                                                        Ok(()) => {
+                                                                            this.notes.retain(|n| n.id != active.id);
+                                                                            this.active = None;
+                                                                        }
+                                                                        Err(err) => this.window_error = Some(err),
+                                                                    }
+                                                                } else {
+                                                                    this.notes.retain(|n| n.id != active.id);
+                                                                    this.active = None;
+                                                                }
+                                                            }
+                                                        }
+                                                        ConfirmModal::DiscardActiveDraft => {
+                                                            if let Some(active) = this.active.clone()
+                                                                && let Some(cb) = this.callbacks.on_use_saved.clone()
+                                                            {
+                                                                match cb(&active.id) {
+                                                                    Ok(Some(saved)) => this.set_active_note(saved, window, cx),
+                                                                    Ok(None) => this.active = None,
+                                                                    Err(err) => this.window_error = Some(err),
+                                                                }
+                                                            }
+                                                        }
+                                                        ConfirmModal::DiscardOrphan(entry) => {
+                                                            if let Some(cb) = this.callbacks.on_discard_recovery.clone() {
+                                                                if let Err(err) = cb(&entry.key) {
+                                                                    this.window_error = Some(err);
+                                                                } else {
+                                                                    this.recoveries.retain(|r| r.key != entry.key);
+                                                                    this.orphan = None;
+                                                                }
+                                                            } else {
+                                                                this.recoveries.retain(|r| r.key != entry.key);
+                                                                this.orphan = None;
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+/// Open or focus the singleton frameless Quick Notes companion window.
+#[allow(clippy::too_many_arguments)]
+pub fn open_or_focus_quick_notes_window(
+    stored_position: Option<WindowPosition>,
+    always_on_top: bool,
+    initial_notes: Vec<QuickNoteSummaryItem>,
+    initial_active: Option<QuickNoteActiveState>,
+    initial_recoveries: Vec<QuickNoteJournalEntry>,
+    callbacks: QuickNotesCallbacks,
+    cx: &mut App,
+) -> gpui_kit::Result<AnyWindowHandle> {
+    if !cx.has_global::<QuickNotesWindowHandle>() {
+        cx.set_global(QuickNotesWindowHandle::default());
+    }
+    if let Some(existing) = cx.global::<QuickNotesWindowHandle>().handle {
+        let focused = existing.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        if focused.is_ok() {
+            return Ok(existing);
+        }
+    }
+
+    let fallback = cx
+        .primary_display()
+        .map(|d| {
+            let b = d.bounds();
+            MonitorWorkArea {
+                x: f64::from(b.origin.x),
+                y: f64::from(b.origin.y),
+                width: f64::from(b.size.width),
+                height: f64::from(b.size.height),
+            }
+        })
+        .unwrap_or(MonitorWorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+    let monitors: Vec<MonitorWorkArea> = cx
+        .displays()
+        .into_iter()
+        .map(|d| {
+            let b = d.bounds();
+            MonitorWorkArea {
+                x: f64::from(b.origin.x),
+                y: f64::from(b.origin.y),
+                width: f64::from(b.size.width),
+                height: f64::from(b.size.height),
+            }
+        })
+        .collect();
+
+    let geo = compute_quick_notes_geometry(stored_position, &monitors, fallback);
+    let options = WindowOptions {
+        kind: if always_on_top {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(geo.x as f32), px(geo.y as f32)),
+            size(px(geo.width as f32), px(geo.height as f32)),
+        ))),
+        titlebar: None,
+        window_min_size: Some(size(px(geo.min_width as f32), px(geo.min_height as f32))),
+        is_resizable: true,
+        is_movable: true,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    let (handle, _view) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| {
+            QuickNotesCompanionView::new(
+                initial_notes,
+                initial_active,
+                initial_recoveries,
+                always_on_top,
+                callbacks,
+                window,
+                cx,
+            )
+        })
+    })?;
+    cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = Some(handle));
+    Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_default_and_clamped_geometry_across_monitors() {
+        let primary = MonitorWorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let secondary = MonitorWorkArea {
+            x: 1920.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        // Default centered on primary: 1/4 width × 1/2 height.
+        let def = compute_quick_notes_geometry(None, &[primary, secondary], primary);
+        assert_eq!(def.width, 480.0);
+        assert_eq!(def.height, 540.0);
+        assert_eq!(def.x, (1920.0 - 480.0) / 2.0);
+        assert_eq!(def.y, (1080.0 - 540.0) / 2.0);
+
+        // Stored on secondary right edge -> clamped inside secondary with 8px margin.
+        let on_second = compute_quick_notes_geometry(
+            Some(WindowPosition {
+                x: 3180.0,
+                y: 700.0,
+            }),
+            &[primary, secondary],
+            primary,
+        );
+        assert_eq!(on_second.width, 320.0);
+        assert_eq!(on_second.height, 360.0);
+        assert_eq!(on_second.x, 1920.0 + 1280.0 - 320.0 - 8.0);
+        assert_eq!(on_second.y, 720.0 - 360.0 - 8.0);
+
+        // Off-screen/invalid stored position falls back cleanly to primary.
+        let offscreen = compute_quick_notes_geometry(
+            Some(WindowPosition {
+                x: -5000.0,
+                y: f64::NAN,
+            }),
+            &[primary],
+            primary,
+        );
+        assert_eq!(offscreen.x, def.x);
+    }
+
+    #[test]
+    fn derives_display_title_with_first_non_empty_line_fallback() {
+        assert_eq!(
+            quick_note_display_title(Some("  My Note "), "Body"),
+            "My Note"
+        );
+        assert_eq!(
+            quick_note_display_title(Some("   "), "\n\n  First line \nSecond"),
+            "First line"
+        );
+        assert_eq!(quick_note_display_title(None, "   \r\n  "), "Untitled");
+    }
+
+    #[test]
+    fn maps_all_7_quick_note_save_statuses_and_safe_close_barrier() {
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Saved, true, false),
+            ("Saved", false)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Journaled, true, true),
+            ("Pending save", false)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Unsafe, false, true),
+            ("Not yet safe — save needed", false)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Saving, true, true),
+            ("Saving…", false)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Error, true, true),
+            ("Save failed", true)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Conflict, true, true),
+            ("Save conflict", true)
+        );
+        assert_eq!(
+            quick_note_status_label(QuickNoteSaveStatus::Missing, true, true),
+            ("Saved note missing", true)
+        );
+
+        assert!(can_safely_close_quick_note(
+            QuickNoteSaveStatus::Saved,
+            false,
+            false
+        ));
+        assert!(!can_safely_close_quick_note(
+            QuickNoteSaveStatus::Saved,
+            true,
+            false
+        ));
+        assert!(!can_safely_close_quick_note(
+            QuickNoteSaveStatus::Saving,
+            false,
+            true
+        ));
+        assert!(!can_safely_close_quick_note(
+            QuickNoteSaveStatus::Error,
+            false,
+            false
+        ));
+        assert!(!can_safely_close_quick_note(
+            QuickNoteSaveStatus::Conflict,
+            false,
+            false
+        ));
+        assert!(!can_safely_close_quick_note(
+            QuickNoteSaveStatus::Missing,
+            false,
+            false
+        ));
+    }
+}
