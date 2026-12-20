@@ -162,3 +162,45 @@ test("topbar order matches left-to-right spec and tables fit 1-4 columns without
   expect(metrics[0].scrollWidth).toBeLessThanOrEqual(metrics[0].clientWidth + 1);
   expect(metrics[1].scrollWidth).toBeGreaterThanOrEqual(metrics[1].clientWidth);
 });
+
+test("open tabs share an equal fixed width that can be adjusted in Settings", async ({ page }) => {
+  await installWorkspaceMock(page, "dark", false, false, undefined, undefined, {
+    "A.md": "# Short",
+    "VeryLongDocumentNameThatTruncates.md": "# Long",
+    "Code.zig": "pub fn main() void {}",
+  });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/e2e/workspace.html");
+
+  await page.getByRole("treeitem", { name: /^VeryLongDocumentNameThatTruncates/ }).click();
+  await page.getByRole("treeitem", { name: /^Code\.zig/ }).click();
+
+  const tabs = page.locator(".window-titlebar .editor-tab");
+  await expect(tabs).toHaveCount(3);
+
+  const initialWidths = await tabs.evaluateAll((els) =>
+    els.map((el) => Math.round(el.getBoundingClientRect().width))
+  );
+  expect(initialWidths).toEqual([160, 160, 160]);
+
+  // Adjust Tab width in Settings -> Behavior and verify every tab updates equally.
+  await page.locator(".window-titlebar").getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await dialog.getByRole("tab", { name: "Behavior", exact: true }).click();
+  const slider = dialog.getByLabel(/Tab width/);
+  await slider.fill("220");
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  await applyButton.click();
+  await expect(applyButton).toBeDisabled();
+  await dialog.getByRole("button", { name: "Close settings", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+
+  const updatedWidths = await tabs.evaluateAll((els) =>
+    els.map((el) => Math.round(el.getBoundingClientRect().width))
+  );
+  expect(updatedWidths).toEqual([220, 220, 220]);
+
+  // Verify newly added programming language (Zig) renders highlighted syntax tokens.
+  const zigTokens = page.locator('.cm-source-editor [class*="cm-token-"]');
+  await expect(zigTokens.first()).toBeVisible();
+});

@@ -5,7 +5,7 @@ import { accentColorVariables } from './themeColors';
 import { codeColorFields, themeColorFields } from './appearanceColors';
 import { cacheStartupTheme } from './startupThemeCache';
 
-type ScalarSettings = Omit<Settings, "theme" | "customFonts" | "codeColors" | "themeColors" | "sidebarHoverReveal" | "noteLayout" | "noteWidth" | "highlightCodeOccurrences" | "highlightMarkdownOccurrences" | "customThemes" | "activeThemeId">;
+type ScalarSettings = Omit<Settings, "theme" | "customFonts" | "codeColors" | "themeColors" | "sidebarHoverReveal" | "noteLayout" | "noteWidth" | "tabWidth" | "highlightCodeOccurrences" | "highlightMarkdownOccurrences" | "customThemes" | "activeThemeId">;
 const variableMappings: Record<keyof ScalarSettings, string> = {
   fontScale: "--font-scale",
   fontBody: "--font-body",
@@ -36,6 +36,7 @@ export function applyThemeSettings(settings: Settings): void {
   const root = document.documentElement;
   root.dataset.noteLayout = settings.noteLayout === 'wide' ? 'wide' : 'centered';
   root.style.setProperty('--note-column-width', `${Math.max(480, Math.min(1200, settings.noteWidth || 760))}px`);
+  root.style.setProperty('--tab-width', `${Math.max(100, Math.min(280, settings.tabWidth || 160))}px`);
   root.dataset.highlightCode = String(settings.highlightCodeOccurrences ?? true);
   root.dataset.highlightMarkdown = String(settings.highlightMarkdownOccurrences ?? true);
 

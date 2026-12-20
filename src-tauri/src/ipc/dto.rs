@@ -618,6 +618,8 @@ pub struct SettingsDto {
     #[serde(default)]
     pub note_width: Option<f32>,
     #[serde(default)]
+    pub tab_width: Option<f32>,
+    #[serde(default)]
     pub highlight_code_occurrences: Option<bool>,
     #[serde(default)]
     pub highlight_markdown_occurrences: Option<bool>,
@@ -658,6 +660,7 @@ impl From<Settings> for SettingsDto {
             sidebar_hover_reveal: value.sidebar_hover_reveal,
             note_layout: value.note_layout,
             note_width: value.note_width,
+            tab_width: value.tab_width,
             highlight_code_occurrences: value.highlight_code_occurrences,
             highlight_markdown_occurrences: value.highlight_markdown_occurrences,
             custom_themes: value.custom_themes,
@@ -696,6 +699,7 @@ impl From<SettingsDto> for Settings {
             sidebar_hover_reveal: value.sidebar_hover_reveal,
             note_layout: value.note_layout,
             note_width: value.note_width,
+            tab_width: value.tab_width,
             highlight_code_occurrences: value.highlight_code_occurrences,
             highlight_markdown_occurrences: value.highlight_markdown_occurrences,
             custom_themes: value.custom_themes,

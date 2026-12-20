@@ -106,6 +106,15 @@
 :is(.cm-codeblock-line, .cm-source-editor) .cm-token-invalid {
   text-decoration: underline wavy var(--color-danger);
 }
+:is(.cm-codeblock-line, .cm-source-editor) .cm-token-inserted {
+  color: var(--syntax-string);
+}
+:is(.cm-codeblock-line, .cm-source-editor) .cm-token-deleted {
+  color: var(--color-danger);
+}
+:is(.cm-codeblock-line, .cm-source-editor) .cm-token-changed {
+  color: var(--syntax-function);
+}
 .editor-workspace .cm-editor .cm-codeblock-line {
   color: var(--syntax-text);
 }

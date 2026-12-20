@@ -209,6 +209,7 @@ export function ThemePanel(props: ThemePanelProps) {
       sidebarHoverReveal: undefined,
       noteLayout: undefined,
       noteWidth: undefined,
+      tabWidth: undefined,
       highlightCodeOccurrences: undefined,
       highlightMarkdownOccurrences: undefined,
       sizeH2: undefined,
@@ -897,6 +898,20 @@ export function ThemePanel(props: ThemePanelProps) {
                         />
                       </div>
                     </Show>
+                    <div class="input-group">
+                      <label for="tab-width">Tab width · {draft().tabWidth ?? 160}px</label>
+                      <input
+                        id="tab-width"
+                        type="range"
+                        min="100"
+                        max="280"
+                        step="10"
+                        value={draft().tabWidth ?? 160}
+                        onInput={(event) =>
+                          updateSetting('tabWidth', Number(event.currentTarget.value))
+                        }
+                      />
+                    </div>
                   </div>
                   <div class="theme-section">
                     <h4>Sidebar</h4>

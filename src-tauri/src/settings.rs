@@ -75,6 +75,8 @@ pub struct Settings {
     #[serde(default)]
     pub note_width: Option<f32>,
     #[serde(default)]
+    pub tab_width: Option<f32>,
+    #[serde(default)]
     pub highlight_code_occurrences: Option<bool>,
     #[serde(default)]
     pub highlight_markdown_occurrences: Option<bool>,
@@ -127,6 +129,7 @@ impl Default for Settings {
             sidebar_hover_reveal: None,
             note_layout: None,
             note_width: None,
+            tab_width: None,
             highlight_code_occurrences: None,
             highlight_markdown_occurrences: None,
             custom_themes: None,

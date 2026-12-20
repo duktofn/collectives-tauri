@@ -328,9 +328,10 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 0 0 auto;
-  max-width: 220px;
-  min-width: 0;
+  flex: 0 0 var(--tab-width, 160px);
+  width: var(--tab-width, 160px);
+  min-width: var(--tab-width, 160px);
+  max-width: var(--tab-width, 160px);
   height: 28px;
   padding: 0 6px 0 10px;
   gap: 6px;

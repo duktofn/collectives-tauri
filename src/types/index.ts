@@ -97,6 +97,7 @@ export interface Settings {
   sidebarHoverReveal?: boolean;
   noteLayout?: 'centered' | 'wide';
   noteWidth?: number;
+  tabWidth?: number;
   highlightCodeOccurrences?: boolean;
   highlightMarkdownOccurrences?: boolean;
   customThemes?: CustomTheme[];

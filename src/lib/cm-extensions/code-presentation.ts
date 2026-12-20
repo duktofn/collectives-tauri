@@ -23,23 +23,60 @@ import './code-presentation.css';
 
 const syntaxColors = syntaxHighlighting(
   HighlightStyle.define([
-    { tag: tags.keyword, class: 'cm-token-keyword' },
+    {
+      tag: [
+        tags.keyword,
+        tags.controlKeyword,
+        tags.definitionKeyword,
+        tags.moduleKeyword,
+        tags.operatorKeyword,
+      ],
+      class: 'cm-token-keyword',
+    },
     { tag: tags.modifier, class: 'cm-token-modifier' },
-    { tag: [tags.variableName, tags.self], class: 'cm-token-variable' },
-    { tag: [tags.string, tags.character, tags.attributeValue], class: 'cm-token-string' },
-    { tag: [tags.number, tags.bool, tags.null], class: 'cm-token-number' },
-    { tag: tags.comment, class: 'cm-token-comment' },
-    { tag: [tags.typeName, tags.className, tags.tagName], class: 'cm-token-type' },
-    { tag: [tags.propertyName, tags.attributeName], class: 'cm-token-property' },
-    { tag: [tags.annotation, tags.meta], class: 'cm-token-annotation' },
+    {
+      tag: [
+        tags.variableName,
+        tags.self,
+        tags.special(tags.variableName),
+        tags.local(tags.variableName),
+      ],
+      class: 'cm-token-variable',
+    },
+    {
+      tag: [
+        tags.string,
+        tags.character,
+        tags.attributeValue,
+        tags.special(tags.string),
+        tags.regexp,
+      ],
+      class: 'cm-token-string',
+    },
+    {
+      tag: [tags.number, tags.bool, tags.null, tags.atom, tags.unit, tags.color],
+      class: 'cm-token-number',
+    },
+    { tag: [tags.comment, tags.docComment, tags.lineComment, tags.blockComment], class: 'cm-token-comment' },
+    { tag: [tags.typeName, tags.className, tags.tagName, tags.namespace], class: 'cm-token-type' },
+    { tag: [tags.propertyName, tags.attributeName, tags.labelName], class: 'cm-token-property' },
+    { tag: [tags.annotation, tags.meta, tags.escape], class: 'cm-token-annotation' },
     {
       tag: [tags.macroName, tags.processingInstruction, tags.special(tags.name)],
       class: 'cm-token-macro',
     },
     {
-      tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
+      tag: [
+        tags.function(tags.variableName),
+        tags.function(tags.propertyName),
+        tags.definition(tags.variableName),
+        tags.standard(tags.variableName),
+      ],
       class: 'cm-token-function',
     },
+    { tag: tags.inserted, class: 'cm-token-inserted' },
+    { tag: tags.deleted, class: 'cm-token-deleted' },
+    { tag: tags.changed, class: 'cm-token-changed' },
     { tag: tags.invalid, class: 'cm-token-invalid' },
   ])
 );
@@ -115,9 +152,19 @@ export const codeSyntaxHighlighting = [syntaxColors, declarationHighlighting];
 
 export function sourceLanguageDescription(path: string): LanguageDescription | null {
   const name = path.replace(/\\/g, '/').split('/').pop() ?? '';
+  const lower = name.toLowerCase();
   return (
     LanguageDescription.matchFilename(codeLanguages, name) ??
-    LanguageDescription.matchFilename(codeLanguages, name.toLowerCase())
+    LanguageDescription.matchFilename(codeLanguages, lower) ??
+    (lower === 'cmakelists.txt'
+      ? LanguageDescription.matchLanguageName(codeLanguages, 'cmake', true)
+      : lower === 'dockerfile' || lower.startsWith('dockerfile.')
+        ? LanguageDescription.matchLanguageName(codeLanguages, 'dockerfile', true)
+        : lower === 'gemfile' || lower === 'rakefile' || lower === 'podfile' || lower === 'vagrantfile'
+          ? LanguageDescription.matchLanguageName(codeLanguages, 'ruby', true)
+          : lower === 'jenkinsfile'
+            ? LanguageDescription.matchLanguageName(codeLanguages, 'groovy', true)
+            : null)
   );
 }
 

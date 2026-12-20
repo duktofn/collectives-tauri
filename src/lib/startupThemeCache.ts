@@ -12,6 +12,7 @@ export interface StartupThemeSnapshot {
   fontScale?: number;
   noteLayout?: "centered" | "wide";
   noteWidth?: number;
+  tabWidth?: number;
 }
 
 let startupOriginMs: number | null = null;
@@ -47,6 +48,7 @@ export function cacheStartupTheme(settings: Settings): void {
       fontScale: settings.fontScale,
       noteLayout: settings.noteLayout,
       noteWidth: settings.noteWidth,
+      tabWidth: settings.tabWidth,
     };
     localStorage.setItem(STARTUP_THEME_KEY, JSON.stringify(snapshot));
   } catch {
@@ -90,6 +92,9 @@ export function applyCachedStartupTheme(): StartupThemeSnapshot | null {
   }
   if (typeof cached.noteWidth === "number" && cached.noteWidth > 0) {
     root.style.setProperty("--note-column-width", `${Math.max(480, Math.min(1200, cached.noteWidth))}px`);
+  }
+  if (typeof cached.tabWidth === "number" && cached.tabWidth > 0) {
+    root.style.setProperty("--tab-width", `${Math.max(100, Math.min(280, cached.tabWidth))}px`);
   }
   return cached;
 }

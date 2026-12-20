@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Give every open-file tab an equal fixed width (default 160 px) and add a persisted `Tab width` slider (100–280 px) under Settings → Behavior so users can customize tab width without tabs shrinking or uneven widths.
+- Expand programming-language syntax highlighting in both standalone code files and Markdown fenced code blocks: map previously unstyled highlight tags (atoms, standard/local/definition/special variables, regexes, escapes, operator keywords, namespaces, colors, units, diff tokens) and add first-class support for Zig, HLSL/ShaderLab/CG, GLSL, WGSL, GDScript, Elixir, GraphQL, Terraform/HCL, Nix, Prisma, Solidity, Makefile, Windows Batch, Dotenv, Svelte, Astro, JSONC, and Unity/.NET text assets (94 declared file-capability extensions with readable labels and icons).
 - Place open-file tabs directly in the top title bar aligned with the editor span (with non-shrinking horizontal scroll), move `[Left Sidebar, Refresh]` to the top-left and `[Quick Notes, Right Sidebar, Settings]` before window controls on the top-right, and place the prominent Collection switcher at the bottom of the left sidebar (opening upward).
 - Constrain Markdown tables to the text column width so 1–4 column tables fit cleanly without horizontal scrolling, enabling horizontal scroll only for 5+ column tables.
 - Remove the app logo and name from the top title bar so the Collection switcher pill leads cleanly on the top left.
