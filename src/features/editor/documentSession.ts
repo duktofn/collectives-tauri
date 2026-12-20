@@ -4,6 +4,7 @@ import * as api from "./index";
 import { EditorMode, WikilinkFragment } from "../../types";
 import { applyMetadataContinuity, type MetadataEntryDelta } from "./metadataContinuity";
 import { classifyFilePath, type FileKind } from "../../shared/fileCapabilities.generated";
+import { isHtmlFilePath } from "../../shared/htmlPreview";
 import {
   clearPersistedRecoveryDraft,
   makeRecoveryDraftId,
@@ -38,6 +39,7 @@ interface EditorState {
   recoveryCollectionId: string;
   fileKind: FileKind | null;
   lastMarkdownMode: EditorMode;
+  lastHtmlMode: "view" | "edit-source";
 }
 
 interface SaveSnapshot {
@@ -78,6 +80,7 @@ const [state, setState] = createStore<EditorState>({
   pendingSelection: null,
   fileKind: null,
   lastMarkdownMode: "edit-render",
+  lastHtmlMode: "view",
 });
 
 let saveDrainPromise: Promise<void> | null = null;
@@ -313,16 +316,24 @@ return {
       // Save any input received during that read before committing the switch.
       if (!await this.flushPendingSave()) return false;
       if (generation !== state.generation || request !== openRequest) return false;
+      const nextFileKind = snapshot.fileKind ?? classifyFilePath(path);
+      const nextMode: EditorMode = readOnly
+        ? "view"
+        : nextFileKind === "text-source"
+          ? isHtmlFilePath(path)
+            ? state.lastHtmlMode
+            : "edit-source"
+          : state.lastMarkdownMode;
       setState({
         openFilePath: path,
         openFileContent: snapshot.content,
         currentContent: snapshot.content,
         isDirty: false,
         isReadOnly: readOnly,
-        mode: readOnly ? "view" : (snapshot.fileKind ?? classifyFilePath(path)) === "text-source" ? "edit-source" : state.lastMarkdownMode,
+        mode: nextMode,
         versionToken: snapshot.versionToken,
         revision: 0,
-        fileKind: snapshot.fileKind ?? classifyFilePath(path),
+        fileKind: nextFileKind,
         recoverySessionId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         recoveryCollectionId,
         generation: generation + 1,
@@ -405,13 +416,21 @@ return {
     readOnly = false,
   ): boolean {
     if (generation !== state.generation || selection.selectedEntryId() !== path) return false;
+    const nextFileKind = snapshot.fileKind ?? classifyFilePath(path);
+    const nextMode: EditorMode = readOnly
+      ? "view"
+      : nextFileKind === "text-source"
+        ? isHtmlFilePath(path)
+          ? state.lastHtmlMode
+          : "edit-source"
+        : state.lastMarkdownMode;
     setState({
       openFilePath: path,
       openFileContent: snapshot.content,
       currentContent: snapshot.content,
       isDirty: false,
       isReadOnly: readOnly,
-      mode: readOnly ? "view" : (snapshot.fileKind ?? classifyFilePath(path)) === "text-source" ? "edit-source" : state.lastMarkdownMode,
+      mode: nextMode,
       isSaving: false,
       error: null,
     saveNotice: null,
@@ -421,7 +440,7 @@ return {
       pendingSelection: null,
       versionToken: snapshot.versionToken,
       revision: 0,
-      fileKind: snapshot.fileKind ?? classifyFilePath(path),
+      fileKind: nextFileKind,
       recoverySessionId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
       recoveryCollectionId,
     });
@@ -457,7 +476,15 @@ return {
   },
 
   setMode(mode: EditorMode) {
-    if (state.fileKind === "text-source" && mode !== "edit-source") return;
+    if (state.fileKind === "text-source") {
+      if (isHtmlFilePath(state.openFilePath)) {
+        if (mode !== "view" && mode !== "edit-source") return;
+        if (state.isReadOnly && mode !== "view") return;
+        setState({ mode, lastHtmlMode: mode });
+        return;
+      }
+      if (mode !== "edit-source") return;
+    }
     if (state.isReadOnly && mode !== "view") {
       // Read-only files must stay in view mode
       return;

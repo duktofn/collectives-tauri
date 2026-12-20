@@ -10,6 +10,8 @@
 - None yet.
 
 ### Feature changes
+- Add visual indentation, nesting depth spacing, marker breathing room, and subtle vertical separation for bullet and ordered list items in Markdown Write and Read modes.
+- Support Read (sandboxed rendered HTML preview) and Source modes for standalone `.html` and `.htm` files (skipping Write mode and keeping HTML unrendered inside Markdown notes).
 - Continue Markdown task lists (`- [ ]` / `- [x]`) on Enter, exit cleanly on empty task items, and toggle checkboxes or convert lines to tasks with Ctrl+Enter (single and multi-line).
 - Auto-close unclosed fenced code blocks (`` ``` `` / `~~~`) on Enter with the cursor placed inside the block, and insert aligned continuation lines in lists and blockquotes with Shift+Enter.
 - Wrap selected Markdown text into `[text](url)` automatically when pasting an `http://` or `https://` URL via Ctrl+V or the context menu (outside code spans and blocks).

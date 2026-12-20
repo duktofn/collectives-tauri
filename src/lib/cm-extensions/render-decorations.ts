@@ -59,6 +59,8 @@ class RenderPlugin {
       }
     }
 
+    const decoratedListLines = new Set<number>();
+
     for (const { from, to } of view.visibleRanges) {
       tree.iterate({
         from,
@@ -184,6 +186,39 @@ class RenderPlugin {
                 }),
               });
             }
+          }
+
+          // Bullet & ordered list items: visual indentation, nesting progression, and marker breathing room.
+          if (name === 'ListMark') {
+            let depth = 0;
+            let listKind: 'cm-bullet-line' | 'cm-ordered-line' = 'cm-bullet-line';
+            for (let ancestor = node.node.parent; ancestor; ancestor = ancestor.parent) {
+              if (ancestor.name === 'BulletList' || ancestor.name === 'OrderedList') {
+                if (depth === 0) {
+                  listKind = ancestor.name === 'OrderedList' ? 'cm-ordered-line' : 'cm-bullet-line';
+                }
+                depth += 1;
+              }
+            }
+            const clampedDepth = Math.min(6, Math.max(1, depth));
+            const line = view.state.doc.lineAt(nodeFrom);
+            if (!decoratedListLines.has(line.from)) {
+              decoratedListLines.add(line.from);
+              decs.push({
+                from: line.from,
+                to: line.from,
+                value: Decoration.line({
+                  class: `cm-list-line ${listKind} cm-list-depth-${clampedDepth}`,
+                }),
+              });
+            }
+            decs.push({
+              from: nodeFrom,
+              to: nodeTo,
+              value: Decoration.mark({
+                class: 'cm-list-mark',
+              }),
+            });
           }
 
           // Horizontal Rule

@@ -13,6 +13,7 @@ import { ContextMenu, type ContextMenuItem } from '../common/ContextMenu';
 import { EditorModeSwitcher } from './EditorModeSwitcher';
 import { EditorScrollbar } from './EditorScrollbar';
 import { buildSmartUrlPasteSpec } from '../../lib/cm-extensions/smart-paste';
+import { isHtmlPreviewMode } from '../../shared/htmlPreview';
 import type { ChartKind } from '../../lib/charts/chartModel';
 
 export function EditorSurface(props: {
@@ -223,7 +224,17 @@ export function EditorSurface(props: {
       <Show when={templateSelection() !== undefined}>
         <SaveSelectionTemplateDialog content={templateSelection()!} onClose={() => { setTemplateSelection(undefined); props.view()?.focus(); }} />
       </Show>
-      <EditorScrollbar view={props.view} />
+      <Show
+        when={
+          !isHtmlPreviewMode(
+            editorStore.state.fileKind,
+            editorStore.state.openFilePath,
+            editorStore.state.mode
+          )
+        }
+      >
+        <EditorScrollbar view={props.view} />
+      </Show>
       <EditorModeSwitcher />
       {notice() && (
         <div class="editor-context-notice" role="alert">

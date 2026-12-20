@@ -6,6 +6,7 @@ import { Icon } from '../common/Icon';
 import { collectionsStore } from '../../stores/collections';
 import { requestDocumentFormat } from '../../lib/editorCommands';
 import { canFormatDocument } from '../../lib/documentFormatting';
+import { isHtmlPreviewMode } from '../../shared/htmlPreview';
 
 interface EditorToolbarProps {
   canGoBack: () => boolean;
@@ -113,6 +114,11 @@ export function EditorToolbar(props: EditorToolbarProps) {
           when={
             editorStore.state.fileKind === 'text-source' &&
             !editorStore.state.isReadOnly &&
+            !isHtmlPreviewMode(
+              editorStore.state.fileKind,
+              editorStore.state.openFilePath,
+              editorStore.state.mode
+            ) &&
             canFormatDocument(editorStore.state.openFilePath ?? '')
           }
         >

@@ -23,6 +23,8 @@ import { isolateHistory } from '@codemirror/commands';
 import "./Editor.css";
 import { createPanelPresence } from '../../lib/panelPresence';
 import { EditorSurface } from './EditorSurface';
+import { HtmlPreview } from './HtmlPreview';
+import { isHtmlPreviewMode } from '../../shared/htmlPreview';
 import { installBuiltinEditorContributions } from '../../features/builtin/editorContributions';
 import type { BuiltinEditorContributionContext } from '../../features/builtin/editorContributions';
 import {
@@ -123,8 +125,24 @@ export function Editor() {
     return path ? path.split(/[/\\]/).pop() || path : "untitled document";
   };
 
+  const isHtmlPreview = () =>
+    isHtmlPreviewMode(
+      editorStore.state.fileKind,
+      editorStore.state.openFilePath,
+      editorStore.state.mode
+    );
+
+  const htmlPreviewContent = () => {
+    void editorStore.state.revision;
+    void editorStore.state.generation;
+    void editorStore.state.openFileContent;
+    return editorStore.getCurrentContent();
+  };
+
   const modeDescription = () => {
-    if (editorStore.state.fileKind === "text-source") return "text-source mode";
+    if (editorStore.state.fileKind === "text-source") {
+      return isHtmlPreview() ? "HTML preview mode" : "text-source mode";
+    }
     if (editorStore.state.mode === "view") return "Markdown render mode";
     if (editorStore.state.mode === "edit-source") return "Markdown source mode";
     return "Markdown edit mode";
@@ -432,6 +450,9 @@ export function Editor() {
             ],
           });
           view.requestMeasure();
+          if (!isHtmlPreview()) {
+            requestAnimationFrame(() => view?.requestMeasure());
+          }
         }
       },
       { defer: true }
@@ -563,6 +584,9 @@ export function Editor() {
     const position = editorStore.state.pendingSearchPosition;
     const openPath = editorStore.state.openFilePath;
     if (!position || !view || !openPath || position.path !== openPath) return;
+    if (isHtmlPreview() && !editorStore.state.isReadOnly) {
+      editorStore.setMode("edit-source");
+    }
     const line = view.state.doc.line(Math.min(position.lineNumber, view.state.doc.lines));
     const cursor = Math.min(line.to, line.from + position.columnUtf16);
     view.dispatch({
@@ -620,7 +644,18 @@ export function Editor() {
         {editorStore.state.isReadOnly ? "Read-only document." : "Editable document."} Use standard text editing keys. {modeDescription()} preserves Markdown and text-source source positions.
       </p>
       <div class="editor-main-layout">
-        <EditorSurface view={activeView}><div class="editor-workspace" ref={editorRef} /></EditorSurface>
+        <EditorSurface view={activeView}>
+          <div
+            class="editor-workspace"
+            classList={{ "is-hidden": isHtmlPreview() }}
+            inert={isHtmlPreview()}
+            aria-hidden={isHtmlPreview()}
+            ref={editorRef}
+          />
+          <Show when={isHtmlPreview()}>
+            <HtmlPreview content={htmlPreviewContent()} fileName={fileName()} />
+          </Show>
+        </EditorSurface>
         <Show when={referencePanel.mounted()}>
           <aside class="editor-reference-panel" classList={{ 'is-panel-hidden': !referencePanel.visible() }} inert={!referencePanel.visible() || !uiStore.state.isReferencePanelOpen} aria-hidden={!referencePanel.visible() || !uiStore.state.isReferencePanelOpen} onTransitionEnd={() => view?.requestMeasure()} aria-label="Outline and backlinks">
             <div class="editor-reference-header">

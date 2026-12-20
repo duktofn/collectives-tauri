@@ -190,3 +190,27 @@ it('renders inline Markdown links cleanly when inactive and reveals editable syn
   expect(emptyLabel.contentDOM.textContent).toBe('[](https://collectives.app) after');
   expect(atomicRanges(emptyLabel)).toEqual([]);
 });
+
+it('decorates bullet and ordered list lines with spacing classes and nesting depth without rendering raw HTML in Markdown', () => {
+  const doc = 'Intro\n- top bullet\n  - nested bullet\n    - deep bullet\n1. numbered\n<div class="raw">not rendered</div>';
+  const view = mountInline(doc, 0);
+  const lines = Array.from(view.dom.querySelectorAll('.cm-line'));
+
+  expect(lines[0]?.classList.contains('cm-list-line')).toBe(false);
+  expect(lines[1]?.classList.contains('cm-list-line')).toBe(true);
+  expect(lines[1]?.classList.contains('cm-bullet-line')).toBe(true);
+  expect(lines[1]?.classList.contains('cm-list-depth-1')).toBe(true);
+  expect(lines[1]?.querySelector('.cm-list-mark')?.textContent).toBe('-');
+
+  expect(lines[2]?.classList.contains('cm-list-depth-2')).toBe(true);
+  expect(lines[3]?.classList.contains('cm-list-depth-3')).toBe(true);
+
+  expect(lines[4]?.classList.contains('cm-list-line')).toBe(true);
+  expect(lines[4]?.classList.contains('cm-ordered-line')).toBe(true);
+  expect(lines[4]?.querySelector('.cm-list-mark')?.textContent).toBe('1.');
+
+  // HTML inside Markdown must remain plain source text, never rendered DOM.
+  expect(view.dom.querySelector('.raw')).toBeNull();
+  expect(lines[5]?.textContent).toBe('<div class="raw">not rendered</div>');
+  expect(view.state.doc.toString()).toBe(doc);
+});

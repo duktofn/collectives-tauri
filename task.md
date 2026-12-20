@@ -156,8 +156,64 @@
 
 | TASK-133 | [Left new-note control and seamless library with clear cursors](tasks/archive/TASK-133.md) | Done | 2026-10-27 |
 | TASK-134 | [Improve editor typing quality of life](tasks/archive/TASK-134.md) | Done | 2026-12-20 |
+| TASK-135 | Add bullet list spacing and standalone HTML View/Source modes | On-Going | 2026-12-20 |
 
 ## Active
+
+## TASK-135 — Add bullet list spacing and standalone HTML View/Source modes
+
+**State:** On-Going
+**Current Step:** Step 1 — Add bullet list visual spacing and indentation
+
+### Description
+Add visual indentation and spacing to bullet/ordered list items in Markdown Write and Read modes, and add a sandboxed View (Read) mode alongside Source mode exclusively for standalone `.html`/`.htm` files (skipping Write mode and keeping HTML unrendered inside Markdown notes).
+
+### Scope
+- `src/lib/cm-extensions/render-decorations.ts`
+- `src/components/editor/Editor.css`
+- `src/shared/htmlPreview.ts` (new)
+- `src/features/editor/documentSession.ts`
+- `src/components/editor/HtmlPreview.tsx` (new)
+- `src/components/editor/EditorModeSwitcher.tsx`
+- `src/components/editor/EditorToolbar.tsx`
+- `src/components/editor/EditorSurface.tsx`
+- `src/components/editor/Editor.tsx`
+- `src/lib/cm-extensions/render-decorations.test.ts`
+- `src/components/editor/HtmlPreview.test.tsx` (new)
+- `e2e/editor-html-and-bullets.spec.ts` (new)
+- `CHANGELOG.md`, `codebase.md`, `task.md`, `tasks/archive/TASK-135.md`
+
+### Related
+- `codebase.md → Editor`, `decisions.md → DEC-001`
+
+### Requirements
+- [ ] Bullet and ordered list lines render with clear visual left indentation, depth progression, marker spacing, and vertical breathing room in Write and Read modes without altering Markdown source
+- [ ] Standalone `.html` and `.htm` files support exactly two modes: Read (`view`, sandboxed rendered HTML) and Source (`edit-source`), skipping Write (`edit-render`)
+- [ ] HTML written inside Markdown (`.md` / `.markdown`) files is NOT rendered
+- [ ] Switching an `.html` file between Source and Read reflects live edits and preserves CodeMirror undo history and save state; read-only HTML stays in Read mode
+- [ ] Other `text-source` files remain Source-only
+- [ ] Sandboxed HTML iframe prevents script execution and parent/Tauri access (`sandbox=""`, `referrerPolicy="no-referrer"`)
+- [ ] Unit tests, browser E2E tests, typecheck, lint, contracts, and production build pass on Windows
+
+### Steps
+- [ ] Step 1 — Decorate list items and style bullet/ordered spacing in `render-decorations.ts` and `Editor.css` → verify: render decoration tests pass
+- [ ] Step 2 — Implement `isHtmlFilePath`, documentSession HTML mode handling, `HtmlPreview`, and mode switcher/toolbar/editor wiring → verify: compiles cleanly with `npm run typecheck`
+- [ ] Step 3 — Add unit tests and Playwright E2E regressions for bullet spacing and standalone HTML View/Source modes → verify: all new and existing tests pass
+- [ ] Step 4 — Run full Windows validation gates (`typecheck`, `lint`, `check:contracts`, `test`, `build`, Playwright) → verify: all gates pass
+- [ ] Step 5 — Update `CHANGELOG.md`, `codebase.md`, archive `TASK-135`, and commit cleanly → verify: clean git status and recorded commit hash
+
+### Handoff
+- Branch: `codex/phase-b-08-11`
+- Base commit: `7704f97`
+- Uncommitted files: `task.md` (plus pre-existing unrelated `.vscode/extensions.json`)
+- Next action: Add list-line/list-mark decorations in `src/lib/cm-extensions/render-decorations.ts` and styles in `src/components/editor/Editor.css`.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Created and started TASK-135 per user request for bullet spacing and standalone HTML View/Source modes.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).

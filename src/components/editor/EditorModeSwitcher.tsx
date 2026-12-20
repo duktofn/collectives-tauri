@@ -1,10 +1,21 @@
 import { For, Show } from 'solid-js';
 import { editorStore } from '../../stores/editor';
+import { isHtmlFilePath } from '../../shared/htmlPreview';
 
 export function EditorModeSwitcher() {
+  const isHtml = () =>
+    editorStore.state.fileKind === 'text-source' &&
+    isHtmlFilePath(editorStore.state.openFilePath);
   const modes = () =>
     editorStore.state.fileKind === 'text-source'
-      ? [{ value: 'edit-source' as const, name: 'Source' }]
+      ? isHtml()
+        ? [
+            { value: 'view' as const, name: 'Read' },
+            ...(!editorStore.state.isReadOnly
+              ? [{ value: 'edit-source' as const, name: 'Source' }]
+              : []),
+          ]
+        : [{ value: 'edit-source' as const, name: 'Source' }]
       : [
           { value: 'view' as const, name: 'Read' },
           ...(!editorStore.state.isReadOnly
@@ -24,7 +35,8 @@ export function EditorModeSwitcher() {
             aria-label={mode.name}
             title={mode.name}
             aria-pressed={
-              editorStore.state.fileKind === 'text-source' || editorStore.state.mode === mode.value
+              (editorStore.state.fileKind === 'text-source' && !isHtml()) ||
+              editorStore.state.mode === mode.value
             }
             onClick={() => editorStore.setMode(mode.value)}
           >
