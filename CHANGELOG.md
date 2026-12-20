@@ -10,6 +10,11 @@
 - None yet.
 
 ### Feature changes
+- Continue Markdown task lists (`- [ ]` / `- [x]`) on Enter, exit cleanly on empty task items, and toggle checkboxes or convert lines to tasks with Ctrl+Enter (single and multi-line).
+- Auto-close unclosed fenced code blocks (`` ``` `` / `~~~`) on Enter with the cursor placed inside the block, and insert aligned continuation lines in lists and blockquotes with Shift+Enter.
+- Wrap selected Markdown text into `[text](url)` automatically when pasting an `http://` or `https://` URL via Ctrl+V or the context menu (outside code spans and blocks).
+- Add keyboard shortcuts for inline code (`Ctrl+E`), Markdown links (`Ctrl+K`), heading levels (`Ctrl+1`–`Ctrl+6`, `Ctrl+0` to clear), line duplication (`Alt+Shift+Up/Down`), and `Tab`/`Shift+Tab` indentation inside fenced code blocks, code files, and multi-line lists.
+- Preserve inner text selection and keep outer spaces outside markers when toggling inline formatting (`Ctrl+B`, `Ctrl+I`, `Ctrl+Shift+S`, `Ctrl+E`), unwrap marker-inclusive selections cleanly, number multi-line ordered lists sequentially, and switch list prefix types without stacking markers.
 - Place New Quick Note at the top left and show the note library as one seamless full-width surface, with clear text and pointer cursors in both themes.
 - Give Quick Notes one continuous surface with fewer controls, automatic saving and a bottom-left Delete action beside subtle save status.
 - Open Quick Notes in a compact, independent companion window with a minimal draggable top area, native resizing, remembered position and an Always on top control always visible at the bottom right.
@@ -31,6 +36,7 @@
 - Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
 
 ### Bug fixes
+- Render inline Markdown links (`[label](url)`) cleanly when inactive or in Read mode, and reveal their editable brackets and URL while the cursor is inside the link in Write mode.
 - Keep collection overview file icons beside their names, with compact aligned rows and ellipsis for long titles and paths in both themes.
 - Match slash suggestions to light and dark themes with readable labels and descriptions; show saved templates while typing `/t`, `/tem` and other partial template commands in Markdown and code files.
 - Show an error rather than offering partial WikiLink choices when a bounded candidate scan cannot complete.

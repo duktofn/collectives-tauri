@@ -155,3 +155,38 @@ it.each(['edit-render', 'view'] as const)(
     expect(hiddenMarkers).toContainEqual({ from: headingStart, to: headingStart + 3 });
   },
 );
+
+it('renders inline Markdown links cleanly when inactive and reveals editable syntax while active in Write', () => {
+  const link = '[Collectives](https://collectives.app)';
+  const doc = `Visit ${link} today`;
+  const linkStart = doc.indexOf(link);
+  const linkEnd = linkStart + link.length;
+  const view = mountInline(doc, 0);
+
+  expect(view.dom.querySelector('.cm-link-text')?.textContent).toBe('Collectives');
+  expect(view.contentDOM.textContent).toBe('Visit Collectives today');
+  expect(atomicRanges(view)).toEqual([
+    { from: linkStart, to: linkStart + 1 },
+    { from: linkStart + '[Collectives'.length, to: linkEnd },
+  ]);
+
+  // Entering the link reveals brackets and URL for direct editing in Write mode.
+  view.dispatch({ selection: { anchor: linkStart + 4 } });
+  expect(view.dom.querySelector('.cm-link-text')?.textContent).toBe('Collectives');
+  expect(view.contentDOM.textContent).toBe(doc);
+  expect(atomicRanges(view)).toEqual([]);
+
+  // Leaving restores rendered presentation.
+  view.dispatch({ selection: { anchor: doc.length } });
+  expect(view.contentDOM.textContent).toBe('Visit Collectives today');
+
+  // Read mode always renders the link label and keeps delimiters hidden.
+  const read = mountInline(doc, linkStart + 4, 'view');
+  expect(read.contentDOM.textContent).toBe('Visit Collectives today');
+  expect(atomicRanges(read)).toHaveLength(2);
+
+  // Empty-label links remain visible so newly inserted [](url) never disappears.
+  const emptyLabel = mountInline('[](https://collectives.app) after', 33);
+  expect(emptyLabel.contentDOM.textContent).toBe('[](https://collectives.app) after');
+  expect(atomicRanges(emptyLabel)).toEqual([]);
+});

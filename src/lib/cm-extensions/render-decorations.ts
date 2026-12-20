@@ -132,58 +132,41 @@ class RenderPlugin {
             }
           }
 
-          // Link styling
-          if (name === 'LinkLabel') {
-            decs.push({
-              from: nodeFrom,
-              to: nodeTo,
-              value: Decoration.mark({
-                class: 'cm-link-text',
-              }),
-            });
-
-            // Hide brackets
-            const val1 = Decoration.replace({ widget: new EmptyWidget() });
-            const val2 = Decoration.replace({ widget: new EmptyWidget() });
-
-            decs.push({
-              from: nodeFrom,
-              to: nodeFrom + 1,
-              value: val1,
-            });
-            decs.push({
-              from: nodeTo - 1,
-              to: nodeTo,
-              value: val2,
-            });
-
-            atomicDecs.push({
-              from: nodeFrom,
-              to: nodeFrom + 1,
-              value: val1,
-            });
-            atomicDecs.push({
-              from: nodeTo - 1,
-              to: nodeTo,
-              value: val2,
-            });
-          }
-
-          if (name === 'LinkResource') {
-            // Hide the (url) part
-            const val = Decoration.replace({ widget: new EmptyWidget() });
-
-            decs.push({
-              from: nodeFrom,
-              to: nodeTo,
-              value: val,
-            });
-
-            atomicDecs.push({
-              from: nodeFrom,
-              to: nodeTo,
-              value: val,
-            });
+          // Inline Markdown links: render label cleanly when inactive/Read, reveal [label](url) while active in Write.
+          if (name === 'Link') {
+            let openBracket: { from: number; to: number } | null = null;
+            let closeBracket: { from: number; to: number } | null = null;
+            let openParen: { from: number; to: number } | null = null;
+            let closeParen: { from: number; to: number } | null = null;
+            for (let child = node.node.firstChild; child; child = child.nextSibling) {
+              if (child.name !== 'LinkMark') continue;
+              const mark = view.state.doc.sliceString(child.from, child.to);
+              if (mark === '[' && !openBracket) openBracket = { from: child.from, to: child.to };
+              else if (mark === ']' && openBracket && !closeBracket) closeBracket = { from: child.from, to: child.to };
+              else if (mark === '(' && closeBracket && !openParen) openParen = { from: child.from, to: child.to };
+              else if (mark === ')' && openParen) closeParen = { from: child.from, to: child.to };
+            }
+            if (openBracket && closeBracket && openParen && closeParen && openBracket.to < closeBracket.from) {
+              decs.push({
+                from: openBracket.to,
+                to: closeBracket.from,
+                value: Decoration.mark({ class: 'cm-link-text' }),
+              });
+              if (!isActive(nodeFrom, nodeTo)) {
+                const hideOpen = {
+                  from: openBracket.from,
+                  to: openBracket.to,
+                  value: Decoration.replace({ widget: new EmptyWidget() }),
+                };
+                const hideResource = {
+                  from: closeBracket.from,
+                  to: nodeTo,
+                  value: Decoration.replace({ widget: new EmptyWidget() }),
+                };
+                decs.push(hideOpen, hideResource);
+                atomicDecs.push(hideOpen, hideResource);
+              }
+            }
           }
 
           // Blockquotes

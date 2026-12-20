@@ -155,8 +155,63 @@
 | TASK-132 | [Seamless minimal Quick Notes companion](tasks/archive/TASK-132.md) | Done | 2026-10-27 |
 
 | TASK-133 | [Left new-note control and seamless library with clear cursors](tasks/archive/TASK-133.md) | Done | 2026-10-27 |
+| TASK-134 | Improve editor typing quality of life | On-Going | 2026-12-20 |
 
 ## Active
+
+## TASK-134 — Improve editor typing quality of life
+
+**State:** On-Going
+**Current Step:** Step 1 — Implement Markdown and code typing QoL
+
+### Description
+Improve everyday typing and editing ergonomics across Markdown notes, Quick Notes, and code files: smart task-list continuation and toggling, fenced code block auto-closing on Enter, Shift+Enter soft list/blockquote continuation, smart URL paste onto selected text, smarter inline wrapping and heading/link/code shortcuts, sequential/clean list prefix switching, multi-line/code Tab indentation, and active Markdown link reveal in Write mode.
+
+### Scope
+- `src/lib/cm-extensions/formatting-utils.ts`
+- `src/lib/cm-extensions/formatting-keymap.ts`
+- `src/lib/cm-extensions/markdown-mode.ts`
+- `src/lib/cm-extensions/render-decorations.ts`
+- `src/lib/cm-extensions/smart-paste.ts` (new)
+- `src/lib/cm-extensions/formatting.test.ts`
+- `src/lib/cm-extensions/render-decorations.test.ts`
+- `src/lib/cm-extensions/typing-qol.test.ts` (new)
+- `e2e/editor-typing-qol.spec.ts` (new)
+- `CHANGELOG.md`, `codebase.md`, `task.md`, `tasks/archive/TASK-134.md`
+
+### Related
+- `codebase.md → Editor`, `decisions.md → DEC-001`, `decisions.md → DEC-002`
+
+### Requirements
+- [ ] Task lists (`- [ ]` / `- [x]`) auto-continue on Enter, exit cleanly on empty item Enter, and toggle via `Mod-Enter` (single and multi-line)
+- [ ] Unclosed fenced code block opener (` ```lang ` / ` ~~~lang `) auto-closes with matching fence on Enter
+- [ ] `Shift-Enter` inserts an aligned soft continuation line inside lists, checklists, and blockquotes
+- [ ] Pasting an `http(s)://` URL onto selected Markdown text wraps it as `[selection](url)` outside code spans/blocks
+- [ ] Inline wrap shortcuts (`Mod-b`, `Mod-i`, `Mod-Shift-s`, `Mod-e`) preserve inner selection, keep outer whitespace outside markers, and unwrap marker-inclusive selections; add `Mod-e`, `Mod-k`, `Mod-1`–`Mod-6`, `Mod-0`, and `Shift-Alt-ArrowUp/Down`
+- [ ] List prefix toggling numbers ordered lists sequentially, replaces opposing list markers cleanly, and preserves indentation; `Tab`/`Shift-Tab` handles multi-line lists, flexible outdent, fenced code blocks, and code files
+- [ ] Active Markdown links `[label](url)` reveal editable syntax in Write mode while remaining rendered when inactive and in Read mode
+- [ ] Read mode and composition guards prevent unintended mutations; single-step Undo/Redo preserved
+- [ ] Unit tests, browser E2E tests, typecheck, lint, contracts, and production build pass on Windows
+
+### Steps
+- [ ] Step 1 — Implement Markdown and code typing QoL utilities, keymaps, and smart paste → verify: compiles cleanly with `npm run typecheck`
+- [ ] Step 2 — Reveal active Markdown link syntax in Write mode (`render-decorations.ts`) → verify: existing and new render decoration tests pass
+- [ ] Step 3 — Add unit tests and Playwright E2E regressions → verify: `npm run test -- --run` and focused Playwright specs pass
+- [ ] Step 4 — Run full Windows validation gates (`typecheck`, `lint`, `test`, `check:contracts`, `build`, Playwright) → verify: all gates exit 0
+- [ ] Step 5 — Update `CHANGELOG.md`, `codebase.md`, archive `TASK-134`, and commit cleanly → verify: clean git status for task files and recorded commit hash
+
+### Handoff
+- Branch: `codex/phase-b-08-11`
+- Base commit: `2b97d75`
+- Uncommitted files: `task.md` (plus pre-existing unrelated `.vscode/extensions.json`)
+- Next action: Implement smart formatting utilities, checklist/fence/Shift-Enter keymaps, smart URL paste, and code Tab indentation in `src/lib/cm-extensions/`.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-20 — Created and started TASK-134 for editor typing quality-of-life improvements.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).

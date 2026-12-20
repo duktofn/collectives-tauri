@@ -12,6 +12,7 @@ import {
 import { ContextMenu, type ContextMenuItem } from '../common/ContextMenu';
 import { EditorModeSwitcher } from './EditorModeSwitcher';
 import { EditorScrollbar } from './EditorScrollbar';
+import { buildSmartUrlPasteSpec } from '../../lib/cm-extensions/smart-paste';
 import type { ChartKind } from '../../lib/charts/chartModel';
 
 export function EditorSurface(props: {
@@ -134,7 +135,13 @@ export function EditorSurface(props: {
           !view.state.readOnly &&
           !editorStore.state.isReadOnly
         ) {
-          view.dispatch({ ...view.state.replaceSelection(value), userEvent: 'input.paste' });
+          const smartPaste =
+            editorStore.state.fileKind === 'markdown'
+              ? buildSmartUrlPasteSpec(view.state, value)
+              : null;
+          view.dispatch(
+            smartPaste ?? { ...view.state.replaceSelection(value), userEvent: 'input.paste' }
+          );
           view.focus();
         }
       } catch {

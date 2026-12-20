@@ -15,7 +15,8 @@ import { tableWidgetExtension } from "./table-widget";
 import { annotationExtension } from "./annotation";
 import { editorModeFacet } from "./facet";
 import { delimiterPairExtension } from "./delimiter-pairs";
-import { formattingKeymapExtension } from "./formatting-keymap";
+import { codeIndentKeymap, formattingKeymapExtension } from "./formatting-keymap";
+import { smartPasteExtension } from "./smart-paste";
 import type { FileKind } from "../../shared/fileCapabilities.generated";
 import { editorLayoutExtension } from './editor-layout';
 import { codeSyntaxHighlighting, sourceCodeExtensions } from './code-presentation';
@@ -40,6 +41,7 @@ export const baseEditorExtensions: Extension[] = [
   history(),
   drawSelection(),
   indentOnInput(),
+  smartPasteExtension,
   delimiterPairExtension,
   formattingKeymapExtension,
   keymap.of([...defaultKeymap, ...standardKeymap, ...historyKeymap, ...searchKeymap]),
@@ -53,7 +55,7 @@ export const textSourceEditorExtensions: Extension[] = [
   drawSelection(),
   indentOnInput(),
   closeBrackets(),
-  keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...standardKeymap, ...historyKeymap, ...searchKeymap]),
+  keymap.of([...closeBracketsKeymap, ...codeIndentKeymap, ...defaultKeymap, ...standardKeymap, ...historyKeymap, ...searchKeymap]),
 ];
 
 export function getBaseExtensionsForFile(kind: FileKind | null, path = ''): Extension[] {
