@@ -1,6 +1,9 @@
+import { For } from "solid-js";
+
 export interface HtmlPreviewProps {
   content: string;
   fileName: string;
+  renderKey?: string | number;
 }
 
 /**
@@ -11,14 +14,18 @@ export interface HtmlPreviewProps {
 export function HtmlPreview(props: HtmlPreviewProps) {
   return (
     <div class="editor-html-preview" data-testid="html-preview">
-      <iframe
-        class="editor-html-preview-frame"
-        title={`${props.fileName} — HTML preview`}
-        aria-label={`${props.fileName} — HTML preview`}
-        sandbox=""
-        referrerpolicy="no-referrer"
-        srcdoc={props.content}
-      />
+      <For each={[props.renderKey ?? 0]}>
+        {() => (
+          <iframe
+            class="editor-html-preview-frame"
+            title={`${props.fileName} — HTML preview`}
+            aria-label={`${props.fileName} — HTML preview`}
+            sandbox=""
+            referrerpolicy="no-referrer"
+            srcdoc={props.content}
+          />
+        )}
+      </For>
     </div>
   );
 }

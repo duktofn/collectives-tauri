@@ -93,4 +93,42 @@ test("standalone .html files support Read and Source modes (no Write) with sandb
   await expect(iframe).toHaveCount(0);
   await expect(modeButtons).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Source", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Refresh render", exact: true })).toHaveCount(0);
+});
+
+test("blockquotes hide > markers when inactive and render modes expose bottom-left Refresh render button", async ({
+  page,
+}) => {
+  await installWorkspaceMock(
+    page,
+    "dark",
+    false,
+    false,
+    "Intro paragraph\n> Primary quote\n>\n> > Nested quote"
+  );
+  await page.goto("/e2e/workspace.html");
+
+  const lines = page.locator(".editor-workspace .cm-line");
+  await expect(lines).toHaveCount(4);
+  await expect(lines.nth(1)).toHaveText("Primary quote");
+  await expect(lines.nth(2)).toHaveText("");
+  await expect(lines.nth(3)).toHaveText("Nested quote");
+
+  // Bottom-left Refresh render button is visible in Write and Read, hidden in Source.
+  const refresh = page.getByRole("button", { name: "Refresh render", exact: true });
+  await expect(refresh).toBeVisible();
+  const paneBox = (await page.locator(".editor-writing-pane").boundingBox())!;
+  const refreshBox = (await refresh.boundingBox())!;
+  expect(refreshBox.x - paneBox.x).toBeLessThan(40);
+  expect(paneBox.y + paneBox.height - (refreshBox.y + refreshBox.height)).toBeLessThan(40);
+  await refresh.click();
+  await expect(lines.nth(1)).toHaveText("Primary quote");
+
+  await page.getByRole("button", { name: "Read", exact: true }).click();
+  await expect(refresh).toBeVisible();
+  await expect(lines.nth(1)).toHaveText("Primary quote");
+  await expect(lines.nth(3)).toHaveText("Nested quote");
+
+  await page.getByRole("button", { name: "Source", exact: true }).click();
+  await expect(refresh).toHaveCount(0);
 });

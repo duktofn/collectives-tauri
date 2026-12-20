@@ -4,6 +4,7 @@ import { uiStore } from "../stores/ui";
 import type { Entry, ResolveCandidate } from "../types";
 import type { ContentSearchResult } from "../features/links";
 import { peekHistoryTarget, cancelHistoryNavigation } from "../features/editor/navigationHistory";
+import { isSameTabPath } from "../features/editor/editorTabs";
 
 export function createNavigationWorkflow(showAppNotice: (title: string, error: unknown) => void) {
   let selectionTransition: Promise<void> = Promise.resolve();
@@ -36,8 +37,8 @@ export function createNavigationWorkflow(showAppNotice: (title: string, error: u
     await selectionTransition;
     if (uiStore.state.selectedEntryId !== candidate.entryId
       || collectionsStore.state.activeCollectionId !== collectionId) return false;
-    if (editorStore.state.openFilePath !== candidate.path) await editorStore.openFile(candidate.path);
-    return editorStore.state.openFilePath === candidate.path;
+    if (!isSameTabPath(editorStore.state.openFilePath, candidate.path)) await editorStore.openFile(candidate.path);
+    return isSameTabPath(editorStore.state.openFilePath, candidate.path);
   };
 
   const openContentResult = async (result: ContentSearchResult): Promise<boolean> => {

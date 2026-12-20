@@ -154,11 +154,24 @@ function pointSourceOffset(cell: HTMLElement, event: MouseEvent, model: TableCel
   return model.to;
 }
 
+function clearActiveCellHighlights(container: HTMLElement): void {
+  for (const cell of container.querySelectorAll<HTMLElement>(".cm-table-cell-active-row, .cm-table-cell-active-col")) {
+    cell.classList.remove("cm-table-cell-active-row", "cm-table-cell-active-col");
+  }
+}
+
 function setActiveControls(container: HTMLElement, row: number, column: number): void {
   const cell = container.querySelector<HTMLElement>(`[data-row-index="${row}"][data-column-index="${column}"]`);
   if (!cell) return;
   container.dataset.activeRow = String(row);
   container.dataset.activeColumn = String(column);
+  clearActiveCellHighlights(container);
+  for (const target of container.querySelectorAll<HTMLElement>(`[data-row-index="${row}"]`)) {
+    target.classList.add("cm-table-cell-active-row");
+  }
+  for (const target of container.querySelectorAll<HTMLElement>(`[data-column-index="${column}"]`)) {
+    target.classList.add("cm-table-cell-active-col");
+  }
   const shell = container.getBoundingClientRect();
   const rect = cell.getBoundingClientRect();
   const scroll = container.querySelector<HTMLElement>(".cm-table-scroll");
@@ -171,7 +184,7 @@ function setActiveControls(container: HTMLElement, row: number, column: number):
   const rowControl = container.querySelector<HTMLElement>(`[data-row-controls="${row}"]`);
   if (rowControl) {
     rowControl.hidden = false;
-    rowControl.style.left = `${(scrollRect?.right ?? rect.right) - shell.left + 8}px`;
+    rowControl.style.left = `${(scrollRect?.right ?? rect.right) - shell.left + 6}px`;
     rowControl.style.right = "auto";
     rowControl.style.top = `${rect.top - shell.top + rect.height / 2 - rowControl.offsetHeight / 2}px`;
   }
@@ -184,6 +197,7 @@ function setActiveControls(container: HTMLElement, row: number, column: number):
 }
 
 function setAllControlsHidden(container: HTMLElement): void {
+  clearActiveCellHighlights(container);
   for (const control of container.querySelectorAll<HTMLElement>("[data-row-controls], [data-column-controls]")) control.hidden = true;
 }
 
@@ -287,12 +301,24 @@ class TableWidget extends WidgetType {
     container.appendChild(scroll);
 
     if (editable) this.renderControls(container, table);
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelPendingHide = () => {
+      if (hideTimer !== null) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    };
     const onPointerOver = (event: Event) => {
+      cancelPendingHide();
       const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-row-index][data-column-index]") : null;
       if (!target || !container.contains(target)) return;
       setActiveControls(container, Number(target.dataset.rowIndex), Number(target.dataset.columnIndex));
     };
+    const onPointerEnter = () => {
+      cancelPendingHide();
+    };
     const onFocusIn = (event: Event) => {
+      cancelPendingHide();
       const target = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-row-index][data-column-index]") : null;
       if (target) setActiveControls(container, Number(target.dataset.rowIndex), Number(target.dataset.columnIndex));
     };
@@ -300,13 +326,19 @@ class TableWidget extends WidgetType {
     const onPointerLeave = (event: PointerEvent) => {
       if (event.relatedTarget instanceof Node && container.contains(event.relatedTarget)) return;
       if (container.contains(document.activeElement)) return;
-      setAllControlsHidden(container);
+      cancelPendingHide();
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
+        if (!container.isConnected || container.contains(document.activeElement)) return;
+        setAllControlsHidden(container);
+      }, 160);
     };
     const onScroll = () => {
       const row = Number(container.dataset.activeRow);
       const column = Number(container.dataset.activeColumn);
       if (Number.isInteger(row) && Number.isInteger(column)) setActiveControls(container, row, column);
     };
+    container.addEventListener("pointerenter", onPointerEnter);
     container.addEventListener("pointermove", onPointerOver);
     container.addEventListener("focusin", onFocusIn);
     container.addEventListener("keydown", onKeyDown);
@@ -320,6 +352,8 @@ class TableWidget extends WidgetType {
     resizeObserver?.observe(scroll);
     scroll.addEventListener("scroll", onScroll);
     cleanupForDOM.set(container, () => {
+      cancelPendingHide();
+      container.removeEventListener("pointerenter", onPointerEnter);
       container.removeEventListener("pointermove", onPointerOver);
       container.removeEventListener("focusin", onFocusIn);
       container.removeEventListener("keydown", onKeyDown);
@@ -653,11 +687,13 @@ class TableWidget extends WidgetType {
     const rowLayer = document.createElement("div");
     rowLayer.className = "cm-table-row-control-layer";
     const addButton = (group: HTMLElement, label: string, action: () => void, disabled = false) => {
+      const isAdd = label.startsWith("+");
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "btn-table-control";
-      button.textContent = label.startsWith("+") ? "+" : "−";
+      button.className = `btn-table-control ${isAdd ? "btn-table-add" : "btn-table-delete"}`;
+      button.textContent = isAdd ? "+" : "−";
       button.setAttribute("aria-label", label);
+      button.title = label;
       button.disabled = disabled;
       button.addEventListener("mousedown", event => {
         // Keep an active cell's focus until the action runs. A blur can rebuild

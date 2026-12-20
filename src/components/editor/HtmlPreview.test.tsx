@@ -137,4 +137,62 @@ describe("standalone HTML View/Source modes", () => {
     editorStore.setMode("edit-source");
     expect(editorStore.state.mode).toBe("view");
   });
+
+  it("renders standalone .html immediately when switching directly from an open Markdown file", async () => {
+    await editorStore.openFile("note.md");
+    render(() => <Editor />);
+    expect(document.querySelector('[data-testid="html-preview"]')).toBeNull();
+
+    // Switch directly to an HTML file while Editor stays mounted.
+    await editorStore.openFile("demo.html");
+    await waitFor(() => expect(editorStore.state.openFilePath).toBe("demo.html"));
+    expect(editorStore.state.mode).toBe("view");
+
+    const iframe = document.querySelector<HTMLIFrameElement>(
+      '[data-testid="html-preview"] iframe'
+    );
+    expect(iframe).not.toBeNull();
+    expect(iframe?.getAttribute("srcdoc")).toContain("<h1>Hello HTML</h1>");
+    expect(iframe?.getAttribute("srcdoc")).not.toContain("# Markdown");
+  });
+
+  it("shows the Refresh render button in render modes, hides it in Source, and refreshes HTML preview", async () => {
+    await editorStore.openFile("demo.html");
+    render(() => <Editor />);
+
+    const refreshButton = () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Refresh render"]');
+    expect(refreshButton()).not.toBeNull();
+
+    const initialIframe = document.querySelector<HTMLIFrameElement>(
+      '[data-testid="html-preview"] iframe'
+    );
+    fireEvent.click(refreshButton()!);
+    await waitFor(() => {
+      const nextIframe = document.querySelector<HTMLIFrameElement>(
+        '[data-testid="html-preview"] iframe'
+      );
+      expect(nextIframe).not.toBeNull();
+      expect(nextIframe).not.toBe(initialIframe);
+      expect(nextIframe?.getAttribute("srcdoc")).toContain("<h1>Hello HTML</h1>");
+    });
+
+    // Source mode hides the Refresh render button.
+    editorStore.setMode("edit-source");
+    await waitFor(() => expect(refreshButton()).toBeNull());
+
+    // Markdown Write & Read modes both expose the Refresh render button, while Markdown Source hides it.
+    await editorStore.openFile("note.md");
+    await waitFor(() => expect(editorStore.state.openFilePath).toBe("note.md"));
+    expect(editorStore.state.mode).toBe("edit-render");
+    expect(refreshButton()).not.toBeNull();
+    fireEvent.click(refreshButton()!);
+
+    editorStore.setMode("view");
+    await waitFor(() => expect(editorStore.state.mode).toBe("view"));
+    expect(refreshButton()).not.toBeNull();
+
+    editorStore.setMode("edit-source");
+    await waitFor(() => expect(refreshButton()).toBeNull());
+  });
 });

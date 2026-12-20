@@ -214,3 +214,30 @@ it('decorates bullet and ordered list lines with spacing classes and nesting dep
   expect(lines[5]?.textContent).toBe('<div class="raw">not rendered</div>');
   expect(view.state.doc.toString()).toBe(doc);
 });
+
+it('hides blockquote > markers when inactive or in Read mode and reveals them on the active line in Write', () => {
+  const doc = 'Intro\n> First quote\n>\n> > Nested quote';
+  const view = mountInline(doc, 0);
+  const lines = Array.from(view.dom.querySelectorAll('.cm-line'));
+
+  expect(lines[1]?.classList.contains('cm-blockquote-line')).toBe(true);
+  expect(lines[1]?.textContent).toBe('First quote');
+  expect(lines[2]?.classList.contains('cm-blockquote-line')).toBe(true);
+  expect(lines[2]?.textContent).toBe('');
+  expect(lines[3]?.classList.contains('cm-blockquote-line')).toBe(true);
+  expect(lines[3]?.classList.contains('cm-blockquote-depth-2')).toBe(true);
+  expect(lines[3]?.textContent).toBe('Nested quote');
+
+  // Moving cursor onto the nested quote line reveals its `> > ` markers for editing.
+  const nestedPos = doc.indexOf('Nested');
+  view.dispatch({ selection: { anchor: nestedPos } });
+  const updatedLines = Array.from(view.dom.querySelectorAll('.cm-line'));
+  expect(updatedLines[1]?.textContent).toBe('First quote');
+  expect(updatedLines[3]?.textContent).toBe('> > Nested quote');
+
+  // Read mode always hides `>` markers even when selection is inside the quote.
+  const read = mountInline(doc, nestedPos, 'view');
+  const readLines = Array.from(read.dom.querySelectorAll('.cm-line'));
+  expect(readLines[1]?.textContent).toBe('First quote');
+  expect(readLines[3]?.textContent).toBe('Nested quote');
+});

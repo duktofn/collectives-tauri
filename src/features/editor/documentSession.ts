@@ -321,7 +321,7 @@ return {
         ? "view"
         : nextFileKind === "text-source"
           ? isHtmlFilePath(path)
-            ? state.lastHtmlMode
+            ? "view"
             : "edit-source"
           : state.lastMarkdownMode;
       setState({
@@ -402,6 +402,7 @@ return {
       generation,
       revision: 0,
       fileKind: null,
+      lastHtmlMode: "view",
       recoverySessionId: "",
       recoveryCollectionId: "",
     });
@@ -421,7 +422,7 @@ return {
       ? "view"
       : nextFileKind === "text-source"
         ? isHtmlFilePath(path)
-          ? state.lastHtmlMode
+          ? "view"
           : "edit-source"
         : state.lastMarkdownMode;
     setState({
@@ -519,6 +520,7 @@ return {
       generation: state.generation + 1,
       revision: 0,
       fileKind: null,
+      lastHtmlMode: "view",
       recoverySessionId: "",
       recoveryCollectionId: "",
     });

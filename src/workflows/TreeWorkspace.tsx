@@ -7,12 +7,9 @@ interface TreeWorkspaceProps {
   onQuickOpen?: () => void;
   onContentSearch?: () => void;
   onNewCollectionClick: () => void;
-  onImportFolderClick: () => void;
-  onImportZipClick: () => void;
   onSettingsClick: () => void;
   requestSelect: (entryId: string | null) => Promise<boolean>;
   requestFolderRefSelect: (intent: FolderRefIntentInput) => Promise<boolean>;
-  requestSwitch: (collectionId: string) => Promise<boolean>;
   onReviewMovePrompt: () => void;
   recoveryDraftCount: number;
   onReviewRecovery: () => void;

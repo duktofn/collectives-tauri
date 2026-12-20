@@ -5,6 +5,7 @@ import './WindowFrame.css';
 
 export function WindowFrame(props: {
   title: string;
+  headerSlot?: JSX.Element;
   children: JSX.Element;
   onError: (error: unknown) => void;
 }) {
@@ -57,6 +58,32 @@ export function WindowFrame(props: {
   return (
     <div class="app-window-frame" classList={{ 'is-maximized': maximized() }}>
       <header class="window-titlebar" aria-label="Window title bar">
+        <div class="window-titlebar-left">
+          <div
+            class="window-brand"
+            onMouseDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              if (event.detail === 2) void toggleMaximize();
+              else void action(() => getCurrentAppWindow().startDragging());
+            }}
+          >
+            <span class="window-brand-icon" aria-hidden="true">
+              <img src={appLogo} width="18" height="18" alt="" />
+            </span>
+            <span class="window-brand-name">Collectives</span>
+          </div>
+          <Show when={props.headerSlot}>
+            <span class="window-titlebar-divider" aria-hidden="true">/</span>
+            <div
+              class="window-header-slot"
+              onMouseDown={(event) => event.stopPropagation()}
+              onDblClick={(event) => event.stopPropagation()}
+            >
+              {props.headerSlot}
+            </div>
+          </Show>
+        </div>
         <div
           class="window-drag-region"
           onMouseDown={(event) => {
@@ -66,10 +93,9 @@ export function WindowFrame(props: {
             else void action(() => getCurrentAppWindow().startDragging());
           }}
         >
-          <span class="window-brand-icon" aria-hidden="true">
-            <img src={appLogo} width="20" height="20" alt="" />
-          </span>
-          <span class="window-title">{props.title}</span>
+          <Show when={!props.headerSlot && props.title}>
+            <span class="window-title">{props.title}</span>
+          </Show>
         </div>
         <div class="window-controls" aria-label="Window controls">
           <button

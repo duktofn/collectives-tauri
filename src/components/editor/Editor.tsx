@@ -13,7 +13,7 @@ import * as collectionsApi from "../../stores/collections";
 import { saveDocumentDialog } from "../../platform";
 import { uiStore } from "../../stores/ui";
 import { searchNoteContent } from "../../features/links";
-import { syntaxTree } from "@codemirror/language";
+import { forceParsing, syntaxTree } from "@codemirror/language";
 import type { ContentSearchResult } from "../../features/links";
 import { resolveWikilink, searchLinkIndex } from "../../features/links";
 import { insertMarkdownTemplate } from "../../lib/editorCommands";
@@ -119,6 +119,8 @@ export function Editor() {
   const [backlinks, setBacklinks] = createSignal<ContentSearchResult[]>([]);
   const [backlinksLoading, setBacklinksLoading] = createSignal(false);
   const [backlinksError, setBacklinksError] = createSignal("");
+  const [viewSyncedKey, setViewSyncedKey] = createSignal<string | null>(null);
+  const [htmlRenderVersion, setHtmlRenderVersion] = createSignal(0);
 
   const fileName = () => {
     const path = editorStore.state.openFilePath;
@@ -135,8 +137,29 @@ export function Editor() {
   const htmlPreviewContent = () => {
     void editorStore.state.revision;
     void editorStore.state.generation;
-    void editorStore.state.openFileContent;
-    return editorStore.getCurrentContent();
+    const sessionKey = editorStore.sessionKey;
+    if (viewSyncedKey() === sessionKey && editorStore.state.isDirty) {
+      return editorStore.getCurrentContent();
+    }
+    return editorStore.state.currentContent || editorStore.state.openFileContent;
+  };
+
+  const handleRefreshRender = () => {
+    if (isHtmlPreview()) {
+      setHtmlRenderVersion((version) => version + 1);
+      return;
+    }
+    if (!view) return;
+    forceParsing(view, view.state.doc.length, 500);
+    view.dispatch({
+      effects: [
+        modeCompartment.reconfigure(
+          getExtensionsForMode(editorStore.state.mode, editorStore.state.fileKind)
+        ),
+      ],
+    });
+    view.requestMeasure();
+    requestAnimationFrame(() => view?.requestMeasure());
   };
 
   const modeDescription = () => {
@@ -397,6 +420,7 @@ export function Editor() {
     unregisterEditorContributions = installBuiltinEditorContributions(createBuiltinContributionContext());
     documentSessionKey = editorStore.sessionKey;
     documentViewStateKey = editorStore.state.openFilePath;
+    setViewSyncedKey(editorStore.sessionKey);
 
     unregisterMeasure = registerEditorMeasureRequest(() => {
       view?.requestMeasure();
@@ -479,6 +503,7 @@ export function Editor() {
         documentSessionKey = sessionKey;
         documentViewStateKey = editorStore.state.openFilePath;
         view.setState(createEditorState(editorStore.state.currentContent));
+        setViewSyncedKey(sessionKey);
         restoreDocumentViewState(documentViewStateKey);
         view.requestMeasure();
       },
@@ -644,7 +669,7 @@ export function Editor() {
         {editorStore.state.isReadOnly ? "Read-only document." : "Editable document."} Use standard text editing keys. {modeDescription()} preserves Markdown and text-source source positions.
       </p>
       <div class="editor-main-layout">
-        <EditorSurface view={activeView}>
+        <EditorSurface view={activeView} onRefreshRender={handleRefreshRender}>
           <div
             class="editor-workspace"
             classList={{ "is-hidden": isHtmlPreview() }}
@@ -653,7 +678,11 @@ export function Editor() {
             ref={editorRef}
           />
           <Show when={isHtmlPreview()}>
-            <HtmlPreview content={htmlPreviewContent()} fileName={fileName()} />
+            <HtmlPreview
+              content={htmlPreviewContent()}
+              fileName={fileName()}
+              renderKey={`${editorStore.sessionKey}:${htmlRenderVersion()}`}
+            />
           </Show>
         </EditorSurface>
         <Show when={referencePanel.mounted()}>

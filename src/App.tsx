@@ -13,6 +13,8 @@ import { editorStore } from "./stores/editor";
 import { EditorToolbar } from "./components/editor/EditorToolbar";
 import { AppShell } from "./components/shell/AppShell";
 import { WindowFrame } from './components/shell/WindowFrame';
+import { CollectionPicker } from "./components/sidebar/CollectionPicker";
+import { FILE_PICKER_EXTENSIONS, fileExtension } from "./shared/fileCapabilities.generated";
 import { WorkspaceHeader } from "./components/shell/WorkspaceHeader";
 import { EmptyWorkspace } from "./components/shell/EmptyWorkspace";
 import { WorkspaceHome } from "./components/shell/WorkspaceHome";
@@ -41,7 +43,7 @@ import {
 import type { NoteLinkNavigationRequest, NoteLinkNavigationStarted } from "./features/links/noteLinkServices";
 import { announcementKey, announcer } from "./a11y/announcer";
 import { listRecoveryDrafts, removeRecoveryDraft, type RecoveryDraft } from "./features/editor/recovery";
-import { canNavigateBack, canNavigateForward, recordNavigation } from "./features/editor/navigationHistory";
+import { recordNavigation } from "./features/editor/navigationHistory";
 import { editorTabsStore, isSameTabPath, type EditorTab } from "./features/editor/editorTabs";
 import { QuickOpenDialog } from './components/search/QuickOpenDialog';
 import { ContentSearchDialog } from './components/search/ContentSearchDialog';
@@ -594,7 +596,7 @@ export default function App() {
     const info = getSelectedEntryInfo();
     if (info && (info.type === "file" || info.type === "file (inside folder-ref)")) {
       const isReadOnly = false;
-      if (editorStore.state.openFilePath !== info.path) {
+      if (!isSameTabPath(editorStore.state.openFilePath, info.path)) {
         const collectionId = collectionsStore.state.activeCollectionId;
         queueSelectionTransition(async () => {
           const isCurrentSelection = () => uiStore.state.selectedEntryId === info.id
@@ -602,7 +604,7 @@ export default function App() {
           if (!isCurrentSelection()) return;
           try {
             const opened = await editorStore.openFile(info.path, isReadOnly);
-            if (!opened && isCurrentSelection() && editorStore.state.openFilePath !== info.path) {
+            if (!opened && isCurrentSelection() && !isSameTabPath(editorStore.state.openFilePath, info.path)) {
               restoreDisplayedSelection();
               showAppNotice("File switch blocked", editorStore.state.error || "The current draft could not be saved.");
             }
@@ -684,11 +686,15 @@ export default function App() {
 
     // If not found in manifest, it might be a lazy-loaded child in folder-ref (its selectedId is the absolute path)
     const fileName = selectedId.split(/[/\\]/).pop() || selectedId;
+    const isKnownFile =
+      isSameTabPath(selectedId, editorStore.state.openFilePath) ||
+      editorTabsStore.hasPath(activeCol.id, selectedId) ||
+      FILE_PICKER_EXTENSIONS.includes(fileExtension(selectedId));
     return {
       id: selectedId,
       name: fileName.endsWith(".md") ? fileName.slice(0, -3) : fileName,
       path: selectedId,
-      type: selectedId === editorStore.state.openFilePath || selectedId.endsWith(".md") ? "file (inside folder-ref)" : "folder (inside folder-ref)",
+      type: isKnownFile ? "file (inside folder-ref)" : "folder (inside folder-ref)",
       relatedNotes: [],
     };
   };
@@ -851,7 +857,29 @@ export default function App() {
   };
 
   return (
-    <WindowFrame title={editorStore.currentFileName ? `${editorStore.currentFileName} — Collectives` : 'Collectives'} onError={error => showAppNotice('Window action failed', error)}>
+    <WindowFrame
+      title={editorStore.currentFileName ? `${editorStore.currentFileName} — Collectives` : 'Collectives'}
+      headerSlot={
+        <CollectionPicker
+          onNewCollectionClick={() => {
+            setNewCollectionError("");
+            setIsNewCollectionOpen(true);
+          }}
+          onImportFolderClick={handleImportFolderClick}
+          onImportZipClick={handleImportZipClick}
+          requestSwitch={async (collectionId) => {
+            try {
+              await collectionsStore.openCollection(collectionId);
+              return true;
+            } catch (error) {
+              showAppNotice("Collection switch failed", error);
+              return false;
+            }
+          }}
+        />
+      }
+      onError={error => showAppNotice('Window action failed', error)}
+    >
       <AppShell
       sidebar={
         <TreeWorkspace
@@ -864,8 +892,6 @@ export default function App() {
             setNewCollectionError("");
             setIsNewCollectionOpen(true);
           }}
-          onImportFolderClick={handleImportFolderClick}
-          onImportZipClick={handleImportZipClick}
           onSettingsClick={() => {
             if (settingsLoadIssue()) setIsSettingsRecoveryDialogOpen(true);
             else setIsSettingsOpen(true);
@@ -873,15 +899,6 @@ export default function App() {
           requestSelect={(entryId) => editorStore.selectEntry(entryId)}
           requestFolderRefSelect={requestFolderRefChild}
           onReviewMovePrompt={() => collectionsStore.reviewMovePrompt()}
-          requestSwitch={async (collectionId) => {
-            try {
-              await collectionsStore.openCollection(collectionId);
-              return true;
-            } catch (error) {
-              showAppNotice("Collection switch failed", error);
-              return false;
-            }
-          }}
           operationLeaseRegistry={operationLeaseRegistry}
         />
       }
@@ -893,10 +910,6 @@ export default function App() {
               activePath={() => editorStore.state.openFilePath}
               onSelectTab={handleSelectTab}
               onCloseTab={(tab) => void handleCloseTab(tab)}
-              canGoBack={() => Boolean(collectionsStore.state.activeCollectionId && canNavigateBack(collectionsStore.state.activeCollectionId))}
-              canGoForward={() => Boolean(collectionsStore.state.activeCollectionId && canNavigateForward(collectionsStore.state.activeCollectionId))}
-              onBack={() => void navigateHistory("back")}
-              onForward={() => void navigateHistory("forward")}
             />
           </Show>
         </WorkspaceHeader>

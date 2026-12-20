@@ -35,6 +35,14 @@ export const editorTabsStore = {
     return state.tabsByCollection[collectionId] ?? [];
   },
 
+  hasPath(collectionId: string | null, path: string | null | undefined): boolean {
+    if (!collectionId || !path) return false;
+    const normalized = normalizeTabPath(path);
+    return (state.tabsByCollection[collectionId] ?? []).some(
+      (tab) => normalizeTabPath(tab.path) === normalized
+    );
+  },
+
   ensureTab(collectionId: string, entryId: string, path: string): void {
     if (!collectionId || !path) return;
     const normalized = normalizeTabPath(path);

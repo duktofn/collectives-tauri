@@ -10,6 +10,11 @@
 - None yet.
 
 ### Feature changes
+- Move the Collectives brand and collection switcher into the top window title bar (`WindowFrame`) so the sidebar devotes nearly all vertical space to the file tree.
+- Restyle the editor tab strip in an Obsidian-inspired rounded-tab style and remove the Back/Forward arrow buttons from the tab bar (keyboard history shortcuts remain available).
+- Hide inactive Markdown blockquote `>` markers in Write and Read modes (with nested quote indentation) while revealing them when editing the active quote line.
+- Expand Markdown tables horizontally to display more columns cleanly, and refine hover `+`/`−` row and column controls with a leave grace delay, active row/column cell highlights, tooltips, and accent/danger hover styling.
+- Add a floating bottom-left Refresh render button in render modes (Markdown Write/Read and HTML Read; hidden in Source) to cleanly re-render the current document or HTML preview without losing edits or undo history.
 - Compact the sidebar header, collection switcher, and primary actions (New note, Quick Open, Search in notes) into a sleeker layout for more file-tree space, and keep the Files toolbar (add files, add folder, create group) pinned while scrolling.
 - Replace the top editor header with a VS Code-style multi-tab bar per collection with file-type icons, active top-accent indicator, unsaved dirty dots, click-to-switch, close buttons, middle-click close, horizontal wheel scroll, and `Ctrl+W` close.
 - Open Collectives immediately with a theme-aware boot splash and progressively hydrate background services (event listeners, custom fonts, filesystem watcher, entry validation, and recovery checks) within a 1-second maximum startup budget so the workspace and last note become interactive right away.
@@ -41,6 +46,8 @@
 - Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
 
 ### Bug fixes
+- Fix tab switching for non-Markdown files inside external folder references (such as `.html`, `.ts`, and `.json`) so clicking their tab switches cleanly without closing the editor.
+- Fix standalone `.html`/`.htm` files not rendering immediately when opened from another open note; HTML files now open in Read preview with fresh content right away without toggling Source and Read.
 - Render inline Markdown links (`[label](url)`) cleanly when inactive or in Read mode, and reveal their editable brackets and URL while the cursor is inside the link in Write mode.
 - Keep collection overview file icons beside their names, with compact aligned rows and ellipsis for long titles and paths in both themes.
 - Match slash suggestions to light and dark themes with readable labels and descriptions; show saved templates while typing `/t`, `/tem` and other partial template commands in Markdown and code files.

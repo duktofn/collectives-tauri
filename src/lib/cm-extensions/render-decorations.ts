@@ -60,6 +60,11 @@ class RenderPlugin {
     }
 
     const decoratedListLines = new Set<number>();
+    const decoratedQuoteLines = new Map<number, number>();
+    const isLineActive = (lineFrom: number, lineTo: number) => editable &&
+      view.state.selection.ranges.some((range) => range.empty
+        ? range.head >= lineFrom && range.head <= lineTo
+        : range.from <= lineTo && range.to >= lineFrom);
 
     for (const { from, to } of view.visibleRanges) {
       tree.iterate({
@@ -171,20 +176,38 @@ class RenderPlugin {
             }
           }
 
-          // Blockquotes
+          // Blockquotes: apply line styling with nesting depth and hide raw `>` markers unless editing that line
           if (name === 'Blockquote') {
-            // Apply line decoration to every line in the blockquote
+            let depth = 1;
+            for (let ancestor = node.node.parent; ancestor; ancestor = ancestor.parent) {
+              if (ancestor.name === 'Blockquote') depth += 1;
+            }
+            const clampedDepth = Math.min(4, depth);
             const lineStart = view.state.doc.lineAt(nodeFrom).number;
             const lineEnd = view.state.doc.lineAt(nodeTo).number;
             for (let i = lineStart; i <= lineEnd; i++) {
               const line = view.state.doc.line(i);
-              decs.push({
-                from: line.from,
-                to: line.from,
-                value: Decoration.line({
-                  class: 'cm-blockquote-line',
-                }),
-              });
+              const prevDepth = decoratedQuoteLines.get(line.from) ?? 0;
+              if (clampedDepth > prevDepth) {
+                decoratedQuoteLines.set(line.from, clampedDepth);
+              }
+            }
+          }
+
+          if (name === 'QuoteMark') {
+            const line = view.state.doc.lineAt(nodeFrom);
+            if (!isLineActive(line.from, line.to)) {
+              let hideTo = nodeTo;
+              if (hideTo < line.to && view.state.doc.sliceString(hideTo, hideTo + 1) === ' ') {
+                hideTo += 1;
+              }
+              const hideDec = {
+                from: nodeFrom,
+                to: hideTo,
+                value: Decoration.replace({ widget: new EmptyWidget() }),
+              };
+              decs.push(hideDec);
+              atomicDecs.push(hideDec);
             }
           }
 
@@ -237,6 +260,17 @@ class RenderPlugin {
             });
           }
         },
+      });
+    }
+
+    for (const [lineFrom, depth] of decoratedQuoteLines) {
+      const depthClass = depth > 1 ? ` cm-blockquote-depth-${depth}` : '';
+      decs.push({
+        from: lineFrom,
+        to: lineFrom,
+        value: Decoration.line({
+          class: `cm-blockquote-line${depthClass}`,
+        }),
       });
     }
 

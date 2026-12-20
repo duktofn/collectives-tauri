@@ -14,10 +14,6 @@ interface EditorToolbarProps {
   activePath: () => string | null;
   onSelectTab: (tab: EditorTab) => void;
   onCloseTab: (tab: EditorTab) => void;
-  canGoBack: () => boolean;
-  canGoForward: () => boolean;
-  onBack: () => void;
-  onForward: () => void;
 }
 
 export function EditorToolbar(props: EditorToolbarProps) {
@@ -73,29 +69,6 @@ export function EditorToolbar(props: EditorToolbarProps) {
   return (
     <div class="editor-toolbar editor-tabbar">
       <div class="editor-document-context">
-        <div class="editor-navigation" aria-label="Document history">
-          <button
-            class="editor-nav-btn"
-            type="button"
-            aria-label="Back"
-            title="Back (Alt+Left outside text fields)"
-            disabled={!props.canGoBack()}
-            onClick={props.onBack}
-          >
-            <Icon name="chevron-left" size={15} />
-          </button>
-          <button
-            class="editor-nav-btn"
-            type="button"
-            aria-label="Forward"
-            title="Forward (Alt+Right outside text fields)"
-            disabled={!props.canGoForward()}
-            onClick={props.onForward}
-          >
-            <Icon name="chevron-right" size={15} />
-          </button>
-        </div>
-
         <div
           class="editor-tabs-strip"
           role="tablist"

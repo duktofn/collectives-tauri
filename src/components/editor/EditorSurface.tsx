@@ -18,8 +18,25 @@ import type { ChartKind } from '../../lib/charts/chartModel';
 
 export function EditorSurface(props: {
   view: () => EditorView | undefined;
+  onRefreshRender?: () => void;
   children: JSX.Element;
 }) {
+  const [refreshing, setRefreshing] = createSignal(false);
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  const isRenderMode = () =>
+    (editorStore.state.fileKind === 'markdown' && editorStore.state.mode !== 'edit-source') ||
+    isHtmlPreviewMode(
+      editorStore.state.fileKind,
+      editorStore.state.openFilePath,
+      editorStore.state.mode
+    );
+  const triggerRefreshRender = () => {
+    props.onRefreshRender?.();
+    setRefreshing(false);
+    clearTimeout(refreshTimer);
+    queueMicrotask(() => setRefreshing(true));
+    refreshTimer = setTimeout(() => setRefreshing(false), 380);
+  };
   const [menu, setMenu] = createSignal<{
     x: number;
     y: number;
@@ -31,7 +48,10 @@ export function EditorSurface(props: {
   const [notice, setNotice] = createSignal('');
   const [pasteAvailable, setPasteAvailable] = createSignal<boolean | undefined>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(timer));
+  onCleanup(() => {
+    clearTimeout(timer);
+    clearTimeout(refreshTimer);
+  });
   const report = (text: string) => {
     setNotice(text);
     clearTimeout(timer);
@@ -234,6 +254,31 @@ export function EditorSurface(props: {
         }
       >
         <EditorScrollbar view={props.view} />
+      </Show>
+      <Show when={props.onRefreshRender && isRenderMode()}>
+        <button
+          type="button"
+          class="editor-refresh-island"
+          classList={{ 'is-refreshing': refreshing() }}
+          aria-label="Refresh render"
+          title="Refresh render"
+          onClick={triggerRefreshRender}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
       </Show>
       <EditorModeSwitcher />
       {notice() && (
