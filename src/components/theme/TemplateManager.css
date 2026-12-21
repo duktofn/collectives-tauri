@@ -1,8 +1,0 @@
-.template-manager { display: grid; gap: 12px; }
-.template-manager fieldset { border: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
-.template-manager input, .template-manager textarea { width: 100%; box-sizing: border-box; padding: 8px; color: inherit; background: var(--bg-secondary, #242424); border: 1px solid var(--border-color, #666); border-radius: 4px; }
-.template-manager textarea { min-height: 180px; resize: vertical; font-family: monospace; }
-.template-list { list-style: none; padding: 0; max-height: 180px; overflow: auto; }
-.template-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.template-dialog { width: min(640px, 90vw); max-height: 85vh; overflow: auto; padding: 24px; background: var(--bg-primary, #202020); color: var(--text-primary, #eee); border-radius: 8px; }
-.template-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto; }

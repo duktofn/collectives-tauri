@@ -1,6 +1,0 @@
-@font-face { font-family: 'Collectives VSCode Seti'; src: url('../../assets/file-types/seti.woff') format('woff'); font-weight: normal; font-style: normal; font-display: block; }
-.file-type-icon { display: inline-flex; align-items: center; justify-content: center; width: var(--file-icon-size); height: var(--file-icon-size); flex: 0 0 var(--file-icon-size); vertical-align: middle; }
-.file-type-icon::before { content: var(--file-icon-glyph); color: var(--file-icon-color); font-family: 'Collectives VSCode Seti'; font-style: normal; font-weight: normal; font-variant: normal; font-size: calc(var(--file-icon-size) * 1.5); line-height: var(--file-icon-size); width: var(--file-icon-size); text-align: center; text-transform: none; -webkit-font-smoothing: antialiased; }
-:root[data-theme="light"] .file-type-icon::before { content: var(--file-icon-glyph-light); color: var(--file-icon-color-light); }
-@media (forced-colors: active) { .file-type-icon::before { color: CanvasText; } }
-.tree-node-icon > .file-type-icon { margin-inline-end: 4px; }
