@@ -7,9 +7,11 @@
 
 ### Major changes
 
-- None yet.
+- Rewrite the entire Collectives desktop interface in native GPU-accelerated Rust using GPUI for Windows and Linux, eliminating WebView runtime dependencies while preserving all collections, notes, themes, custom templates, Quick Notes, and SQLite workspaces.
 
 ### Feature changes
+- Render Markdown live while editing in Write mode using native GPUI components—combining real-time rendered paragraphs, lists, headings, task checkboxes, interactive tables, and YAML/JSON charts with active inline Markdown syntax reveal and whitespace-safe draft editing.
+- Support native GPUI Read previews for standalone `.html`/`.htm` files, interactive bar/line/area/pie/doughnut charts with visual and YAML live-preview editing, fit-to-width 1–4 column tables (with horizontal scroll for 5+ columns), and syntax highlighting across 94 file extensions.
 - Give every open-file tab an equal fixed width (default 160 px) and add a persisted `Tab width` slider (100–280 px) under Settings → Behavior so users can customize tab width without tabs shrinking or uneven widths.
 - Expand programming-language syntax highlighting in both standalone code files and Markdown fenced code blocks: map previously unstyled highlight tags (atoms, standard/local/definition/special variables, regexes, escapes, operator keywords, namespaces, colors, units, diff tokens) and add first-class support for Zig, HLSL/ShaderLab/CG, GLSL, WGSL, GDScript, Elixir, GraphQL, Terraform/HCL, Nix, Prisma, Solidity, Makefile, Windows Batch, Dotenv, Svelte, Astro, JSONC, and Unity/.NET text assets (94 declared file-capability extensions with readable labels and icons).
 - Place open-file tabs directly in the top title bar aligned with the editor span (with non-shrinking horizontal scroll), move `[Left Sidebar, Refresh]` to the top-left and `[Quick Notes, Right Sidebar, Settings]` before window controls on the top-right, and place the prominent Collection switcher at the bottom of the left sidebar (opening upward).

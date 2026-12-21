@@ -171,90 +171,21 @@
 | TASK-147 | [Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine](tasks/archive/TASK-147.md) | Done | 2026-12-21 |
 | TASK-148 | [Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons](tasks/archive/TASK-148.md) | Done | 2026-12-21 |
 | TASK-149 | [Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window](tasks/archive/TASK-149.md) | Done | 2026-12-21 |
-| TASK-150 | Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests | Paused | 2026-12-21 |
-| TASK-151 | Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks | Paused | 2026-12-21 |
+| TASK-150 | [Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests](tasks/archive/TASK-150.md) | Done | 2026-12-21 |
+| TASK-151 | [Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks](tasks/archive/TASK-151.md) | Done | 2026-12-21 |
 
 ## Active
 
-## TASK-150 — Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests
-
-**State:** Paused
-**Current Step:** Step 1 — Connect `AppStore`, `CollectivesShellView`, `EditorView`, `ModalLayerView`/`SettingsView`, and `QuickNotesCompanionView` in `crates/collectives-gpui/src/main.rs` & `app.rs`
-
-### Description
-Connect all completed Wave 2 GPUI subsystems (`state` `b64efa6`, `editor` `c3048ad`, `shell`+`sidebar` `ea1ef1e`, `theme`+`dialogs`+`quick_notes` `29d8ae4`) end-to-end inside `crates/collectives-gpui`, wire global keyboard `actions!`, background `ChannelEventSink` polling + `<1000ms` progressive startup timer waves + autosave debounce + native `rfd` dialogs + `QuickNotesCompanion` window launcher, add end-to-end integration/UI tests, verify `cargo fmt`, `cargo clippy`, `cargo test`, and `cargo build` on Windows (`rustc 1.99.0`) plus Linux cross-platform cfg hygiene, and update `codebase.md` and `CHANGELOG.md`.
-
-### Scope
-- `crates/collectives-gpui/src/` (`main.rs`, `lib.rs`, `app.rs`, `assets.rs`)
-- `crates/collectives-gpui/assets/` (relocated `logo.svg`, `seti.woff`, `vscode-seti.json`)
-- `codebase.md`
-- `CHANGELOG.md`
-
-### Related
-- `docs/gpui-frontend-spec.md`, `TASK-146..TASK-149`, `TASK-151`, `decisions.md → DEC-026`
-
-### Requirements
-- [ ] All user workflows in `docs/gpui-frontend-spec.md` (`ShellCallbacks`, `EditorViewEvent`s, `SettingsCallbacks`, `TemplateCallbacks`, `ModalLayerView` dialogs, `QuickNotesCallbacks`, global shortcuts, progressive startup, and safe-close barrier) wired end-to-end in `crates/collectives-gpui`
-- [ ] `logo.svg`, `seti.woff`, and `vscode-seti.json` relocated into `crates/collectives-gpui/assets/` and `crates/collectives-gpui/src/assets.rs` updated accordingly so `src/` can be completely deleted by `TASK-151` Step 2
-- [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass cleanly
-
-### Steps
-- [ ] Step 1 — Create `crates/collectives-gpui/src/app.rs` & wire `main.rs` connecting `AppStore` (`state/`), `CollectivesShellView` (`shell/`+`sidebar/`), `EditorView` (`editor/`), `SettingsView`/`ModalLayerView` (`theme/`+`dialogs/`), and `open_or_focus_quick_notes_window` (`quick_notes/`), plus relocate `src/assets/*` into `crates/collectives-gpui/assets/` → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-- [ ] Step 2 — Perform native Windows smoke launch verification and update `codebase.md` and `CHANGELOG.md` → verify: `collectives-gpui` binary launches cleanly and docs reflect final GPUI architecture
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `2509cf5`
-- Uncommitted files: none
-- Next action: Create `crates/collectives-gpui/src/app.rs` (using `Gemini Neon (High)` — reuse subagent `c4bec821-3c2e-4de4-8caf-be3204594fd0` if continuing in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`) wiring `ShellCallbacks` (`shell/app_shell.rs`) + `render_editor_slot` -> `Entity<EditorView>` (`editor/view.rs`) + `ModalLayerView` (`dialogs/modal_layer.rs`) + `SettingsView` (`theme/settings_view.rs`) + `open_or_focus_quick_notes_window` (`quick_notes/companion.rs`) to `AppStore` (`state/app_state.rs`), and move `src/assets/{logo.svg, file-types/*}` into `crates/collectives-gpui/assets/`.
-- Blockers: Paused after completing Wave 2 (`TASK-146`..`TASK-149`) per user instruction to avoid context overflow.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`).
-- 2026-12-21 — All 4 Wave 2 prerequisite tasks (`TASK-146` `b64efa6`, `TASK-147` `c3048ad`, `TASK-148` `ea1ef1e`, `TASK-149` `29d8ae4`) verified (102/102 GPUI unit tests + 161/161 backend tests, 0 clippy warnings); paused before Wave 3 integration at user request.
-
-## TASK-151 — Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks
-
-**State:** Paused
-**Current Step:** Step 2 — Final post-TASK-150 sweep deleting remaining `src/`, Node/WebView files, and updating git hooks & release script to Cargo
-
-### Description
-Use `Gemini Helium (High)` janitor subagents to purge unused build artifacts, obsolete Playwright/Vitest harnesses, old WebView configs, and superseded `src/` modules after each GPUI task completes.
-
-### Scope
-- Remaining legacy WebView/Node files (`src/App.tsx`, `src/App.css`, `src/index.tsx`, `src/vite-env.d.ts`, `src/platform/`, `src/lib/releaseGuards.ts`, `src/assets/` after relocation, `package.json`, `package-lock.json`, `node_modules/`, `scripts/feature42/`, `scripts/ipc/`, `test-fixtures/`, `.githooks/pre-push`, `scripts/git/`, `scripts/build-release.mjs`)
-
-### Related
-- `TASK-146..TASK-150`, `decisions.md → DEC-026`
-
-### Requirements
-- [x] Sweep 1 & Wave 2 sweeps remove obsolete build outputs (`~23 GiB` freed), Playwright/Vitest harnesses, historical rebuild dumps, Vite/TS configs, and all Wave 2 superseded `src/` modules (`374` tracked files / `47,178` lines deleted in `2509cf5`)
-- [ ] Step 2 removes remaining `src/` files once `src/assets/` is relocated in `TASK-150`, updates `.githooks/pre-push` and `scripts/build-release.mjs` for pure Cargo/GPUI builds, and deletes `node_modules/` & obsolete Node scripts
-
-### Steps
-- [x] Step 1 — Sweep 1 & Wave 2 removal of unused artifacts, old target dir, Playwright/Vitest harnesses, WebView configs, and Wave 2 superseded `src/` directories → verify: committed in `2509cf5`, `cargo check -p collectives-gpui` passes
-- [ ] Step 2 — Final post-`TASK-150` sweep deleting remaining `src/`, `node_modules/`, and obsolete JS scripts + updating git hooks/release tooling → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on a clean pure-Rust tree
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `2509cf5`
-- Uncommitted files: none
-- Next action: Immediately after `TASK-150` Step 1 relocates `src/assets/*` into `crates/collectives-gpui/assets/`, run `Gemini Helium (High)` janitor subagents (`63a88248-6dfe-4bf4-b160-7fc7188706ce` / `0008ff8a-0601-4657-b02e-dcde4ad0c0f8`) to delete the remaining `src/` directory, `node_modules/`, `package-lock.json`, `test-fixtures/`, `scripts/feature42/`, `scripts/ipc/`, and update `.githooks/pre-push` + `scripts/build-release.mjs` to run Cargo fmt/clippy/release builds.
-- Blockers: Waiting on `TASK-150` Step 1 asset relocation; paused at user request.
-
-### Verification
-Step 1 verified on Windows: ~23.0 GiB of untracked artifacts/`src-tauri/target` deleted and 374 tracked WebView/test files (47,178 lines) deleted in `2509cf5`; `cargo check -p collectives-gpui` passed in 9.28s. Step 2 pending `TASK-150`.
-
-### Log
-- 2026-12-21 — Created; Step 1 & Wave 2 post-task sweeps executed via 2 `Gemini Helium (High)` janitor subagents and committed in `2509cf5`. Paused for `TASK-150`.
+*No active tasks (`TASK-014`, `TASK-022`, and `TASK-086` remain `Paused`; see `tasks/archive/`).*
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-151 (Step 2 final WebView/Node cleanup & Cargo hooks/release scripts): `c1bbd85` (2026-12-21), deleted remaining `src/`, `public/`, `test-fixtures/`, `dist/`, `node_modules/`, `package-lock.json`, `scripts/feature42/`, and `scripts/ipc/`, reduced `package.json` to zero npm dependencies, and migrated `scripts/git/pre-push.mjs`, `scripts/git/verify-pre-push.mjs`, and `scripts/build-release.mjs` to pure Cargo/GPUI; verified with `verify-pre-push.mjs` and `pre-push.mjs`.
+
+- TASK-150: `f105163` (2026-12-21), wired end-to-end `CollectivesApp` & `CollectivesController` in `crates/collectives-gpui/src/app.rs` & `main.rs`, relocated embedded brand/Seti assets into `crates/collectives-gpui/assets/`, and added 7 cross-subsystem E2E workflow tests (`crates/collectives-gpui/tests/e2e_workflows.rs`); Windows `rustc 1.99.0` 270/270 workspace tests (`109` GPUI + `161` backend), `cargo fmt`, `cargo clippy -D warnings`, `cargo build`, and 2500ms native Windows binary smoke launch passed.
 
 - TASK-151 (Step 1 & Wave 2 cleanup checkpoint): `2509cf5` (2026-12-21), purged ~23.0 GiB of obsolete build/screenshot artifacts and deleted 374 tracked legacy WebView/Playwright/Vitest/Vite/SolidJS/CodeMirror files (47,178 lines) superseded by completed Wave 2 GPUI tasks (`TASK-146`..`TASK-149`).
 
