@@ -173,60 +173,16 @@
 | TASK-149 | [Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window](tasks/archive/TASK-149.md) | Done | 2026-12-21 |
 | TASK-150 | [Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests](tasks/archive/TASK-150.md) | Done | 2026-12-21 |
 | TASK-151 | [Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks](tasks/archive/TASK-151.md) | Done | 2026-12-21 |
-| TASK-152 | Investigate and fix GPUI startup skeleton, hit-testing, and Windows stack overflow with real APPDATA | Paused | 2026-12-21 |
-| TASK-153 | Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents | Not Started | 2026-12-21 |
-| TASK-154 | Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec | Not Started | 2026-12-21 |
+| TASK-152 | [Investigate and fix GPUI startup skeleton, hit-testing, and Windows stack overflow with real APPDATA](tasks/archive/TASK-152.md) | Done | 2026-12-21 |
+| TASK-153 | Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents | On-Going | 2026-12-21 |
+| TASK-154 | Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec | On-Going | 2026-12-21 |
 | TASK-155 | Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog | Not Started | 2026-12-21 |
 
 ## Active
 
-## TASK-152 — Investigate and fix GPUI startup skeleton, hit-testing, and Windows stack overflow with real APPDATA
-
-**State:** Paused
-**Current Step:** Step 1 — Read `docs/gpui-known-issues.md`, capture exact stack trace on a sanitized temp copy of real `%APPDATA%`, and fix stack overflow + skeleton/collection startup
-
-### Description
-When launching `collectives-gpui` against real user `%APPDATA%\com.collection.note`, the window displays an unresponsive skeleton UI and crashes with `thread 'main' has overflowed its stack`. In addition, when migrating from the old WebView frontend, `ui-state/ui-state.json` starts with `lastActiveCollectionId: null` even when `metadata-v1.sqlite` already contains user collections (`heheh`, `Gear`). **Assigned tier:** `Gemini Neon (High)`.
-
-### Scope
-- `docs/gpui-known-issues.md`
-- `crates/collectives-gpui/build.rs` (or `.cargo/config.toml` if Windows MSVC 8 MB main-thread stack is needed alongside frame/recursion fixes)
-- `crates/collectives-gpui/src/app.rs`
-- `crates/collectives-gpui/src/state/app_state.rs`
-- `crates/collectives-gpui/src/shell/app_shell.rs`
-- `crates/collectives-gpui/src/editor/view.rs`
-
-### Related
-- `docs/gpui-known-issues.md`, `docs/gpui-frontend-spec.md`, `TASK-150`, `decisions.md → DEC-026`
-
-### Requirements
-- [ ] Read `docs/gpui-known-issues.md` first and isolate the exact root cause(s) of `thread 'main' has overflowed its stack` and the unresponsive skeleton UI on real `%APPDATA%` data
-- [ ] Eliminate any recursive render/notify/event loop or oversized debug stack frames, ensure Windows MSVC main-thread stack parity with Linux (8 MB `/STACK:8388608` if needed), and auto-select an existing collection on startup when `lastActiveCollectionId` is `None` and `collections` is non-empty
-- [ ] Verify launching `collectives-gpui` cleanly and interactively against both empty `%APPDATA%` and a sanitized temporary copy of real `%APPDATA%\com.collection.note` (removing stale `.collections/.collectives-transactions/` in the temp copy; never mutating real `%APPDATA%`)
-
-### Steps
-- [ ] Step 1 — Read `docs/gpui-known-issues.md` and capture exact backtrace / root cause on a sanitized temp copy of real `%APPDATA%` (note: strip `.collections/.collectives-transactions/` in the temp copy so `import_transaction::recover` does not reject relocated temp paths; recall `94255575-2195-48ab-8463-b41fcf230e86` already started inspecting this) → verify: exact overflowing call chain & unclickable-UI cause identified
-- [ ] Step 2 — Fix stack overflow, startup collection fallback, and hit-testing/skeleton transition + add regression tests → verify: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass
-- [ ] Step 3 — Run dual live binary smoke verification (empty `%APPDATA%` + sanitized real-copy `%APPDATA%` opening real collections/showcase notes) and update `docs/gpui-known-issues.md` → verify: window renders real workspace interactively and stays alive without crash
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `6c659e0`
-- Uncommitted files: none (committed in handoff commit)
-- Next action: Handed off to conversation `5840c3f9-c8ac-4cf9-a488-195576650493` (*Phân Công Task Subagent Neon Và Helium*). Revive existing `Gemini Neon (High)` subagent `94255575-2195-48ab-8463-b41fcf230e86` (or spawn `Gemini Neon (High)`), have it read `docs/gpui-known-issues.md` (especially Section 3.2 on stripping `.collections/.collectives-transactions/` in the temp `%APPDATA%` copy and Section 3.1/4 on `lastActiveCollectionId: null` + Windows 1 MB debug stack), complete Steps 1–3, and commit `TASK-152`.
-- Blockers: none
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-21 — Created after user reported skeleton-only UI and crash; quick repro confirmed `thread 'main' has overflowed its stack` on real `%APPDATA%` vs no crash on empty `%APPDATA%`. Details recorded in `docs/gpui-known-issues.md`.
-- 2026-12-21 — Started `TASK-152` in `5840c3f9-c8ac-4cf9-a488-195576650493` via Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86` (interrupted by server restart after discovering 2 real collections in `metadata-v1.sqlite`, `lastActiveCollectionId: null` in `ui-state.json`, and `.collectives-transactions` path check).
-- 2026-12-21 — Updated handoff diagnostics in `docs/gpui-known-issues.md` and paused cleanly for full GPUI completion handoff (`TASK-152`..`TASK-155`) to conversation `5840c3f9-c8ac-4cf9-a488-195576650493`.
-
 ## TASK-153 — Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents
 
-**State:** Not Started
+**State:** On-Going
 **Current Step:** Step 1 — Audit interactive hit-testing and real-time rendering on `docs/samples/orbital-mission-showcase.md` and `docs/samples/orbital-mission-dashboard.html`
 
 ### Description
@@ -253,20 +209,21 @@ After `TASK-152` resolves the startup crash/skeleton issue, perform deep end-to-
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `6c659e0`
+- Base commit: `3f66fda`
 - Uncommitted files: none
-- Next action: Execute immediately after `TASK-152` completes, reusing the `TASK-152` `Gemini Neon (High)` subagent (in parallel with `TASK-154` on `Gemini Helium (High)` if touching disjoint modules, or staged so `shell/`/`editor/` vs `dialogs/`/`theme/`/`quick_notes/` do not collide).
-- Blockers: Depends on `TASK-152`.
+- Next action: Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86` auditing and polishing `src/editor/`, `src/shell/`, `src/sidebar/`, `src/app.rs` in parallel with `TASK-154`.
+- Blockers: none
 
 ### Verification
 Not verified.
 
 ### Log
 - 2026-12-21 — Created as part of GPUI frontend migration handoff to conversation `5840c3f9-c8ac-4cf9-a488-195576650493`.
+- 2026-12-21 — Started (`On-Going`) after `TASK-152` committed (`3f66fda`), reusing Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86`.
 
 ## TASK-154 — Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec
 
-**State:** Not Started
+**State:** On-Going
 **Current Step:** Step 1 — Spec-driven verification of `ModalLayerView`, all 8 dialogs, `SettingsView`/`TemplateManagerView`, and `QuickNotesCompanionView`
 
 ### Description
@@ -291,16 +248,17 @@ Perform deterministic, spec-driven verification and polish of all secondary surf
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `6c659e0`
+- Base commit: `3f66fda`
 - Uncommitted files: none
-- Next action: Run via `Gemini Helium (High)` subagent in parallel with `TASK-153` (keeping strict file boundary ownership in `src/dialogs/`, `src/theme/`, `src/quick_notes/`) after `TASK-152` is committed.
-- Blockers: Depends on `TASK-152`.
+- Next action: Helium High subagent auditing and verifying `src/dialogs/`, `src/theme/`, `src/quick_notes/` against `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md` in parallel with `TASK-153`.
+- Blockers: none
 
 ### Verification
 Not verified.
 
 ### Log
 - 2026-12-21 — Created as part of GPUI frontend migration handoff to conversation `5840c3f9-c8ac-4cf9-a488-195576650493`.
+- 2026-12-21 — Started (`On-Going`) after `TASK-152` committed (`3f66fda`) via Helium High subagent in parallel with `TASK-153`.
 
 ## TASK-155 — Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog
 
@@ -348,6 +306,8 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-152: `3f66fda` (2026-12-21), resolved real-APPDATA Windows main-thread stack overflow (`build.rs` `/STACK:8388608` 8 MiB on Windows MSVC + `#[inline(never)]` render splits, `DEC-027`), startup fallback collection selection when `lastActiveCollectionId` is `None` + guaranteed shell release, GPUI double-lease click panics via `Window::defer`, CollectionPicker click-swallowing, and CRLF code-fence parsing; Windows `rustc 1.99.0` 271/271 workspace tests, fmt/clippy, PE stack reserve check, and 4 live binary smoke launches passed.
 
 - TASK-151 (Step 2 final WebView/Node cleanup & Cargo hooks/release scripts): `c1bbd85` (2026-12-21), deleted remaining `src/`, `public/`, `test-fixtures/`, `dist/`, `node_modules/`, `package-lock.json`, `scripts/feature42/`, and `scripts/ipc/`, reduced `package.json` to zero npm dependencies, and migrated `scripts/git/pre-push.mjs`, `scripts/git/verify-pre-push.mjs`, and `scripts/build-release.mjs` to pure Cargo/GPUI; verified with `verify-pre-push.mjs` and `pre-push.mjs`.
 
