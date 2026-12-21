@@ -174,91 +174,104 @@
 | TASK-150 | [Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests](tasks/archive/TASK-150.md) | Done | 2026-12-21 |
 | TASK-151 | [Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks](tasks/archive/TASK-151.md) | Done | 2026-12-21 |
 | TASK-152 | [Investigate and fix GPUI startup skeleton, hit-testing, and Windows stack overflow with real APPDATA](tasks/archive/TASK-152.md) | Done | 2026-12-21 |
-| TASK-153 | Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents | On-Going | 2026-12-21 |
-| TASK-154 | Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec | On-Going | 2026-12-21 |
+| TASK-153 | [Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents](tasks/archive/TASK-153.md) | Done | 2026-12-21 |
+| TASK-154 | [Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec](tasks/archive/TASK-154.md) | Done | 2026-12-21 |
 | TASK-155 | Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog | Not Started | 2026-12-21 |
+| TASK-156 | Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations | On-Going | 2026-12-21 |
+| TASK-157 | Fix Quick Notes missing buttons/seamless editor, right-anchored Settings drawer with z-order guard, and redesigned Settings UX | On-Going | 2026-12-21 |
 
 ## Active
 
-## TASK-153 — Verify and polish interactive live-render Write mode, tables, charts, HTML preview, and shell navigation on real documents
+## TASK-156 — Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations
 
 **State:** On-Going
-**Current Step:** Step 1 — Audit interactive hit-testing and real-time rendering on `docs/samples/orbital-mission-showcase.md` and `docs/samples/orbital-mission-dashboard.html`
+**Current Step:** Step 1 — Profile and fix scroll/typing FPS lag, Obsidian-style Write Live Preview, rich themed GFM tables, code gutter color, and dynamic hover-reveal + animated left/right sidebars
 
 ### Description
-After `TASK-152` resolves the startup crash/skeleton issue, perform deep end-to-end interactive verification and polish of the core GPUI shell and real-time live-render editor (`TextView::markdown`, `TextView::html`, `InteractiveTableWidget`, `ChartBlockView`, `Editor`/`EditorState`, `DEC-001` inline delimiter reveal, `DEC-002` whitespace draft projection, and 94-extension syntax highlighting) on real showcase files. **Assigned tier:** `Gemini Neon (High)` (depends on `TASK-152` — reuse the `TASK-152` Neon High subagent per dependency-reuse rule).
+User visual review of the live GPUI app revealed six core editor/shell UX and performance regressions: (1) GFM tables render with a black unstyled background and raw unformatted styling; (2) code-file line-number gutters have a mismatched background color; (3) scrolling and typing feel laggy/low-FPS; (4) editing in Write (`EditRender`) mode opens an ugly bordered, dark-card, monospace, fixed-height scrollable box instead of seamless Obsidian-style Live Preview (borderless, transparent canvas, body font / matching heading typography, auto-grow height with no scrollbar, granular inline editing preserving rendered styles per `DEC-001`/`DEC-002`); (5) dynamic left-edge hover-reveal sidebar does not trigger smoothly when collapsed; and (6) left and right sidebars snap abruptly without slide/width/opacity animations. **Assigned tier:** `Gemini Neon (High)`.
 
 ### Scope
-- `crates/collectives-gpui/src/editor/`
-- `crates/collectives-gpui/src/shell/`
-- `crates/collectives-gpui/src/sidebar/`
+- `Cargo.toml` (`[profile.dev.package."*"]` optimization for smooth dev FPS)
+- `crates/collectives-gpui/src/editor/table.rs`
+- `crates/collectives-gpui/src/editor/view.rs`
+- `crates/collectives-gpui/src/shell/app_shell.rs`
+- `crates/collectives-gpui/src/sidebar/sidebar_view.rs`
 - `crates/collectives-gpui/src/app.rs`
-- `crates/collectives-gpui/tests/`
+- `crates/collectives-gpui/src/theme/engine.rs` (code gutter token parity)
 
 ### Related
-- `docs/gpui-spec/02-editor-engine.md`, `docs/gpui-spec/03-shell-sidebar-navigation.md`, `TASK-147`, `TASK-148`, `TASK-152`, `decisions.md → DEC-001, DEC-002, DEC-026`
+- `docs/gpui-spec/02-editor-engine.md`, `docs/gpui-spec/03-shell-sidebar-navigation.md`, `TASK-153`, `decisions.md → DEC-018, DEC-026, DEC-027`
 
 ### Requirements
-- [ ] All shell, topbar tab, hover-reveal sidebar (`65ms`/`200ms`), `FileTree`, `CollectionPicker`, `Outline`/`Backlinks`, and floating `EditorModeSwitcher` controls respond cleanly to mouse clicks and keyboard shortcuts without hit-box occlusion
-- [ ] `docs/samples/orbital-mission-showcase.md` renders and edits smoothly in real-time `Write` (`EditRender`), `Read` (`View`), and `Source` (`EditSource`) modes (headings, lists, blockquotes, task checkboxes, code copy button, 1–4 col & 5+ col GFM tables, bar/line/area/pie/doughnut YAML charts, `/` slash commands, and WikiLinks)
-- [ ] `docs/samples/orbital-mission-dashboard.html` opens immediately in `Read` (`TextView::html`) and toggles cleanly with `Source` without offering `Write`
+- [ ] GFM tables match the active Collectives theme (header/surface/border/hover, no extra empty column, 1–4 col fit / 5+ col scroll) and render inline Markdown (**bold**, *italic*, ~~strikethrough~~, `` `inline code` `` pills, clickable links) inside every cell while keeping Write-mode editing and Read-mode lock
+- [ ] Code editor line-number gutter seamlessly matches the code editor background color across all themes
+- [ ] Write (`EditRender`) mode delivers true Obsidian-style seamless Live Preview: NO bordered box, NO dark card background, NO monospace font (except code blocks), and NO inner scrollbar — active editing uses borderless transparent `Editor` (`appearance(false)`), auto-grows cleanly to exact content height, matches block typography (body font/size for paragraphs & lists, heading sizes/weights for H1–H4), supports granular per-item/per-line live editing so sibling list items stay rendered, and styles inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, links) live with muted syntax markers per `DEC-001`/`DEC-002`
+- [ ] Scrolling and typing run smoothly at high FPS (eliminate idle/redundant `cx.notify()` and per-frame rebuilds, and optimize third-party dev dependencies in `Cargo.toml`)
+- [ ] Dynamic hover-reveal sidebar (`14px` left edge, `65ms` open / `200ms` close, Pin button, Escape) works reliably when collapsed
+- [ ] Left sidebar (docked toggle + hover-reveal) and right Outline/Backlinks sidebar animate smoothly (~180–220ms ease-out) on open/close
 
 ### Steps
-- [ ] Step 1 — Audit and test interactive hit-testing, layout bounds, scrolling, and live block activation across `shell/`, `sidebar/`, and `editor/` using the showcase Markdown & HTML documents → verify: any layout, hit-box, or live-render bugs fixed and covered by tests
-- [ ] Step 2 — Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and live binary verification → verify: all checks pass with zero warnings
+- [ ] Step 1 — Fix performance/FPS bottlenecks (`Cargo.toml` dep opt-level, poll timer & editor render caching, seamless active-block sizing) and unify code gutter color → verify: zero idle repaints and matching gutter color
+- [ ] Step 2 — Rebuild GFM table presentation with theme colors, exact column count, and rich inline Markdown cell rendering → verify: unit tests + visual check on showcase/multi-column tables
+- [ ] Step 3 — Fix dynamic hover-reveal sidebar and add smooth open/close animations for left and right sidebars → verify: `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace`, and live binary verification
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `3f66fda`
+- Base commit: `ae0f375`
 - Uncommitted files: none
-- Next action: Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86` auditing and polishing `src/editor/`, `src/shell/`, `src/sidebar/`, `src/app.rs` in parallel with `TASK-154`.
+- Next action: Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86` executing TASK-156 in parallel with TASK-157.
 - Blockers: none
 
 ### Verification
 Not verified.
 
 ### Log
-- 2026-12-21 — Created as part of GPUI frontend migration handoff to conversation `5840c3f9-c8ac-4cf9-a488-195576650493`.
-- 2026-12-21 — Started (`On-Going`) after `TASK-152` committed (`3f66fda`), reusing Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86`.
+- 2026-12-21 — Created from user live-app review and 5 screenshots.
+- 2026-12-21 — Expanded Write-mode requirement from user's follow-up screenshot: replace bordered monospace scrollable box with true Obsidian-style seamless Live Preview (borderless transparent auto-grow editor, matching body/heading typography, granular per-item editing, and live inline Markdown styling).
+- 2026-12-21 — Started (`On-Going`) after `TASK-153`/`TASK-154` committed, reusing Neon High subagent `94255575-2195-48ab-8463-b41fcf230e86`.
 
-## TASK-154 — Audit and verify all 8 GPUI modal dialogs, 21 themes/Settings/Templates, and QuickNotes companion window against spec
+## TASK-157 — Fix Quick Notes missing buttons/seamless editor, right-anchored Settings drawer with z-order guard, and redesigned Settings UX
 
 **State:** On-Going
-**Current Step:** Step 1 — Spec-driven verification of `ModalLayerView`, all 8 dialogs, `SettingsView`/`TemplateManagerView`, and `QuickNotesCompanionView`
+**Current Step:** Step 1 — Fix Quick Notes missing buttons & seamless canvas, anchor Settings as an animated right-side drawer blocking underlying hover tooltips, and redesign Settings UX
 
 ### Description
-Perform deterministic, spec-driven verification and polish of all secondary surfaces against `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`: `ModalLayerView` backdrop/Escape/focus guards, `QuickOpenDialog` (`Ctrl+P`), `ContentSearchDialog` (`Ctrl+Shift+F`), `ChartEditorDialog` (Visual + YAML live preview), `NoteLinkCandidatesDialog`, `RecoveryDialog`, `ZipConflictDialog`, `MoveEntryDialog`, `MoveRelinkPromptDialog`, `SettingsView` (21 built-in themes + WCAG contrast + custom font/theme JSON + `tab_width` slider + revision-CAS `TemplateManagerView`), and singleton `QuickNotesCompanionView` window. **Assigned tier:** `Gemini Helium (High)` (clear spec & deterministic checklist; can run in parallel with `TASK-153` once `TASK-152` is committed, owning `src/dialogs/`, `src/theme/`, `src/quick_notes/`).
+User visual review of the live GPUI app revealed two secondary-surface UX defects: (1) the Quick Notes companion window is missing its top-right Library/Close buttons and bottom-left Delete button, and renders an ugly line-numbered bordered small editor box instead of a seamless full-height canvas; (2) Settings opens in the wrong position (floating awkwardly off-center over the editor with underlying chart hover tooltips bleeding on top of it and the `Templates` tab obscured) and needs a cleaner, better-organized UX. **Assigned tier:** `Gemini Helium (High)` (with `app.rs` wiring applied cleanly in coordination with `TASK-156`).
 
 ### Scope
-- `crates/collectives-gpui/src/dialogs/`
-- `crates/collectives-gpui/src/theme/`
-- `crates/collectives-gpui/src/quick_notes/`
-- `crates/collectives-gpui/tests/`
+- `crates/collectives-gpui/src/quick_notes/companion.rs`
+- `crates/collectives-gpui/src/theme/settings_view.rs`
+- `crates/collectives-gpui/src/dialogs/modal_layer.rs`
+- `crates/collectives-gpui/src/assets.rs` (if missing Lucide/IconName SVGs cause invisible buttons)
+- `crates/collectives-gpui/src/app.rs` (modal/Settings drawer placement & `TASK-154` wiring fixes)
 
 ### Related
-- `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`, `TASK-149`, `TASK-152`, `decisions.md → DEC-021, DEC-022, DEC-025, DEC-026`
+- `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`, `TASK-132`, `TASK-154`, `decisions.md → DEC-021, DEC-025, DEC-027`
 
 ### Requirements
-- [ ] All 8 modal dialogs and `SimpleDialogView` open, focus inputs, handle keyboard (`Enter` / `Escape` / arrow navigation) and backdrop pointer guards per `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`
-- [ ] `SettingsView` (`Appearance`, `Behavior`, `Templates` — no `Shortcuts`) applies all 21 themes, typography steppers, `tab_width` (100–280 px), and revision-CAS template CRUD live
-- [ ] `QuickNotesCompanionView` opens/focuses as an independent native GPUI window with 200ms debounced WAL/CAS save, inline title edit, library overlay, pin toggle, and safe-close flush barrier
+- [ ] Quick Notes displays all spec controls clearly (`+` New, drag bar, Library toggle, Close `×` in header; Delete trash, save status, `Always on top` in footer) and uses a seamless full-height editor without line numbers or boxed borders
+- [ ] Settings opens as a right-anchored slide-in drawer below the 40px topbar with smooth animation and a backdrop that completely prevents underlying chart/editor hover tooltips from bleeding through
+- [ ] Settings UI is redesigned for clear, uncluttered UX: all 3 tabs (`Appearance`, `Behavior`, `Templates`) clearly visible, well-spaced grouped cards, human-readable theme preview, clean action layout, and live Apply syncing theme/fonts immediately
+- [ ] Remaining `TASK-154` `app.rs` wiring fixes (live Settings `Apply`, dialog widths `680`/`820`, `ContentSearch` `folder-ref-file` routing, `MoveEntryDialog` title, `Compare versions` dialog) are applied and verified
 
 ### Steps
-- [ ] Step 1 — Audit `src/dialogs/`, `src/theme/`, and `src/quick_notes/` against `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`, fixing any UI interaction/focus/callback discrepancies and adding tests → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+- [ ] Step 1 — Audit and fix icon rendering + Quick Notes header/footer buttons and seamless full-height editor → verify: all buttons visible and functional
+- [ ] Step 2 — Add right-anchored animated drawer mode to `ModalLayerView` with full pointer/hover occlusion, redesign `SettingsView` UX, and wire `app.rs` fixes → verify: `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace`, and live binary verification
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `3f66fda`
+- Base commit: `ae0f375`
 - Uncommitted files: none
-- Next action: Helium High subagent auditing and verifying `src/dialogs/`, `src/theme/`, `src/quick_notes/` against `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md` in parallel with `TASK-153`.
+- Next action: Helium High subagent `62158b63-f7f3-4dfb-a66b-11f6baca14f8` executing TASK-157 in parallel with TASK-156.
 - Blockers: none
 
 ### Verification
 Not verified.
 
 ### Log
-- 2026-12-21 — Created as part of GPUI frontend migration handoff to conversation `5840c3f9-c8ac-4cf9-a488-195576650493`.
-- 2026-12-21 — Started (`On-Going`) after `TASK-152` committed (`3f66fda`) via Helium High subagent in parallel with `TASK-153`.
+- 2026-12-21 — Created from user live-app review and 5 screenshots.
+- 2026-12-21 — Started (`On-Going`) after `TASK-153`/`TASK-154` committed, reusing Helium High subagent `62158b63-f7f3-4dfb-a66b-11f6baca14f8`.
+- 2026-12-21 — Expanded Write-mode requirement from user's follow-up screenshot: replace bordered monospace scrollable box with true Obsidian-style seamless Live Preview (borderless transparent auto-grow editor, matching body/heading typography, granular per-item editing, and live inline Markdown styling).
 
 ## TASK-155 — Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog
 
@@ -306,6 +319,10 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-154: `ae0f375` (2026-12-21), audited and hardened `ModalLayerView`, all 8 modal dialogs, `SettingsView`/`TemplateManagerView`, and `QuickNotesCompanionView` against `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md` (`capture_any_mouse_down`, Escape stops, focus handles, `Window::defer`, `merge_bulk_zip_resolution`, QuickNotes `Conflict`/`Missing` preservation & `on_window_should_close` safe-close barrier) + 7 new spec-compliance tests (`tests/dialogs_theme_quicknotes.rs`); Windows `rustc 1.99.0` 283/283 workspace tests + fmt/clippy passed.
+
+- TASK-153: `8445fdf` (2026-12-21), verified and polished interactive Write/Read/Source editing, task checkbox WikiLink offset mapping, hyphenated block IDs, CRLF table ghost-column fix & inline Markdown cell rendering, multi-series Bar/Line charts & legends, standalone HTML light style/tag stripping, hover-reveal z-order/tall viewport, focus-isolated tree keyboard nav, and live inline group `InputState` + 5 new showcase tests (`tests/editor_shell_interactive.rs`); Windows `rustc 1.99.0` 283/283 workspace tests + fmt/clippy + live Win32 smoke launches passed.
 
 - TASK-152: `3f66fda` (2026-12-21), resolved real-APPDATA Windows main-thread stack overflow (`build.rs` `/STACK:8388608` 8 MiB on Windows MSVC + `#[inline(never)]` render splits, `DEC-027`), startup fallback collection selection when `lastActiveCollectionId` is `None` + guaranteed shell release, GPUI double-lease click panics via `Window::defer`, CollectionPicker click-swallowing, and CRLF code-fence parsing; Windows `rustc 1.99.0` 271/271 workspace tests, fmt/clippy, PE stack reserve check, and 4 live binary smoke launches passed.
 
