@@ -2,13 +2,13 @@ use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
 /// Embedded Collectives SVG brand logo.
-pub const LOGO_SVG: &[u8] = include_bytes!("../../../src/assets/logo.svg");
+pub const LOGO_SVG: &[u8] = include_bytes!("../assets/logo.svg");
 
 /// Embedded VS Code Seti file-type icon metadata JSON.
-pub const VSCODE_SETI_JSON: &str = include_str!("../../../src/assets/file-types/vscode-seti.json");
+pub const VSCODE_SETI_JSON: &str = include_str!("../assets/file-types/vscode-seti.json");
 
 /// Embedded Seti WOFF icon font bytes.
-pub const SETI_WOFF: &[u8] = include_bytes!("../../../src/assets/file-types/seti.woff");
+pub const SETI_WOFF: &[u8] = include_bytes!("../assets/file-types/seti.woff");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("brand/logo.svg", LOGO_SVG),

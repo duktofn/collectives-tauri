@@ -190,6 +190,10 @@ impl TabStripState {
             list.clear();
         }
     }
+
+    pub fn replace_all(&mut self, tabs_by_collection: HashMap<String, Vec<TabItem>>) {
+        self.tabs_by_collection = tabs_by_collection;
+    }
 }
 
 /// View inputs for rendering the unified 40px topbar.

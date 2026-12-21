@@ -3,8 +3,8 @@
 
 use crate::actions::{
     CloseActiveTab, ContentSearch, FormatDocument, NavigateBack, NavigateForward, NewNote,
-    OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, ToggleReferencePanel,
-    ToggleSidebar,
+    OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, SaveDocument,
+    ToggleReferencePanel, ToggleSidebar,
 };
 use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
 use crate::shell::window_frame::{
@@ -28,7 +28,7 @@ use crate::sidebar::file_tree::{
 use crate::sidebar::sidebar_view::{
     SidebarActionError, SidebarRenderProps, clamp_sidebar_width, render_sidebar,
 };
-use crate::state::BackendRuntime;
+use crate::state::{AppStore, BackendRuntime};
 use crate::types::{
     BacklinkItem, DocumentFileKind, EditorMode, NoticeBanner, NoticeSeverity, OutlineHeading,
     SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
@@ -629,13 +629,33 @@ pub struct ShellCallbacks {
     pub on_import_zip: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_export_zip: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
     pub on_delete_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_rename_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
     pub on_relink_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_switch_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
     pub on_open_file_path: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_close_tab: Option<Rc<dyn Fn(TabItem, &mut Window, &mut gpui_kit::App)>>,
+    pub on_navigate_back: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_navigate_forward: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_save_document: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_request_close_window: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_refresh_render: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_format_document: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_jump_heading: Option<Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>>,
+    pub on_open_backlink: Option<Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>>,
     pub on_review_recovery: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_review_move_prompt: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_add_files: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_add_folder: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_move_entry: Option<Rc<dyn Fn(String, String, bool, &mut Window, &mut gpui_kit::App)>>,
+    pub on_remove_entry: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_delete_group: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_relink_entry: Option<Rc<dyn Fn(String, bool, &mut Window, &mut gpui_kit::App)>>,
+    pub on_toggle_folder_ref: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_retry_folder_ref_child:
+        Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_collections_mutated: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_toggle_sidebar: Option<Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>>,
+    pub on_dismiss_notice: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub render_editor_slot: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App) -> AnyElement>>,
 }
 
@@ -772,6 +792,73 @@ impl CollectivesShellView {
 
     pub fn set_callbacks(&mut self, callbacks: ShellCallbacks) {
         self.callbacks = callbacks;
+    }
+
+    /// Synchronize every shell display field cleanly from the authoritative `AppStore`.
+    pub fn sync_from_store(
+        &mut self,
+        store: &AppStore,
+        tokens: ThemeTokens,
+        cx: &mut Context<Self>,
+    ) {
+        self.collections = store.collections.collections.clone();
+        self.active_collection_id = store.collections.active_collection_id.clone();
+        self.selected_entry_id = store.selected_entry_id.clone();
+        self.open_file_path = store.document.open_file_path.clone();
+        self.open_file_kind = store.document.file_kind;
+        self.editor_mode = store.document.mode;
+        self.active_save_status = store.document.save_status();
+        self.active_read_only = store.document.is_read_only;
+        self.tabs.replace_all(store.navigation.tabs.export_tabs());
+        self.broken_ids = store
+            .collections
+            .broken_entries
+            .iter()
+            .map(|b| b.id.clone())
+            .collect();
+        self.recovery_draft_count = store.pending_recovery_drafts.len();
+        self.show_move_reminder = store.collections.move_prompt.is_some();
+        self.outline_headings = store.navigation.active_outline.clone();
+        self.backlinks = filter_backlinks(
+            store.navigation.active_backlinks.clone(),
+            self.open_file_path.as_deref(),
+        );
+        self.startup_progress = store.startup.progress.clone();
+        self.theme_tokens = tokens;
+        let hover_enabled = store.settings.sidebar_hover_reveal.unwrap_or(true);
+        self.hover_reveal
+            .sync_collapsed(!self.sidebar_open, hover_enabled);
+        self.notice = store.notice.clone();
+
+        for (node_id, expanded) in &store.expanded_nodes {
+            if *expanded {
+                self.expanded_ids.insert(node_id.clone());
+            } else {
+                self.expanded_ids.remove(node_id);
+            }
+        }
+        if let Some(active) = self.active_collection().cloned() {
+            fn sync_fr(
+                entries: &[Entry],
+                store: &AppStore,
+                out: &mut HashMap<String, Vec<FsEntry>>,
+            ) {
+                for entry in entries {
+                    match entry {
+                        Entry::FolderRef { path, .. } => {
+                            let children = store.collections.cached_folder_ref_children(path);
+                            if !children.is_empty() {
+                                out.insert(path.clone(), children.to_vec());
+                            }
+                        }
+                        Entry::Group { children, .. } => sync_fr(children, store, out),
+                        Entry::File { .. } => {}
+                    }
+                }
+            }
+            sync_fr(&active.entries, store, &mut self.folder_ref_children);
+        }
+        cx.notify();
     }
 
     pub fn reload_collections(&mut self, cx: &mut Context<Self>) {
@@ -1131,6 +1218,10 @@ impl CollectivesShellView {
     }
 
     fn close_tab(&mut self, tab: TabItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.callbacks.on_close_tab.clone() {
+            cb(tab, window, cx);
+            return;
+        }
         let Some(col_id) = self.active_collection_id.clone() else {
             return;
         };
@@ -1460,19 +1551,20 @@ impl CollectivesShellView {
                     let _ = v.update(cx, |this, cx| {
                         let path = this.find_entry_path_by_id(&entry_id);
                         this.hover_reveal.sidebar_keyboard_nav = false;
-                        this.set_active_document(
-                            Some(entry_id.clone()),
-                            path.clone(),
-                            this.editor_mode,
-                            SaveStatusKind::Saved,
-                            false,
-                            None,
-                            cx,
-                        );
                         if let (Some(p), Some(cb)) =
-                            (path, this.callbacks.on_open_file_path.clone())
+                            (path.clone(), this.callbacks.on_open_file_path.clone())
                         {
                             cb(entry_id, p, win, cx);
+                        } else {
+                            this.set_active_document(
+                                Some(entry_id),
+                                path,
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
                         }
                     });
                 })
@@ -1482,31 +1574,36 @@ impl CollectivesShellView {
                 Rc::new(move |_fr_id, _root, path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         this.hover_reveal.sidebar_keyboard_nav = false;
-                        this.set_active_document(
-                            Some(path.clone()),
-                            Some(path.clone()),
-                            this.editor_mode,
-                            SaveStatusKind::Saved,
-                            false,
-                            None,
-                            cx,
-                        );
                         if let Some(cb) = this.callbacks.on_open_file_path.clone() {
                             cb(path.clone(), path, win, cx);
+                        } else {
+                            this.set_active_document(
+                                Some(path.clone()),
+                                Some(path),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
                         }
                     });
                 })
             },
             on_retry_folder_ref_child: {
                 let v = make_view();
-                Rc::new(move |_fr_id, path, _win, cx| {
+                Rc::new(move |fr_id, path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.set_folder_ref_readiness(
-                            path,
-                            FolderRefChildReadiness::Checking,
-                            None,
-                            cx,
-                        );
+                        if let Some(cb) = this.callbacks.on_retry_folder_ref_child.clone() {
+                            cb(fr_id, path, win, cx);
+                        } else {
+                            this.set_folder_ref_readiness(
+                                path,
+                                FolderRefChildReadiness::Checking,
+                                None,
+                                cx,
+                            );
+                        }
                     });
                 })
             },
@@ -1526,9 +1623,13 @@ impl CollectivesShellView {
             },
             on_toggle_folder_ref: {
                 let v = make_view();
-                Rc::new(move |entry_id, path, _win, cx| {
+                Rc::new(move |entry_id, path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.toggle_folder_ref(entry_id, path, cx);
+                        if let Some(cb) = this.callbacks.on_toggle_folder_ref.clone() {
+                            cb(entry_id, path, win, cx);
+                        } else {
+                            this.toggle_folder_ref(entry_id, path, cx);
+                        }
                     });
                 })
             },
@@ -1545,8 +1646,12 @@ impl CollectivesShellView {
             }),
             on_relink_entry: {
                 let v = make_view();
-                Rc::new(move |entry_id, is_dir, _win, cx| {
+                Rc::new(move |entry_id, is_dir, win, cx| {
                     let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_relink_entry.clone() {
+                            cb(entry_id, is_dir, win, cx);
+                            return;
+                        }
                         let picked = if is_dir {
                             rfd::FileDialog::new()
                                 .set_title("Relink Folder")
@@ -1587,9 +1692,11 @@ impl CollectivesShellView {
             },
             on_move_entry: {
                 let v = make_view();
-                Rc::new(move |entry_id, _label, _is_group, _path, _win, cx| {
+                Rc::new(move |entry_id, label, is_group, _path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        if let Some(col_id) = this.active_collection_id.clone() {
+                        if let Some(cb) = this.callbacks.on_move_entry.clone() {
+                            cb(entry_id, label, is_group, win, cx);
+                        } else if let Some(col_id) = this.active_collection_id.clone() {
                             let _ = services::move_entry(
                                 &this.runtime.services,
                                 col_id,
@@ -1604,9 +1711,11 @@ impl CollectivesShellView {
             },
             on_remove_entry: {
                 let v = make_view();
-                Rc::new(move |entry_id, _win, cx| {
+                Rc::new(move |entry_id, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        if let Some(col_id) = this.active_collection_id.clone() {
+                        if let Some(cb) = this.callbacks.on_remove_entry.clone() {
+                            cb(entry_id, win, cx);
+                        } else if let Some(col_id) = this.active_collection_id.clone() {
                             let _ = services::remove_entry(
                                 &this.runtime.services,
                                 col_id,
@@ -1653,9 +1762,11 @@ impl CollectivesShellView {
             },
             on_delete_group: {
                 let v = make_view();
-                Rc::new(move |entry_id, _name, _win, cx| {
+                Rc::new(move |entry_id, name, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        if let Some(col_id) = this.active_collection_id.clone() {
+                        if let Some(cb) = this.callbacks.on_delete_group.clone() {
+                            cb(entry_id, name, win, cx);
+                        } else if let Some(col_id) = this.active_collection_id.clone() {
                             let _ = services::delete_group_and_promote(
                                 &this.runtime.services,
                                 col_id,
@@ -1685,7 +1796,7 @@ impl CollectivesShellView {
             },
             on_inline_input_commit: {
                 let v = make_view();
-                Rc::new(move |_ev, _win, cx| {
+                Rc::new(move |_ev, win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         let Some(edit) = this.inline_edit.take() else {
                             return;
@@ -1694,6 +1805,7 @@ impl CollectivesShellView {
                         let Some(col_id) = this.active_collection_id.clone() else {
                             return;
                         };
+                        let mut mutated = false;
                         match edit {
                             InlineTreeEdit::CreateRootGroup { draft, .. } => {
                                 let name = draft.trim().to_string();
@@ -1704,7 +1816,7 @@ impl CollectivesShellView {
                                         name,
                                         Vec::new(),
                                     );
-                                    this.reload_collections(cx);
+                                    mutated = true;
                                 }
                             }
                             InlineTreeEdit::CreateSubGroup {
@@ -1722,7 +1834,7 @@ impl CollectivesShellView {
                                         parent_path,
                                     );
                                     this.expanded_ids.insert(parent_id);
-                                    this.reload_collections(cx);
+                                    mutated = true;
                                 }
                             }
                             InlineTreeEdit::RenameGroup {
@@ -1736,8 +1848,14 @@ impl CollectivesShellView {
                                         entry_id,
                                         name,
                                     );
-                                    this.reload_collections(cx);
+                                    mutated = true;
                                 }
+                            }
+                        }
+                        if mutated {
+                            this.reload_collections(cx);
+                            if let Some(cb) = this.callbacks.on_collections_mutated.clone() {
+                                cb(win, cx);
                             }
                         }
                         cx.notify();
@@ -1819,8 +1937,13 @@ impl Render for CollectivesShellView {
             viewport_width: viewport_w,
             on_toggle_sidebar: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
-                    let _ = v.update(cx, |this, cx| this.toggle_sidebar(cx));
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.toggle_sidebar(cx);
+                        if let Some(cb) = this.callbacks.on_toggle_sidebar.clone() {
+                            cb(this.sidebar_open, win, cx);
+                        }
+                    });
                 })
             },
             on_refresh_render: {
@@ -1836,17 +1959,18 @@ impl Render for CollectivesShellView {
                 Rc::new(move |tab: TabItem, win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         if !is_same_tab_path(Some(&tab.path), this.open_file_path.as_deref()) {
-                            this.set_active_document(
-                                Some(tab.entry_id.clone()),
-                                Some(tab.path.clone()),
-                                this.editor_mode,
-                                SaveStatusKind::Saved,
-                                false,
-                                None,
-                                cx,
-                            );
                             if let Some(cb) = this.callbacks.on_open_file_path.clone() {
                                 cb(tab.entry_id, tab.path, win, cx);
+                            } else {
+                                this.set_active_document(
+                                    Some(tab.entry_id),
+                                    Some(tab.path),
+                                    this.editor_mode,
+                                    SaveStatusKind::Saved,
+                                    false,
+                                    None,
+                                    cx,
+                                );
                             }
                         }
                     });
@@ -1890,7 +2014,16 @@ impl Render for CollectivesShellView {
             },
             on_minimize: Rc::new(|_ev, win, _cx| win.minimize_window()),
             on_toggle_maximize: Rc::new(|_ev, win, _cx| win.zoom_window()),
-            on_close_window: Rc::new(|_ev, win, _cx| win.remove_window()),
+            on_close_window: {
+                let cb = self.callbacks.on_request_close_window.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    } else {
+                        win.remove_window();
+                    }
+                })
+            },
         });
 
         // Sidebar
@@ -1909,16 +2042,30 @@ impl Render for CollectivesShellView {
             },
             on_switch: {
                 let v = view.clone();
-                Rc::new(move |id, _win, cx| {
-                    let _ = v.update(cx, |this, cx| this.switch_collection(id, cx));
+                Rc::new(move |id, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(cb) = this.callbacks.on_switch_collection.clone() {
+                            cb(id, win, cx);
+                        } else {
+                            this.switch_collection(id, cx);
+                        }
+                    });
                 })
             },
             on_start_rename: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
+                Rc::new(move |_ev, win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         this.collection_picker_open = false;
                         this.hover_reveal.menu_open = false;
+                        if let (Some(id), Some(cb)) = (
+                            this.active_collection_id.clone(),
+                            this.callbacks.on_rename_collection.clone(),
+                        ) {
+                            cb(id, win, cx);
+                        }
                         cx.notify();
                     });
                 })
@@ -2082,14 +2229,26 @@ impl Render for CollectivesShellView {
             },
             on_add_files: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
-                    let _ = v.update(cx, |this, cx| this.handle_add_files(cx));
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_add_files.clone() {
+                            cb(win, cx);
+                        } else {
+                            this.handle_add_files(cx);
+                        }
+                    });
                 })
             },
             on_add_folder: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
-                    let _ = v.update(cx, |this, cx| this.handle_add_folder(cx));
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_add_folder.clone() {
+                            cb(win, cx);
+                        } else {
+                            this.handle_add_folder(cx);
+                        }
+                    });
                 })
             },
             on_create_group: {
@@ -2390,17 +2549,21 @@ impl Render for CollectivesShellView {
                     let v = view.clone();
                     Rc::new(move |item: BacklinkItem, win, cx| {
                         let _ = v.update(cx, |this, cx| {
-                            this.set_active_document(
-                                Some(item.entry_id.clone()),
-                                Some(item.path.clone()),
-                                this.editor_mode,
-                                SaveStatusKind::Saved,
-                                false,
-                                None,
-                                cx,
-                            );
-                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
-                                cb(item.entry_id, item.path, win, cx);
+                            if let Some(cb) = this.callbacks.on_open_backlink.clone() {
+                                cb(item, win, cx);
+                            } else {
+                                this.set_active_document(
+                                    Some(item.entry_id.clone()),
+                                    Some(item.path.clone()),
+                                    this.editor_mode,
+                                    SaveStatusKind::Saved,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                    cb(item.entry_id, item.path, win, cx);
+                                }
                             }
                         });
                     })
@@ -2450,8 +2613,11 @@ impl Render for CollectivesShellView {
             .border_color(rgb(palette.border))
             .bg(rgb(palette.bg_primary))
             .track_focus(&focus)
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _win, cx| {
+            .on_action(cx.listener(|this, _: &ToggleSidebar, win, cx| {
                 this.toggle_sidebar(cx);
+                if let Some(cb) = this.callbacks.on_toggle_sidebar.clone() {
+                    cb(this.sidebar_open, win, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleReferencePanel, _win, cx| {
                 this.toggle_reference_panel(cx);
@@ -2504,9 +2670,28 @@ impl Render for CollectivesShellView {
                     cb(win, cx);
                 }
             }))
-            .on_action(cx.listener(|_this, _: &NavigateBack, _win, _cx| {}))
-            .on_action(cx.listener(|_this, _: &NavigateForward, _win, _cx| {}))
-            .on_action(cx.listener(|_this, _: &Quit, win, _cx| win.remove_window()))
+            .on_action(cx.listener(|this, _: &NavigateBack, win, cx| {
+                if let Some(cb) = &this.callbacks.on_navigate_back {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, win, cx| {
+                if let Some(cb) = &this.callbacks.on_navigate_forward {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveDocument, win, cx| {
+                if let Some(cb) = &this.callbacks.on_save_document {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Quit, win, cx| {
+                if let Some(cb) = &this.callbacks.on_request_close_window {
+                    cb(win, cx);
+                } else {
+                    win.remove_window();
+                }
+            }))
             .on_mouse_move(cx.listener(Self::handle_pointer_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2583,9 +2768,12 @@ impl Render for CollectivesShellView {
                         div()
                             .id("app-notice-dismiss")
                             .cursor_pointer()
-                            .on_click(move |_ev, _win, cx| {
+                            .on_click(move |_ev, win, cx| {
                                 let _ = v.update(cx, |this, cx| {
                                     this.notice = None;
+                                    if let Some(cb) = this.callbacks.on_dismiss_notice.clone() {
+                                        cb(win, cx);
+                                    }
                                     cx.notify();
                                 });
                             })

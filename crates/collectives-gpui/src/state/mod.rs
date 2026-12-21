@@ -7,7 +7,7 @@ pub mod quick_notes;
 pub use app_state::{
     AppStore, ClosePreparationOutcome, OperationLease, OperationLeaseRegistry,
     STARTUP_MAX_DELAY_MS, ScheduledWave, StartupScheduler, StartupWave, WAVE1_DELAY_MS,
-    WAVE2_DELAY_MS, WAVE3_DELAY_MS, is_settings_recovery_error,
+    WAVE2_DELAY_MS, WAVE3_DELAY_MS, is_settings_recovery_error, path_to_string,
     startup_theme_snapshot_from_settings,
 };
 pub use collections::{
