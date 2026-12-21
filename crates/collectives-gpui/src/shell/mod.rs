@@ -1,28 +1,32 @@
-use crate::state::BackendRuntime;
-use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+//! Custom frameless `WindowFrame`, unified 40px topbar tabs, island `AppShell`, hover-reveal,
+//! right `Outline` / `Backlinks` panel, `WorkspaceHome`, Seti file-type icons, and UI icon catalog.
 
-/// Root GPUI workspace view (scaffolded in TASK-145; expanded in Wave 2).
-pub struct CollectivesShellView {
-    #[allow(dead_code)]
-    runtime: BackendRuntime,
-}
+#![allow(clippy::type_complexity)]
 
-impl CollectivesShellView {
-    pub fn new(runtime: BackendRuntime) -> Self {
-        Self { runtime }
-    }
-}
+pub mod app_shell;
+pub mod icons;
+pub mod window_frame;
+pub mod workspace_home;
 
-impl Render for CollectivesShellView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x18181b))
-            .text_color(rgb(0xf4f4f5))
-            .text_size(px(14.0))
-            .child("Collectives GPUI")
-    }
-}
+pub use app_shell::{
+    CollectivesShellView, HOVER_EDGE_WIDTH, HOVER_HIDE_DELAY, HOVER_REVEAL_DELAY, HoverRevealState,
+    MAX_BACKLINKS, MAX_OUTLINE_HEADINGS, REFERENCE_PANEL_WIDTH, ReferencePanelTab, ShellCallbacks,
+    extract_outline_headings, filter_backlinks, heading_slug, island_gap_for_viewport,
+    render_reference_panel,
+};
+pub use icons::{
+    FILE_TYPE_ICON_SIZE, FileTypePresentation, ShellPalette, UiIcon, brand_logo, file_extension,
+    file_type_presentation, mix_rgb, parse_hex_rgb, render_file_type_icon, ui_icon,
+};
+pub use window_frame::{
+    TAB_HEIGHT, TAB_WIDTH_DEFAULT, TAB_WIDTH_MAX, TAB_WIDTH_MIN, TITLEBAR_HEIGHT,
+    TOPBAR_ICON_BTN_SIZE, TabStripState, TopbarRenderProps, WINDOW_CONTROL_WIDTH,
+    can_format_document_path, clamp_tab_width, is_same_tab_path, normalize_tab_path, render_topbar,
+    tab_label_for_path,
+};
+pub use workspace_home::{
+    ActivityStatusState, ActivityTone, FolderRefReadinessBanner, OverviewNoteRow,
+    SelectedEntryOverview, render_activity_status_pill, render_empty_workspace,
+    render_folder_ref_readiness_notice, render_selected_entry_overview, render_startup_splash,
+    render_workspace_home,
+};

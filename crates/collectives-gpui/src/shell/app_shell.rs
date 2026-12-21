@@ -1,0 +1,2716 @@
+//! Island-layout `AppShell`, collapsed left-edge hover-reveal state machine (`65ms` open / `200ms` hide),
+//! right `Outline` & `Backlinks` reference panel, and root `CollectivesShellView`.
+
+use crate::actions::{
+    CloseActiveTab, ContentSearch, FormatDocument, NavigateBack, NavigateForward, NewNote,
+    OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, ToggleReferencePanel,
+    ToggleSidebar,
+};
+use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
+use crate::shell::window_frame::{
+    TabStripState, TopbarRenderProps, can_format_document_path, clamp_tab_width, is_same_tab_path,
+    render_topbar, tab_label_for_path,
+};
+use crate::shell::workspace_home::{
+    ActivityStatusState, ActivityTone, FolderRefReadinessBanner, OverviewNoteRow,
+    SelectedEntryOverview, render_activity_status_pill, render_empty_workspace,
+    render_folder_ref_readiness_notice, render_selected_entry_overview, render_startup_splash,
+    render_workspace_home,
+};
+use crate::sidebar::collection_picker::{
+    CollectionPickerCallbacks, derive_collection_export_target,
+};
+use crate::sidebar::file_tree::{
+    FlattenTreeParams, FlattenedTreeRow, FolderRefChildReadiness, InlineTreeEdit, TreeCallbacks,
+    TreeKeyAction, TreeRowKind, TreeTypeahead, display_file_name, display_folder_name,
+    ensure_picked_markdown_files_exist, flatten_entries, handle_tree_key,
+};
+use crate::sidebar::sidebar_view::{
+    SidebarActionError, SidebarRenderProps, clamp_sidebar_width, render_sidebar,
+};
+use crate::state::BackendRuntime;
+use crate::types::{
+    BacklinkItem, DocumentFileKind, EditorMode, NoticeBanner, NoticeSeverity, OutlineHeading,
+    SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
+};
+use gpui_kit::{
+    AnyElement, ClickEvent, Context, Decorations, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb,
+};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use tauri_app_lib::application::services;
+use tauri_app_lib::collection::model::{Collection, Entry};
+use tauri_app_lib::fs_ops::FsEntry;
+
+/// Edge sensor width (`14px`) matching `AppShell.tsx` / `AppShell.css`.
+pub const HOVER_EDGE_WIDTH: f32 = 14.0;
+/// Open debounce timer (`65ms`) matching `AppShell.tsx`.
+pub const HOVER_REVEAL_DELAY: Duration = Duration::from_millis(65);
+/// Retraction debounce timer (`200ms`) matching `AppShell.tsx`.
+pub const HOVER_HIDE_DELAY: Duration = Duration::from_millis(200);
+/// Right Outline/Backlinks island width (`260px`) matching `workspace-polish.css`.
+pub const REFERENCE_PANEL_WIDTH: f32 = 260.0;
+/// Maximum headings extracted for the Outline tab (`Editor.tsx`).
+pub const MAX_OUTLINE_HEADINGS: usize = 500;
+/// Maximum backlinks shown in the Backlinks tab (`Editor.tsx`).
+pub const MAX_BACKLINKS: usize = 100;
+
+/// Compute the island outer padding / gap (`12px`, or `8px` when viewport ≤ `900px`).
+pub fn island_gap_for_viewport(viewport_width: f32) -> f32 {
+    if viewport_width <= 900.0 { 8.0 } else { 12.0 }
+}
+
+/// Active tab inside the right-hand reference panel (`Outline` / `Backlinks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferencePanelTab {
+    #[default]
+    Outline,
+    Backlinks,
+}
+
+/// Pure state machine for collapsed left-sidebar hover-reveal & auto-retraction.
+#[derive(Debug, Clone, Default)]
+pub struct HoverRevealState {
+    pub sidebar_collapsed: bool,
+    pub hover_enabled: bool,
+    pub peeking: bool,
+    pub reveal_generation: u64,
+    pub hide_generation: u64,
+    pub last_pointer_x: f32,
+    pub last_pointer_y: f32,
+    pub menu_open: bool,
+    pub modal_open: bool,
+    pub sidebar_input_focused: bool,
+    pub sidebar_keyboard_nav: bool,
+}
+
+impl HoverRevealState {
+    pub fn new(sidebar_collapsed: bool, hover_enabled: bool) -> Self {
+        Self {
+            sidebar_collapsed,
+            hover_enabled,
+            last_pointer_x: f32::INFINITY,
+            last_pointer_y: f32::INFINITY,
+            ..Self::default()
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.sidebar_collapsed && self.hover_enabled
+    }
+
+    pub fn is_near_edge(&self, x: f32, y: f32, viewport_height: f32) -> bool {
+        (0.0..=HOVER_EDGE_WIDTH).contains(&x) && (0.0..=viewport_height).contains(&y)
+    }
+
+    pub fn is_inside_sidebar(
+        &self,
+        x: f32,
+        y: f32,
+        sidebar_right: f32,
+        sidebar_top: f32,
+        sidebar_bottom: f32,
+    ) -> bool {
+        x >= 0.0 && x <= sidebar_right + 10.0 && y >= sidebar_top - 8.0 && y <= sidebar_bottom + 8.0
+    }
+
+    pub fn is_suppressed(&self) -> bool {
+        self.menu_open || self.modal_open || self.sidebar_input_focused || self.sidebar_keyboard_nav
+    }
+
+    /// Process a pointer move; returns `Some(true)` to schedule reveal (`65ms`),
+    /// `Some(false)` to schedule hide (`200ms`), or `None` for no timer change.
+    pub fn on_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        viewport_height: f32,
+        sidebar_right: f32,
+        sidebar_top: f32,
+        sidebar_bottom: f32,
+    ) -> Option<bool> {
+        self.last_pointer_x = x;
+        self.last_pointer_y = y;
+        if !self.enabled() {
+            return None;
+        }
+        if self.is_near_edge(x, y, viewport_height) {
+            self.hide_generation = self.hide_generation.wrapping_add(1);
+            if !self.peeking {
+                self.reveal_generation = self.reveal_generation.wrapping_add(1);
+                return Some(true);
+            }
+            None
+        } else {
+            self.reveal_generation = self.reveal_generation.wrapping_add(1);
+            if self.peeking {
+                if self.is_inside_sidebar(x, y, sidebar_right, sidebar_top, sidebar_bottom) {
+                    self.hide_generation = self.hide_generation.wrapping_add(1);
+                    None
+                } else {
+                    self.hide_generation = self.hide_generation.wrapping_add(1);
+                    Some(false)
+                }
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn complete_reveal(&mut self, generation: u64, viewport_height: f32) -> bool {
+        if generation != self.reveal_generation || !self.enabled() {
+            return false;
+        }
+        if self.is_near_edge(self.last_pointer_x, self.last_pointer_y, viewport_height) {
+            self.peeking = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn complete_hide(
+        &mut self,
+        generation: u64,
+        viewport_height: f32,
+        sidebar_right: f32,
+        sidebar_top: f32,
+        sidebar_bottom: f32,
+    ) -> bool {
+        if generation != self.hide_generation || !self.peeking {
+            return false;
+        }
+        if self.is_near_edge(self.last_pointer_x, self.last_pointer_y, viewport_height)
+            || self.is_inside_sidebar(
+                self.last_pointer_x,
+                self.last_pointer_y,
+                sidebar_right,
+                sidebar_top,
+                sidebar_bottom,
+            )
+            || self.is_suppressed()
+        {
+            return false;
+        }
+        self.peeking = false;
+        true
+    }
+
+    pub fn force_hide(&mut self) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+        self.hide_generation = self.hide_generation.wrapping_add(1);
+        self.peeking = false;
+        self.sidebar_keyboard_nav = false;
+    }
+
+    pub fn sync_collapsed(&mut self, collapsed: bool, hover_enabled: bool) {
+        self.sidebar_collapsed = collapsed;
+        self.hover_enabled = hover_enabled;
+        if !collapsed || !hover_enabled {
+            self.force_hide();
+        }
+    }
+}
+
+/// Generate a heading slug for outline navigation.
+pub fn heading_slug(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_dash = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            out.push_str(&ch.to_lowercase().to_string());
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// Extract ATX (`#..######`) and Setext (`===` / `---`) headings from Markdown content (max `500`).
+pub fn extract_outline_headings(content: &str) -> Vec<OutlineHeading> {
+    let mut headings = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut in_fence = false;
+    let mut fence_marker = '\0';
+    let mut i = 0;
+
+    while i < lines.len() && headings.len() < MAX_OUTLINE_HEADINGS {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.chars().next().unwrap_or('`');
+            if !in_fence {
+                in_fence = true;
+                fence_marker = marker;
+            } else if marker == fence_marker {
+                in_fence = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
+
+        // ATX heading
+        let hash_count = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hash_count) {
+            let rest = &trimmed[hash_count..];
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                let text = rest.trim().trim_end_matches('#').trim();
+                if !text.is_empty() {
+                    headings.push(OutlineHeading {
+                        level: hash_count as u8,
+                        text: text.to_string(),
+                        line: i + 1,
+                        slug: heading_slug(text),
+                    });
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Setext heading
+        if i + 1 < lines.len() && !trimmed.is_empty() {
+            let next_trimmed = lines[i + 1].trim();
+            if next_trimmed.len() >= 2 && next_trimmed.bytes().all(|b| b == b'=') {
+                headings.push(OutlineHeading {
+                    level: 1,
+                    text: trimmed.to_string(),
+                    line: i + 1,
+                    slug: heading_slug(trimmed),
+                });
+                i += 2;
+                continue;
+            } else if next_trimmed.len() >= 2 && next_trimmed.bytes().all(|b| b == b'-') {
+                headings.push(OutlineHeading {
+                    level: 2,
+                    text: trimmed.to_string(),
+                    line: i + 1,
+                    slug: heading_slug(trimmed),
+                });
+                i += 2;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    headings
+}
+
+/// Filter out self-links from backlinks (case-insensitive slash-normalized) and clamp to `100`.
+pub fn filter_backlinks(items: Vec<BacklinkItem>, current_path: Option<&str>) -> Vec<BacklinkItem> {
+    let current_norm = current_path.map(|p| p.replace('\\', "/").to_ascii_lowercase());
+    items
+        .into_iter()
+        .filter(|item| {
+            current_norm
+                .as_deref()
+                .is_none_or(|cur| item.path.replace('\\', "/").to_ascii_lowercase() != cur)
+        })
+        .take(MAX_BACKLINKS)
+        .collect()
+}
+
+/// Render the collapsible right-hand `Outline` / `Backlinks` reference panel island.
+#[allow(clippy::too_many_arguments)]
+pub fn render_reference_panel(
+    active_tab: ReferencePanelTab,
+    headings: &[OutlineHeading],
+    backlinks: &[BacklinkItem],
+    backlinks_loading: bool,
+    backlinks_error: Option<&str>,
+    overlay: bool,
+    palette: ShellPalette,
+    on_close: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    on_select_tab: Rc<dyn Fn(ReferencePanelTab, &mut Window, &mut gpui_kit::App)>,
+    on_jump_heading: Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>,
+    on_refresh_backlinks: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    on_open_backlink: Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>,
+) -> AnyElement {
+    let panel_width = if overlay {
+        280.0
+    } else {
+        REFERENCE_PANEL_WIDTH
+    };
+
+    let header = div()
+        .w_full()
+        .min_h(px(56.0))
+        .p(px(16.0))
+        .border_b_1()
+        .border_color(rgb(palette.border))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_primary))
+                .child("This note"),
+        )
+        .child(
+            div()
+                .id("reference-panel-close")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                .on_click(move |ev, win, cx| on_close(ev, win, cx))
+                .child(ui_icon(UiIcon::Close, 16.0, palette.text_secondary)),
+        );
+
+    let tab_btn = |id: &'static str, tab: ReferencePanelTab, label: &'static str| {
+        let is_active = active_tab == tab;
+        let cb = on_select_tab.clone();
+        div()
+            .id(id)
+            .flex_1()
+            .min_h(px(32.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .when(is_active, |el| {
+                el.bg(rgb(palette.bg_secondary))
+                    .text_color(rgb(palette.text_primary))
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!is_active, |el| {
+                el.text_color(rgb(palette.text_secondary))
+                    .hover(move |s| s.text_color(rgb(palette.text_primary)))
+            })
+            .on_click(move |_ev, win, cx| cb(tab, win, cx))
+            .child(label)
+    };
+
+    let tabs = div()
+        .mx(px(12.0))
+        .mt(px(10.0))
+        .p(px(3.0))
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(rgb(palette.border))
+        .bg(rgb(palette.bg_primary))
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .child(tab_btn(
+            "reference-tab-outline",
+            ReferencePanelTab::Outline,
+            "Outline",
+        ))
+        .child(tab_btn(
+            "reference-tab-backlinks",
+            ReferencePanelTab::Backlinks,
+            "Backlinks",
+        ));
+
+    let body = match active_tab {
+        ReferencePanelTab::Outline => {
+            let mut list = div()
+                .id("reference-outline-list")
+                .flex_1()
+                .min_h_0()
+                .p(px(12.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(3.0));
+            if headings.is_empty() {
+                list = list.child(
+                    div()
+                        .p(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.text_muted))
+                        .child("No headings in this note yet."),
+                );
+            } else {
+                for (idx, h) in headings.iter().enumerate() {
+                    let indent = 6.0 + (h.level.saturating_sub(1) as f32) * 10.0;
+                    let h_clone = h.clone();
+                    let on_jump = on_jump_heading.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("outline-item-{idx}")))
+                            .w_full()
+                            .min_h(px(36.0))
+                            .pl(px(indent))
+                            .pr(px(6.0))
+                            .py(px(8.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .text_color(rgb(palette.text_secondary))
+                            .hover(move |s| {
+                                s.bg(rgb(palette.bg_hover))
+                                    .text_color(rgb(palette.text_primary))
+                            })
+                            .on_click(move |_ev, win, cx| on_jump(h_clone.clone(), win, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .child(SharedString::from(h.text.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.text_muted))
+                                    .child(SharedString::from(h.line.to_string())),
+                            ),
+                    );
+                }
+            }
+            list.into_any_element()
+        }
+        ReferencePanelTab::Backlinks => {
+            let mut list = div()
+                .id("reference-backlinks-list")
+                .flex_1()
+                .min_h_0()
+                .p(px(12.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("reference-backlinks-refresh")
+                        .self_start()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(rgb(palette.bg_primary))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.text_secondary))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                        .on_click(move |ev, win, cx| on_refresh_backlinks(ev, win, cx))
+                        .child(if backlinks_loading {
+                            "Searching…"
+                        } else {
+                            "Refresh backlinks"
+                        }),
+                );
+
+            if backlinks_loading {
+                list = list.child(
+                    div()
+                        .p(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.text_muted))
+                        .child("Searching this collection in the background…"),
+                );
+            }
+            if let Some(err) = backlinks_error {
+                list = list.child(
+                    div()
+                        .p(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.danger))
+                        .child(SharedString::from(err.to_string())),
+                );
+            }
+            if !backlinks_loading && backlinks_error.is_none() && backlinks.is_empty() {
+                list = list.child(
+                    div()
+                        .p(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.text_muted))
+                        .child("No backlinks found."),
+                );
+            }
+            for (idx, item) in backlinks.iter().enumerate() {
+                let item_clone = item.clone();
+                let on_open = on_open_backlink.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("backlink-item-{idx}")))
+                        .w_full()
+                        .p(px(12.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                        .on_click(move |_ev, win, cx| on_open(item_clone.clone(), win, cx))
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .child(SharedString::from(item.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.text_muted))
+                                .child(SharedString::from(item.path.clone())),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.text_secondary))
+                                .child(SharedString::from(item.snippet.clone())),
+                        ),
+                );
+            }
+            list.into_any_element()
+        }
+    };
+
+    div()
+        .id("editor-reference-panel")
+        .w(px(panel_width))
+        .h_full()
+        .flex_shrink_0()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgb(palette.island_surface_edge))
+        .bg(rgb(palette.bg_secondary))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(tabs)
+        .child(body)
+        .into_any_element()
+}
+
+/// Optional integration callbacks enabling sibling modules (`editor/`, `dialogs/`, `theme/`, `quick_notes/`)
+/// to attach cleanly without changing `CollectivesShellView::new(runtime)`.
+#[derive(Default)]
+pub struct ShellCallbacks {
+    pub on_new_note: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_quick_open: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_content_search: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_open_settings: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_open_quick_notes: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_new_collection: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_import_folder: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_import_zip: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_export_zip: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_delete_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_relink_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_open_file_path: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_refresh_render: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_format_document: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_jump_heading: Option<Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>>,
+    pub on_review_recovery: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub on_review_move_prompt: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
+    pub render_editor_slot: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App) -> AnyElement>>,
+}
+
+/// Root GPUI workspace shell view.
+pub struct CollectivesShellView {
+    pub runtime: BackendRuntime,
+    focus_handle: Option<FocusHandle>,
+    theme_tokens: ThemeTokens,
+    startup_progress: StartupProgress,
+    collections: Vec<Collection>,
+    active_collection_id: Option<String>,
+    selected_entry_id: Option<String>,
+    open_file_path: Option<String>,
+    open_file_kind: Option<DocumentFileKind>,
+    editor_mode: EditorMode,
+    active_save_status: SaveStatusKind,
+    active_read_only: bool,
+    is_formatting: bool,
+    tabs: TabStripState,
+    tab_scroll_handle: ScrollHandle,
+    tree_scroll_handle: UniformListScrollHandle,
+    expanded_ids: HashSet<String>,
+    broken_ids: HashSet<String>,
+    folder_ref_children: HashMap<String, Vec<FsEntry>>,
+    loading_folder_ids: HashSet<String>,
+    folder_ref_readiness: HashMap<String, FolderRefChildReadiness>,
+    active_folder_ref_banner: Option<FolderRefReadinessBanner>,
+    focused_row_id: Option<String>,
+    typeahead: TreeTypeahead,
+    sidebar_open: bool,
+    sidebar_width: f32,
+    sidebar_resizing: bool,
+    resize_drag_start_x: f32,
+    resize_drag_start_width: f32,
+    hover_reveal: HoverRevealState,
+    collection_picker_open: bool,
+    inline_edit: Option<InlineTreeEdit>,
+    sidebar_error: Option<SidebarActionError>,
+    recovery_draft_count: usize,
+    show_move_reminder: bool,
+    reference_panel_open: bool,
+    reference_tab: ReferencePanelTab,
+    outline_headings: Vec<OutlineHeading>,
+    backlinks: Vec<BacklinkItem>,
+    backlinks_loading: bool,
+    backlinks_error: Option<String>,
+    notice: Option<NoticeBanner>,
+    callbacks: ShellCallbacks,
+}
+
+impl Focusable for CollectivesShellView {
+    fn focus_handle(&self, cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle
+            .clone()
+            .unwrap_or_else(|| cx.focus_handle())
+    }
+}
+
+impl CollectivesShellView {
+    /// Construct the root shell view using the initialized pure-Rust `BackendRuntime`.
+    /// Preserves the exact signature called from `src/main.rs`.
+    pub fn new(runtime: BackendRuntime) -> Self {
+        let ui_state = runtime.ui_state_store.load_ui_state();
+        let collections = services::get_collections(&runtime.services).unwrap_or_default();
+        let active_collection_id = ui_state
+            .last_active_collection_id
+            .filter(|id| collections.iter().any(|c| c.id == *id))
+            .or_else(|| collections.first().map(|c| c.id.clone()));
+        let sidebar_width = clamp_sidebar_width(ui_state.sidebar_width);
+        let settings = services::load_settings(&runtime.services);
+        let theme_tokens = ThemeTokens {
+            is_dark: !matches!(settings.theme.as_str(), "light"),
+            tab_width: settings
+                .tab_width
+                .map(clamp_tab_width)
+                .unwrap_or_else(|| ThemeTokens::default().tab_width),
+            ..ThemeTokens::default()
+        };
+        let hover_enabled = settings.sidebar_hover_reveal.unwrap_or(true);
+
+        Self {
+            runtime,
+            focus_handle: None,
+            theme_tokens,
+            startup_progress: StartupProgress::ready(),
+            collections,
+            active_collection_id,
+            selected_entry_id: ui_state.last_selected_entry_id,
+            open_file_path: None,
+            open_file_kind: None,
+            editor_mode: EditorMode::default(),
+            active_save_status: SaveStatusKind::Saved,
+            active_read_only: false,
+            is_formatting: false,
+            tabs: TabStripState::default(),
+            tab_scroll_handle: ScrollHandle::new(),
+            tree_scroll_handle: UniformListScrollHandle::new(),
+            expanded_ids: HashSet::new(),
+            broken_ids: HashSet::new(),
+            folder_ref_children: HashMap::new(),
+            loading_folder_ids: HashSet::new(),
+            folder_ref_readiness: HashMap::new(),
+            active_folder_ref_banner: None,
+            focused_row_id: None,
+            typeahead: TreeTypeahead::default(),
+            sidebar_open: true,
+            sidebar_width,
+            sidebar_resizing: false,
+            resize_drag_start_x: 0.0,
+            resize_drag_start_width: sidebar_width,
+            hover_reveal: HoverRevealState::new(false, hover_enabled),
+            collection_picker_open: false,
+            inline_edit: None,
+            sidebar_error: None,
+            recovery_draft_count: 0,
+            show_move_reminder: false,
+            reference_panel_open: false,
+            reference_tab: ReferencePanelTab::Outline,
+            outline_headings: Vec::new(),
+            backlinks: Vec::new(),
+            backlinks_loading: false,
+            backlinks_error: None,
+            notice: None,
+            callbacks: ShellCallbacks::default(),
+        }
+    }
+
+    /// Construct with a pre-allocated GPUI `FocusHandle`.
+    pub fn new_with_cx(runtime: BackendRuntime, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(runtime);
+        view.focus_handle = Some(cx.focus_handle());
+        view
+    }
+
+    pub fn set_callbacks(&mut self, callbacks: ShellCallbacks) {
+        self.callbacks = callbacks;
+    }
+
+    pub fn reload_collections(&mut self, cx: &mut Context<Self>) {
+        if let Ok(cols) = services::get_collections(&self.runtime.services) {
+            self.collections = cols;
+            if self
+                .active_collection_id
+                .as_deref()
+                .is_some_and(|id| !self.collections.iter().any(|c| c.id == id))
+            {
+                self.active_collection_id = self.collections.first().map(|c| c.id.clone());
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_theme_tokens(&mut self, tokens: ThemeTokens, cx: &mut Context<Self>) {
+        self.theme_tokens = tokens;
+        cx.notify();
+    }
+
+    pub fn set_startup_progress(&mut self, progress: StartupProgress, cx: &mut Context<Self>) {
+        self.startup_progress = progress;
+        cx.notify();
+    }
+
+    pub fn set_notice(&mut self, notice: Option<NoticeBanner>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
+    }
+
+    pub fn set_modal_open(&mut self, open: bool) {
+        self.hover_reveal.modal_open = open;
+    }
+
+    pub fn set_recovery_draft_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.recovery_draft_count = count;
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_active_document(
+        &mut self,
+        entry_id: Option<String>,
+        path: Option<String>,
+        mode: EditorMode,
+        save_status: SaveStatusKind,
+        read_only: bool,
+        markdown_content_for_outline: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_kind = path.as_deref().and_then(DocumentFileKind::classify_path);
+        if let (Some(col_id), Some(p)) = (self.active_collection_id.as_deref(), path.as_deref()) {
+            let tab_entry_id = entry_id.as_deref().unwrap_or(p);
+            self.tabs.ensure_tab(col_id, tab_entry_id, p);
+        }
+        self.selected_entry_id = entry_id;
+        self.open_file_path = path;
+        self.editor_mode = mode;
+        self.active_save_status = save_status;
+        self.active_read_only = read_only;
+        if let Some(content) = markdown_content_for_outline {
+            self.outline_headings = extract_outline_headings(content);
+        } else if self.open_file_kind != Some(DocumentFileKind::Markdown) {
+            self.outline_headings.clear();
+            self.backlinks.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn set_outline_headings(&mut self, headings: Vec<OutlineHeading>, cx: &mut Context<Self>) {
+        self.outline_headings = headings;
+        cx.notify();
+    }
+
+    pub fn set_backlinks(&mut self, items: Vec<BacklinkItem>, cx: &mut Context<Self>) {
+        self.backlinks = filter_backlinks(items, self.open_file_path.as_deref());
+        self.backlinks_loading = false;
+        self.backlinks_error = None;
+        cx.notify();
+    }
+
+    pub fn set_folder_ref_readiness(
+        &mut self,
+        path: String,
+        readiness: FolderRefChildReadiness,
+        banner: Option<FolderRefReadinessBanner>,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_ref_readiness.insert(path, readiness);
+        self.active_folder_ref_banner = banner;
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.hover_reveal
+            .sync_collapsed(!self.sidebar_open, self.hover_reveal.hover_enabled);
+        cx.notify();
+    }
+
+    pub fn toggle_reference_panel(&mut self, cx: &mut Context<Self>) {
+        self.reference_panel_open = !self.reference_panel_open;
+        if self.reference_panel_open && self.reference_tab == ReferencePanelTab::Backlinks {
+            self.refresh_backlinks(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn active_collection(&self) -> Option<&Collection> {
+        let id = self.active_collection_id.as_deref()?;
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    fn collection_overview_notes(&self) -> Vec<OverviewNoteRow> {
+        let Some(col) = self.active_collection() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        fn visit(entries: &[Entry], out: &mut Vec<OverviewNoteRow>) {
+            for entry in entries {
+                if out.len() >= 100 {
+                    break;
+                }
+                match entry {
+                    Entry::File { id, path }
+                        if matches!(
+                            DocumentFileKind::classify_path(path),
+                            Some(DocumentFileKind::Markdown)
+                        ) =>
+                    {
+                        out.push(OverviewNoteRow {
+                            entry_id: id.clone(),
+                            display_name: display_file_name(path),
+                            path: path.clone(),
+                        });
+                    }
+                    Entry::Group { children, .. } => visit(children, out),
+                    _ => {}
+                }
+            }
+        }
+        visit(&col.entries, &mut out);
+        out
+    }
+
+    fn selected_entry_overview(&self) -> Option<SelectedEntryOverview> {
+        let selected_id = self.selected_entry_id.as_deref()?;
+        let col = self.active_collection()?;
+        fn find<'a>(entries: &'a [Entry], target: &str) -> Option<&'a Entry> {
+            for entry in entries {
+                match entry {
+                    Entry::File { id, .. } | Entry::FolderRef { id, .. } if id == target => {
+                        return Some(entry);
+                    }
+                    Entry::Group { id, children, .. } => {
+                        if id == target {
+                            return Some(entry);
+                        }
+                        if let Some(found) = find(children, target) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        match find(&col.entries, selected_id)? {
+            Entry::Group { id, name, children } => {
+                let mut notes = Vec::new();
+                fn collect(entries: &[Entry], out: &mut Vec<OverviewNoteRow>) {
+                    for child in entries {
+                        if out.len() >= 100 {
+                            break;
+                        }
+                        match child {
+                            Entry::File { id, path } => notes_push(out, id, path),
+                            Entry::Group { children, .. } => collect(children, out),
+                            Entry::FolderRef { .. } => {}
+                        }
+                    }
+                }
+                fn notes_push(out: &mut Vec<OverviewNoteRow>, id: &str, path: &str) {
+                    out.push(OverviewNoteRow {
+                        entry_id: id.to_string(),
+                        display_name: display_file_name(path),
+                        path: path.to_string(),
+                    });
+                }
+                collect(children, &mut notes);
+                Some(SelectedEntryOverview::Group {
+                    id: id.clone(),
+                    name: name.clone(),
+                    notes,
+                })
+            }
+            Entry::FolderRef { id, path } => Some(SelectedEntryOverview::FolderRef {
+                id: id.clone(),
+                name: display_folder_name(path),
+                path: path.clone(),
+            }),
+            Entry::File { .. } => None,
+        }
+    }
+
+    fn find_entry_path_by_id(&self, entry_id: &str) -> Option<String> {
+        let col = self.active_collection()?;
+        fn visit(entries: &[Entry], target: &str) -> Option<String> {
+            for entry in entries {
+                match entry {
+                    Entry::File { id, path } | Entry::FolderRef { id, path } if id == target => {
+                        return Some(path.clone());
+                    }
+                    Entry::Group { children, .. } => {
+                        if let Some(found) = visit(children, target) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        visit(&col.entries, entry_id)
+    }
+
+    fn flatten_active_tree(&self) -> Vec<FlattenedTreeRow> {
+        let Some(col) = self.active_collection() else {
+            return Vec::new();
+        };
+        flatten_entries(&FlattenTreeParams {
+            entries: &col.entries,
+            expanded_ids: &self.expanded_ids,
+            broken_ids: &self.broken_ids,
+            folder_ref_children: &self.folder_ref_children,
+            loading_folder_ids: &self.loading_folder_ids,
+            folder_ref_readiness: &self.folder_ref_readiness,
+            selected_entry_id: self.selected_entry_id.as_deref(),
+            open_file_path: self.open_file_path.as_deref(),
+            focused_row_id: self.focused_row_id.as_deref(),
+        })
+    }
+
+    fn switch_collection(&mut self, collection_id: String, cx: &mut Context<Self>) {
+        if self.active_collection_id.as_deref() == Some(collection_id.as_str()) {
+            self.collection_picker_open = false;
+            cx.notify();
+            return;
+        }
+        self.active_collection_id = Some(collection_id.clone());
+        self.selected_entry_id = None;
+        self.open_file_path = None;
+        self.open_file_kind = None;
+        self.outline_headings.clear();
+        self.backlinks.clear();
+        self.collection_picker_open = false;
+        self.hover_reveal.menu_open = false;
+        let mut ui = self.runtime.ui_state_store.load_ui_state();
+        ui.last_active_collection_id = Some(collection_id);
+        ui.last_selected_entry_id = None;
+        let _ = self.runtime.ui_state_store.save_ui_state(&ui);
+        cx.notify();
+    }
+
+    fn toggle_folder_ref(&mut self, entry_id: String, path: String, cx: &mut Context<Self>) {
+        if self.expanded_ids.contains(&entry_id) {
+            self.expanded_ids.remove(&entry_id);
+            let _ =
+                services::unwatch_folder(&self.runtime.services, &self.runtime.watch_state, path);
+            cx.notify();
+            return;
+        }
+        self.expanded_ids.insert(entry_id.clone());
+        self.loading_folder_ids.insert(entry_id.clone());
+        let _ = services::watch_folder(
+            &self.runtime.services,
+            &self.runtime.watch_state,
+            path.clone(),
+            entry_id.clone(),
+        );
+        match services::read_folder_children(&self.runtime.services, path.clone()) {
+            Ok(children) => {
+                self.folder_ref_children.insert(path, children);
+                self.broken_ids.remove(&entry_id);
+            }
+            Err(_) => {
+                self.broken_ids.insert(entry_id.clone());
+            }
+        }
+        self.loading_folder_ids.remove(&entry_id);
+        cx.notify();
+    }
+
+    fn toggle_folder_ref_subdir(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.expanded_ids.contains(&path) {
+            self.expanded_ids.remove(&path);
+            cx.notify();
+            return;
+        }
+        self.expanded_ids.insert(path.clone());
+        self.loading_folder_ids.insert(path.clone());
+        match services::read_folder_children(&self.runtime.services, path.clone()) {
+            Ok(children) => {
+                self.folder_ref_children.insert(path.clone(), children);
+                self.broken_ids.remove(&path);
+            }
+            Err(_) => {
+                self.broken_ids.insert(path.clone());
+            }
+        }
+        self.loading_folder_ids.remove(&path);
+        cx.notify();
+    }
+
+    fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
+        let (Some(col_id), Some(path)) = (
+            self.active_collection_id.clone(),
+            self.open_file_path.clone(),
+        ) else {
+            self.backlinks.clear();
+            return;
+        };
+        let note_name = tab_label_for_path(&path);
+        let query = format!("[[{note_name}");
+        self.backlinks_loading = true;
+        self.backlinks_error = None;
+        match services::search_note_content(&self.runtime.services, col_id, query, 0, MAX_BACKLINKS)
+        {
+            Ok(page) => {
+                let items = page
+                    .results
+                    .into_iter()
+                    .map(|r| BacklinkItem {
+                        entry_id: r.entry_id,
+                        display_name: r.display_name,
+                        path: r.path,
+                        snippet: r.snippet,
+                        line: r.line_number,
+                    })
+                    .collect();
+                self.backlinks = filter_backlinks(items, Some(&path));
+                if page.truncated {
+                    self.backlinks_error = Some(
+                        "The scan reached its safety limit; refresh after narrowing the collection."
+                            .to_string(),
+                    );
+                }
+            }
+            Err(err) => {
+                self.backlinks.clear();
+                self.backlinks_error = Some(format!("Could not search backlinks: {err}"));
+            }
+        }
+        self.backlinks_loading = false;
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, tab: TabItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(col_id) = self.active_collection_id.clone() else {
+            return;
+        };
+        let is_active = is_same_tab_path(Some(&tab.path), self.open_file_path.as_deref());
+        if !is_active {
+            self.tabs.remove_tab(&col_id, &tab.path);
+            cx.notify();
+            return;
+        }
+        let next = self.tabs.get_next_tab_after_close(&col_id, &tab.path);
+        self.tabs.remove_tab(&col_id, &tab.path);
+        if let Some(next_tab) = next {
+            self.open_file_path = Some(next_tab.path.clone());
+            self.open_file_kind = DocumentFileKind::classify_path(&next_tab.path);
+            self.selected_entry_id = Some(next_tab.entry_id.clone());
+            if let Some(cb) = self.callbacks.on_open_file_path.clone() {
+                cb(next_tab.entry_id, next_tab.path, window, cx);
+            }
+        } else {
+            self.open_file_path = None;
+            self.open_file_kind = None;
+            self.selected_entry_id = None;
+            self.outline_headings.clear();
+            self.backlinks.clear();
+        }
+        cx.notify();
+    }
+
+    fn schedule_hover_timer(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let generation = if reveal {
+            self.hover_reveal.reveal_generation
+        } else {
+            self.hover_reveal.hide_generation
+        };
+        let delay = if reveal {
+            HOVER_REVEAL_DELAY
+        } else {
+            HOVER_HIDE_DELAY
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                let changed = if reveal {
+                    view.hover_reveal.complete_reveal(generation, 900.0)
+                } else {
+                    view.hover_reveal.complete_hide(
+                        generation,
+                        900.0,
+                        view.sidebar_width + 12.0,
+                        40.0,
+                        900.0,
+                    )
+                };
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_pointer_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let x: f32 = ev.position.x.into();
+        let y: f32 = ev.position.y.into();
+
+        if self.sidebar_resizing {
+            let delta = x - self.resize_drag_start_x;
+            self.sidebar_width = clamp_sidebar_width(self.resize_drag_start_width + delta);
+            cx.notify();
+            return;
+        }
+
+        let vh: f32 = window.viewport_size().height.into();
+        let gap = island_gap_for_viewport(window.viewport_size().width.into());
+        if let Some(reveal) = self.hover_reveal.on_pointer_move(
+            x,
+            y,
+            vh,
+            self.sidebar_width + gap,
+            40.0 + gap,
+            vh - gap,
+        ) {
+            self.schedule_hover_timer(reveal, cx);
+        }
+    }
+
+    fn handle_pointer_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.sidebar_resizing {
+            self.sidebar_resizing = false;
+            let mut ui = self.runtime.ui_state_store.load_ui_state();
+            ui.sidebar_width = self.sidebar_width;
+            let _ = self.runtime.ui_state_store.save_ui_state(&ui);
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        if key == "escape" {
+            if self.collection_picker_open {
+                self.collection_picker_open = false;
+                self.hover_reveal.menu_open = false;
+                cx.notify();
+                return;
+            }
+            if self.inline_edit.is_some() {
+                self.inline_edit = None;
+                self.hover_reveal.sidebar_input_focused = false;
+                cx.notify();
+                return;
+            }
+            if !self.sidebar_open && self.hover_reveal.peeking {
+                self.hover_reveal.force_hide();
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.sidebar_open || self.hover_reveal.peeking {
+            let rows = self.flatten_active_tree();
+            if !rows.is_empty() {
+                let action = handle_tree_key(&rows, self.focused_row_id.as_deref(), key);
+                match action {
+                    TreeKeyAction::FocusRow(id) => {
+                        self.focused_row_id = Some(id);
+                        self.hover_reveal.sidebar_keyboard_nav = true;
+                        cx.notify();
+                    }
+                    TreeKeyAction::ToggleExpand(row_id) => {
+                        if let Some(row) = rows.iter().find(|r| r.row_id == row_id) {
+                            match &row.kind {
+                                TreeRowKind::Group { entry_id, .. } => {
+                                    if !self.expanded_ids.insert(entry_id.clone()) {
+                                        self.expanded_ids.remove(entry_id);
+                                    }
+                                    cx.notify();
+                                }
+                                TreeRowKind::FolderRef { entry_id, path, .. } => {
+                                    self.toggle_folder_ref(entry_id.clone(), path.clone(), cx);
+                                }
+                                TreeRowKind::FolderRefChildDir { path, .. } => {
+                                    self.toggle_folder_ref_subdir(path.clone(), cx);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    TreeKeyAction::OpenRow(row) => match row.kind {
+                        TreeRowKind::File { entry_id, path } => {
+                            if row.is_supported {
+                                self.set_active_document(
+                                    Some(entry_id.clone()),
+                                    Some(path.clone()),
+                                    self.editor_mode,
+                                    SaveStatusKind::Saved,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                if let Some(cb) = self.callbacks.on_open_file_path.clone() {
+                                    cb(entry_id, path, window, cx);
+                                }
+                            }
+                        }
+                        TreeRowKind::Group { entry_id, .. } => {
+                            if !self.expanded_ids.insert(entry_id.clone()) {
+                                self.expanded_ids.remove(&entry_id);
+                            }
+                            cx.notify();
+                        }
+                        TreeRowKind::FolderRef { entry_id, path, .. } => {
+                            self.toggle_folder_ref(entry_id, path, cx);
+                        }
+                        TreeRowKind::FolderRefChildDir { path, .. } => {
+                            self.toggle_folder_ref_subdir(path, cx);
+                        }
+                        TreeRowKind::FolderRefChildFile { path, .. } => {
+                            if row.is_supported {
+                                self.set_active_document(
+                                    Some(path.clone()),
+                                    Some(path.clone()),
+                                    self.editor_mode,
+                                    SaveStatusKind::Saved,
+                                    false,
+                                    None,
+                                    cx,
+                                );
+                                if let Some(cb) = self.callbacks.on_open_file_path.clone() {
+                                    cb(path.clone(), path, window, cx);
+                                }
+                            }
+                        }
+                    },
+                    TreeKeyAction::RenameRow(row) => {
+                        if let TreeRowKind::Group { entry_id, name, .. } = row.kind {
+                            self.inline_edit = Some(InlineTreeEdit::RenameGroup {
+                                entry_id,
+                                draft: name,
+                                error: None,
+                            });
+                            self.hover_reveal.sidebar_input_focused = true;
+                            cx.notify();
+                        }
+                    }
+                    TreeKeyAction::DeleteRow(row) => {
+                        if let Some(col_id) = self.active_collection_id.clone() {
+                            match row.kind {
+                                TreeRowKind::File { entry_id, .. }
+                                | TreeRowKind::FolderRef { entry_id, .. } => {
+                                    let _ = services::remove_entry(
+                                        &self.runtime.services,
+                                        col_id,
+                                        entry_id,
+                                    );
+                                    self.reload_collections(cx);
+                                }
+                                TreeRowKind::Group { entry_id, .. } => {
+                                    let _ = services::delete_group_and_promote(
+                                        &self.runtime.services,
+                                        col_id,
+                                        entry_id,
+                                    );
+                                    self.reload_collections(cx);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    TreeKeyAction::None => {
+                        if ev.keystroke.modifiers.control
+                            || ev.keystroke.modifiers.alt
+                            || ev.keystroke.modifiers.platform
+                        {
+                            return;
+                        }
+                        if key.chars().count() == 1
+                            && let Some(ch) = key.chars().next()
+                        {
+                            let now = Instant::now();
+                            let cur_idx = self
+                                .focused_row_id
+                                .as_deref()
+                                .and_then(|id| rows.iter().position(|r| r.row_id == id))
+                                .unwrap_or(0);
+                            self.typeahead.push(ch, now);
+                            if let Some(matched) = self.typeahead.find_match(&rows, cur_idx) {
+                                self.focused_row_id = Some(matched.row_id.clone());
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_add_files(&mut self, cx: &mut Context<Self>) {
+        let Some(col_id) = self.active_collection_id.clone() else {
+            return;
+        };
+        let picked = rfd::FileDialog::new()
+            .set_title("Select Markdown Notes")
+            .pick_files();
+        if let Some(files) = picked {
+            let paths: Vec<String> = files
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if let Err(err) = ensure_picked_markdown_files_exist(&paths) {
+                self.sidebar_error = Some(SidebarActionError {
+                    title: "Could not add files".into(),
+                    message: "Check that the files are available, then try again.".into(),
+                    details: err,
+                });
+                cx.notify();
+                return;
+            }
+            if let Err(err) = services::add_file_entries(&self.runtime.services, col_id, paths) {
+                self.sidebar_error = Some(SidebarActionError {
+                    title: "Could not add files".into(),
+                    message: err.clone(),
+                    details: err,
+                });
+            } else {
+                self.sidebar_error = None;
+                self.reload_collections(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_add_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(col_id) = self.active_collection_id.clone() else {
+            return;
+        };
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Folder to Reference")
+            .pick_folder()
+        {
+            let path = dir.to_string_lossy().into_owned();
+            if let Err(err) = services::add_folder_ref(&self.runtime.services, col_id, path) {
+                self.sidebar_error = Some(SidebarActionError {
+                    title: "Could not add folder".into(),
+                    message: err.clone(),
+                    details: err,
+                });
+            } else {
+                self.sidebar_error = None;
+                self.reload_collections(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn build_tree_callbacks(&self, cx: &mut Context<Self>) -> TreeCallbacks {
+        let view = cx.entity().downgrade();
+        let make_view = || view.clone();
+        TreeCallbacks {
+            on_select_file: {
+                let v = make_view();
+                Rc::new(move |entry_id, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        let path = this.find_entry_path_by_id(&entry_id);
+                        this.hover_reveal.sidebar_keyboard_nav = false;
+                        this.set_active_document(
+                            Some(entry_id.clone()),
+                            path.clone(),
+                            this.editor_mode,
+                            SaveStatusKind::Saved,
+                            false,
+                            None,
+                            cx,
+                        );
+                        if let (Some(p), Some(cb)) =
+                            (path, this.callbacks.on_open_file_path.clone())
+                        {
+                            cb(entry_id, p, win, cx);
+                        }
+                    });
+                })
+            },
+            on_select_folder_ref_child: {
+                let v = make_view();
+                Rc::new(move |_fr_id, _root, path, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.hover_reveal.sidebar_keyboard_nav = false;
+                        this.set_active_document(
+                            Some(path.clone()),
+                            Some(path.clone()),
+                            this.editor_mode,
+                            SaveStatusKind::Saved,
+                            false,
+                            None,
+                            cx,
+                        );
+                        if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                            cb(path.clone(), path, win, cx);
+                        }
+                    });
+                })
+            },
+            on_retry_folder_ref_child: {
+                let v = make_view();
+                Rc::new(move |_fr_id, path, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.set_folder_ref_readiness(
+                            path,
+                            FolderRefChildReadiness::Checking,
+                            None,
+                            cx,
+                        );
+                    });
+                })
+            },
+            on_toggle_group: {
+                let v = make_view();
+                Rc::new(move |entry_id, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if !this.expanded_ids.insert(entry_id.clone()) {
+                            this.expanded_ids.remove(&entry_id);
+                        }
+                        this.selected_entry_id = Some(entry_id);
+                        this.open_file_path = None;
+                        this.open_file_kind = None;
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_folder_ref: {
+                let v = make_view();
+                Rc::new(move |entry_id, path, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.toggle_folder_ref(entry_id, path, cx);
+                    });
+                })
+            },
+            on_toggle_folder_ref_subdir: {
+                let v = make_view();
+                Rc::new(move |path, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.toggle_folder_ref_subdir(path, cx);
+                    });
+                })
+            },
+            on_copy_path: Rc::new(move |path, _win, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
+            }),
+            on_relink_entry: {
+                let v = make_view();
+                Rc::new(move |entry_id, is_dir, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        let picked = if is_dir {
+                            rfd::FileDialog::new()
+                                .set_title("Relink Folder")
+                                .pick_folder()
+                        } else {
+                            rfd::FileDialog::new().set_title("Relink File").pick_file()
+                        };
+                        if let Some(p) = picked {
+                            let new_path = p.to_string_lossy().into_owned();
+                            if let Some(col_id) = this.active_collection_id.clone()
+                                && let Some(mut col) = this.active_collection().cloned()
+                            {
+                                fn update_path(entries: &mut [Entry], id: &str, new_path: &str) {
+                                    for e in entries {
+                                        match e {
+                                            Entry::File { id: eid, path }
+                                            | Entry::FolderRef { id: eid, path }
+                                                if eid == id =>
+                                            {
+                                                *path = new_path.to_string();
+                                            }
+                                            Entry::Group { children, .. } => {
+                                                update_path(children, id, new_path)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                update_path(&mut col.entries, &entry_id, &new_path);
+                                let _ = services::update_collection(&this.runtime.services, col);
+                                this.broken_ids.remove(&entry_id);
+                                let _ = col_id;
+                                this.reload_collections(cx);
+                            }
+                        }
+                    });
+                })
+            },
+            on_move_entry: {
+                let v = make_view();
+                Rc::new(move |entry_id, _label, _is_group, _path, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(col_id) = this.active_collection_id.clone() {
+                            let _ = services::move_entry(
+                                &this.runtime.services,
+                                col_id,
+                                entry_id,
+                                Vec::new(),
+                                0,
+                            );
+                            this.reload_collections(cx);
+                        }
+                    });
+                })
+            },
+            on_remove_entry: {
+                let v = make_view();
+                Rc::new(move |entry_id, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(col_id) = this.active_collection_id.clone() {
+                            let _ = services::remove_entry(
+                                &this.runtime.services,
+                                col_id,
+                                entry_id.clone(),
+                            );
+                            if this.selected_entry_id.as_deref() == Some(entry_id.as_str()) {
+                                this.selected_entry_id = None;
+                                this.open_file_path = None;
+                                this.open_file_kind = None;
+                            }
+                            this.reload_collections(cx);
+                        }
+                    });
+                })
+            },
+            on_new_subgroup: {
+                let v = make_view();
+                Rc::new(move |parent_id, parent_path, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.inline_edit = Some(InlineTreeEdit::CreateSubGroup {
+                            parent_id,
+                            parent_path,
+                            draft: String::new(),
+                            error: None,
+                        });
+                        this.hover_reveal.sidebar_input_focused = true;
+                        cx.notify();
+                    });
+                })
+            },
+            on_start_rename_group: {
+                let v = make_view();
+                Rc::new(move |entry_id, name, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.inline_edit = Some(InlineTreeEdit::RenameGroup {
+                            entry_id,
+                            draft: name,
+                            error: None,
+                        });
+                        this.hover_reveal.sidebar_input_focused = true;
+                        cx.notify();
+                    });
+                })
+            },
+            on_delete_group: {
+                let v = make_view();
+                Rc::new(move |entry_id, _name, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(col_id) = this.active_collection_id.clone() {
+                            let _ = services::delete_group_and_promote(
+                                &this.runtime.services,
+                                col_id,
+                                entry_id,
+                            );
+                            this.reload_collections(cx);
+                        }
+                    });
+                })
+            },
+            on_inline_input_change: {
+                let v = make_view();
+                Rc::new(move |value, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(edit) = &mut this.inline_edit {
+                            match edit {
+                                InlineTreeEdit::CreateRootGroup { draft, .. }
+                                | InlineTreeEdit::CreateSubGroup { draft, .. }
+                                | InlineTreeEdit::RenameGroup { draft, .. } => {
+                                    *draft = value;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_inline_input_commit: {
+                let v = make_view();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        let Some(edit) = this.inline_edit.take() else {
+                            return;
+                        };
+                        this.hover_reveal.sidebar_input_focused = false;
+                        let Some(col_id) = this.active_collection_id.clone() else {
+                            return;
+                        };
+                        match edit {
+                            InlineTreeEdit::CreateRootGroup { draft, .. } => {
+                                let name = draft.trim().to_string();
+                                if !name.is_empty() {
+                                    let _ = services::create_group(
+                                        &this.runtime.services,
+                                        col_id,
+                                        name,
+                                        Vec::new(),
+                                    );
+                                    this.reload_collections(cx);
+                                }
+                            }
+                            InlineTreeEdit::CreateSubGroup {
+                                parent_id,
+                                parent_path,
+                                draft,
+                                ..
+                            } => {
+                                let name = draft.trim().to_string();
+                                if !name.is_empty() {
+                                    let _ = services::create_group(
+                                        &this.runtime.services,
+                                        col_id,
+                                        name,
+                                        parent_path,
+                                    );
+                                    this.expanded_ids.insert(parent_id);
+                                    this.reload_collections(cx);
+                                }
+                            }
+                            InlineTreeEdit::RenameGroup {
+                                entry_id, draft, ..
+                            } => {
+                                let name = draft.trim().to_string();
+                                if !name.is_empty() {
+                                    let _ = services::rename_group(
+                                        &this.runtime.services,
+                                        col_id,
+                                        entry_id,
+                                        name,
+                                    );
+                                    this.reload_collections(cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_inline_input_cancel: {
+                let v = make_view();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.inline_edit = None;
+                        this.hover_reveal.sidebar_input_focused = false;
+                        cx.notify();
+                    });
+                })
+            },
+        }
+    }
+}
+
+impl Render for CollectivesShellView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ShellPalette::from_tokens(&self.theme_tokens);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let gap = island_gap_for_viewport(viewport_w);
+        let is_maximized = window.is_maximized();
+        let is_client_deco = matches!(window.window_decorations(), Decorations::Client { .. });
+        let frame_radius = if is_maximized || !is_client_deco {
+            0.0
+        } else {
+            8.0
+        };
+
+        let active_col_id = self.active_collection_id.clone();
+        let active_col_name = self.active_collection().map(|c| c.name.clone());
+        let displayed_tabs = self
+            .tabs
+            .display_tabs(active_col_id.as_deref(), self.open_file_path.as_deref());
+        let is_markdown = self.open_file_kind == Some(DocumentFileKind::Markdown);
+        let is_render_mode = self.open_file_path.is_some()
+            && ((is_markdown && self.editor_mode != EditorMode::EditSource)
+                || is_html_preview_mode(
+                    self.open_file_kind,
+                    self.open_file_path.as_deref(),
+                    self.editor_mode,
+                ));
+        let can_format = self.open_file_kind == Some(DocumentFileKind::TextSource)
+            && !self.active_read_only
+            && !is_html_preview_mode(
+                self.open_file_kind,
+                self.open_file_path.as_deref(),
+                self.editor_mode,
+            )
+            && self
+                .open_file_path
+                .as_deref()
+                .is_some_and(can_format_document_path);
+
+        let view = cx.entity().downgrade();
+        let focus = self.focus_handle(cx);
+
+        // Topbar
+        let topbar = render_topbar(TopbarRenderProps {
+            palette,
+            sidebar_width: self.sidebar_width,
+            sidebar_open: self.sidebar_open,
+            is_maximized,
+            is_render_mode,
+            can_format,
+            is_formatting: self.is_formatting,
+            is_markdown,
+            reference_panel_open: self.reference_panel_open,
+            active_path: self.open_file_path.as_deref(),
+            active_save_status: self.active_save_status,
+            active_read_only: self.active_read_only,
+            tabs: &displayed_tabs,
+            tab_width: self.theme_tokens.tab_width,
+            tab_scroll_handle: &self.tab_scroll_handle,
+            viewport_width: viewport_w,
+            on_toggle_sidebar: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.toggle_sidebar(cx));
+                })
+            },
+            on_refresh_render: {
+                let cb = self.callbacks.on_refresh_render.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_select_tab: {
+                let v = view.clone();
+                Rc::new(move |tab: TabItem, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if !is_same_tab_path(Some(&tab.path), this.open_file_path.as_deref()) {
+                            this.set_active_document(
+                                Some(tab.entry_id.clone()),
+                                Some(tab.path.clone()),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
+                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                cb(tab.entry_id, tab.path, win, cx);
+                            }
+                        }
+                    });
+                })
+            },
+            on_close_tab: {
+                let v = view.clone();
+                Rc::new(move |tab: TabItem, win, cx| {
+                    let _ = v.update(cx, |this, cx| this.close_tab(tab, win, cx));
+                })
+            },
+            on_format: {
+                let cb = self.callbacks.on_format_document.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_open_quick_notes: {
+                let cb = self.callbacks.on_open_quick_notes.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_toggle_reference_panel: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.toggle_reference_panel(cx));
+                })
+            },
+            on_open_settings: {
+                let cb = self.callbacks.on_open_settings.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_minimize: Rc::new(|_ev, win, _cx| win.minimize_window()),
+            on_toggle_maximize: Rc::new(|_ev, win, _cx| win.zoom_window()),
+            on_close_window: Rc::new(|_ev, win, _cx| win.remove_window()),
+        });
+
+        // Sidebar
+        let tree_rows = self.flatten_active_tree();
+        let tree_callbacks = self.build_tree_callbacks(cx);
+        let picker_callbacks = CollectionPickerCallbacks {
+            on_toggle_open: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = !this.collection_picker_open;
+                        this.hover_reveal.menu_open = this.collection_picker_open;
+                        cx.notify();
+                    });
+                })
+            },
+            on_switch: {
+                let v = view.clone();
+                Rc::new(move |id, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.switch_collection(id, cx));
+                })
+            },
+            on_start_rename: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        cx.notify();
+                    });
+                })
+            },
+            on_relink_collection: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let (Some(id), Some(cb)) = (
+                            this.active_collection_id.clone(),
+                            this.callbacks.on_relink_collection.clone(),
+                        ) {
+                            cb(id, win, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_export_zip: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let (Some(id), Some(cb)) = (
+                            this.active_collection_id.clone(),
+                            this.callbacks.on_export_zip.clone(),
+                        ) {
+                            cb(id, win, cx);
+                        } else if let Some(col) = this.active_collection().cloned()
+                            && let Some(parent) = rfd::FileDialog::new()
+                                .set_title("Export Collection ZIP")
+                                .set_file_name(format!(
+                                    "{}.zip",
+                                    derive_collection_export_target("", &col.name)
+                                        .trim_start_matches('/')
+                                ))
+                                .save_file()
+                        {
+                            let _ = services::export_collection_to_zip(
+                                &this.runtime.services,
+                                col.id,
+                                parent.to_string_lossy().into_owned(),
+                            );
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_delete_collection: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(id) = this.active_collection_id.clone() {
+                            if let Some(cb) = this.callbacks.on_delete_collection.clone() {
+                                cb(id, win, cx);
+                            } else {
+                                let _ = services::delete_collection(&this.runtime.services, id);
+                                this.reload_collections(cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_new_collection: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(cb) = this.callbacks.on_new_collection.clone() {
+                            cb(win, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_import_folder: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(cb) = this.callbacks.on_import_folder.clone() {
+                            cb(win, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_import_zip: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(cb) = this.callbacks.on_import_zip.clone() {
+                            cb(win, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+        };
+
+        let sidebar_element = render_sidebar(SidebarRenderProps {
+            palette,
+            width: self.sidebar_width,
+            is_pinned: self.sidebar_open,
+            is_resizing: self.sidebar_resizing,
+            has_active_collection: self.active_collection().is_some(),
+            active_collection_name: active_col_name.as_deref(),
+            active_collection_id: active_col_id.as_deref(),
+            collections: &self.collections,
+            collection_picker_open: self.collection_picker_open,
+            recovery_draft_count: self.recovery_draft_count,
+            show_move_reminder: self.show_move_reminder,
+            action_error: self.sidebar_error.as_ref(),
+            inline_edit: self.inline_edit.as_ref(),
+            tree_rows,
+            tree_scroll_handle: &self.tree_scroll_handle,
+            on_new_note: {
+                let cb = self.callbacks.on_new_note.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_quick_open: {
+                let cb = self.callbacks.on_quick_open.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_content_search: {
+                let cb = self.callbacks.on_content_search.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_pin_sidebar: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.sidebar_open = true;
+                        this.hover_reveal
+                            .sync_collapsed(false, this.hover_reveal.hover_enabled);
+                        cx.notify();
+                    });
+                })
+            },
+            on_add_files: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.handle_add_files(cx));
+                })
+            },
+            on_add_folder: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.handle_add_folder(cx));
+                })
+            },
+            on_create_group: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.inline_edit = Some(InlineTreeEdit::CreateRootGroup {
+                            draft: String::new(),
+                            error: None,
+                        });
+                        this.hover_reveal.sidebar_input_focused = true;
+                        cx.notify();
+                    });
+                })
+            },
+            on_review_recovery: {
+                let cb = self.callbacks.on_review_recovery.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_review_move_prompt: {
+                let cb = self.callbacks.on_review_move_prompt.clone();
+                Rc::new(move |_ev, win, cx| {
+                    if let Some(f) = &cb {
+                        f(win, cx);
+                    }
+                })
+            },
+            on_dismiss_error: {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.sidebar_error = None;
+                        cx.notify();
+                    });
+                })
+            },
+            on_resize_mouse_down: {
+                let v = view.clone();
+                Rc::new(move |ev: &MouseDownEvent, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.sidebar_resizing = true;
+                        this.resize_drag_start_x = ev.position.x.into();
+                        this.resize_drag_start_width = this.sidebar_width;
+                        cx.notify();
+                    });
+                })
+            },
+            tree_callbacks,
+            picker_callbacks,
+        });
+
+        // Main workspace body surface
+        let workspace_body: AnyElement = if self.active_collection().is_none() {
+            if self.startup_progress.blocking_shell {
+                render_startup_splash(&self.startup_progress, palette)
+            } else {
+                render_empty_workspace(
+                    palette,
+                    {
+                        let cb = self.callbacks.on_new_collection.clone();
+                        Rc::new(move |_ev, win, cx| {
+                            if let Some(f) = &cb {
+                                f(win, cx);
+                            }
+                        })
+                    },
+                    {
+                        let cb = self.callbacks.on_import_folder.clone();
+                        Rc::new(move |_ev, win, cx| {
+                            if let Some(f) = &cb {
+                                f(win, cx);
+                            }
+                        })
+                    },
+                    {
+                        let cb = self.callbacks.on_import_zip.clone();
+                        Rc::new(move |_ev, win, cx| {
+                            if let Some(f) = &cb {
+                                f(win, cx);
+                            }
+                        })
+                    },
+                )
+            }
+        } else if self.open_file_path.is_some() {
+            if let Some(render_editor) = &self.callbacks.render_editor_slot {
+                render_editor(window, cx)
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(palette.text_muted))
+                    .child(SharedString::from(
+                        self.open_file_path.clone().unwrap_or_default(),
+                    ))
+                    .into_any_element()
+            }
+        } else if let Some(overview) = self.selected_entry_overview() {
+            render_selected_entry_overview(
+                &overview,
+                palette,
+                {
+                    let cb = self.callbacks.on_new_note.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        if let Some(f) = &cb {
+                            f(win, cx);
+                        }
+                    })
+                },
+                {
+                    let v = view.clone();
+                    Rc::new(move |note: OverviewNoteRow, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.set_active_document(
+                                Some(note.entry_id.clone()),
+                                Some(note.path.clone()),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
+                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                cb(note.entry_id, note.path, win, cx);
+                            }
+                        });
+                    })
+                },
+            )
+        } else {
+            let notes = self.collection_overview_notes();
+            render_workspace_home(
+                active_col_name.as_deref().unwrap_or("Your notes"),
+                &notes,
+                palette,
+                {
+                    let cb = self.callbacks.on_new_note.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        if let Some(f) = &cb {
+                            f(win, cx);
+                        }
+                    })
+                },
+                {
+                    let cb = self.callbacks.on_quick_open.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        if let Some(f) = &cb {
+                            f(win, cx);
+                        }
+                    })
+                },
+                {
+                    let v = view.clone();
+                    Rc::new(move |note: OverviewNoteRow, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.set_active_document(
+                                Some(note.entry_id.clone()),
+                                Some(note.path.clone()),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
+                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                cb(note.entry_id, note.path, win, cx);
+                            }
+                        });
+                    })
+                },
+            )
+        };
+
+        // Main island wrapper with optional FolderRef readiness notice
+        let mut main_island = div()
+            .id("app-shell-body")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(palette.island_edge))
+            .bg(rgb(palette.bg_primary))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        if let Some(banner) = &self.active_folder_ref_banner {
+            let v = view.clone();
+            main_island = main_island.child(render_folder_ref_readiness_notice(
+                banner,
+                palette,
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.active_folder_ref_banner = None;
+                        cx.notify();
+                    });
+                }),
+            ));
+        }
+        main_island = main_island.child(div().flex_1().min_h_0().w_full().child(workspace_body));
+
+        // Island row: [Left Sidebar (when docked)] + [Main Island] + [Right Reference Panel]
+        let mut workspace_row = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(gap))
+            .gap(px(gap))
+            .bg(rgb(palette.outer_bg))
+            .flex()
+            .items_stretch();
+
+        if self.sidebar_open {
+            workspace_row = workspace_row.child(sidebar_element);
+        } else {
+            // Left-edge 14px hover trigger + floating peeking sidebar overlay
+            if self.hover_reveal.enabled() {
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("sidebar-hover-edge")
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(HOVER_EDGE_WIDTH)),
+                );
+            }
+            if self.hover_reveal.peeking {
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("sidebar-hover-overlay")
+                        .absolute()
+                        .left(px(gap))
+                        .top(px(gap))
+                        .bottom(px(gap))
+                        .child(sidebar_element),
+                );
+            }
+        }
+
+        workspace_row = workspace_row.child(main_island);
+
+        if self.reference_panel_open && is_markdown {
+            let overlay = viewport_w <= 680.0;
+            let ref_panel = render_reference_panel(
+                self.reference_tab,
+                &self.outline_headings,
+                &self.backlinks,
+                self.backlinks_loading,
+                self.backlinks_error.as_deref(),
+                overlay,
+                palette,
+                {
+                    let v = view.clone();
+                    Rc::new(move |_ev, _win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.reference_panel_open = false;
+                            cx.notify();
+                        });
+                    })
+                },
+                {
+                    let v = view.clone();
+                    Rc::new(move |tab, _win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.reference_tab = tab;
+                            if tab == ReferencePanelTab::Backlinks {
+                                this.refresh_backlinks(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                {
+                    let cb = self.callbacks.on_jump_heading.clone();
+                    Rc::new(move |heading, win, cx| {
+                        if let Some(f) = &cb {
+                            f(heading, win, cx);
+                        }
+                    })
+                },
+                {
+                    let v = view.clone();
+                    Rc::new(move |_ev, _win, cx| {
+                        let _ = v.update(cx, |this, cx| this.refresh_backlinks(cx));
+                    })
+                },
+                {
+                    let v = view.clone();
+                    Rc::new(move |item: BacklinkItem, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.set_active_document(
+                                Some(item.entry_id.clone()),
+                                Some(item.path.clone()),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
+                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                cb(item.entry_id, item.path, win, cx);
+                            }
+                        });
+                    })
+                },
+            );
+            if overlay {
+                workspace_row = workspace_row.child(
+                    div()
+                        .absolute()
+                        .top(px(gap))
+                        .right(px(gap))
+                        .bottom(px(gap))
+                        .child(ref_panel),
+                );
+            } else {
+                workspace_row = workspace_row.child(ref_panel);
+            }
+        }
+
+        // Floating ActivityStatus pill during background hydration
+        if !self.startup_progress.blocking_shell
+            && self.startup_progress.stage == StartupStage::Hydrating
+        {
+            workspace_row =
+                workspace_row.child(div().absolute().left(px(14.0)).bottom(px(14.0)).child(
+                    render_activity_status_pill(
+                        &ActivityStatusState {
+                            label: self.startup_progress.label.clone(),
+                            detail: None,
+                            tone: ActivityTone::Accent,
+                        },
+                        palette,
+                    ),
+                ));
+        }
+
+        // Global notice toast layer (top-right offset 54px under custom 40px topbar)
+        let mut root = div()
+            .id("app-window-frame")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(frame_radius))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.bg_primary))
+            .track_focus(&focus)
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _win, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleReferencePanel, _win, cx| {
+                this.toggle_reference_panel(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, win, cx| {
+                if let Some(active) = this.open_file_path.clone() {
+                    let tab = TabItem {
+                        entry_id: this
+                            .selected_entry_id
+                            .clone()
+                            .unwrap_or_else(|| active.clone()),
+                        label: tab_label_for_path(&active),
+                        path: active,
+                    };
+                    this.close_tab(tab, win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewNote, win, cx| {
+                if let Some(cb) = &this.callbacks.on_new_note {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuickOpen, win, cx| {
+                if let Some(cb) = &this.callbacks.on_quick_open {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ContentSearch, win, cx| {
+                if let Some(cb) = &this.callbacks.on_content_search {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
+                if let Some(cb) = &this.callbacks.on_open_settings {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickNotes, win, cx| {
+                if let Some(cb) = &this.callbacks.on_open_quick_notes {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RefreshRender, win, cx| {
+                if let Some(cb) = &this.callbacks.on_refresh_render {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FormatDocument, win, cx| {
+                if let Some(cb) = &this.callbacks.on_format_document {
+                    cb(win, cx);
+                }
+            }))
+            .on_action(cx.listener(|_this, _: &NavigateBack, _win, _cx| {}))
+            .on_action(cx.listener(|_this, _: &NavigateForward, _win, _cx| {}))
+            .on_action(cx.listener(|_this, _: &Quit, win, _cx| win.remove_window()))
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, _win, cx| {
+                    this.handle_pointer_up(ev, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                    if this.collection_picker_open {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        cx.notify();
+                    }
+                    if !this.sidebar_open && this.hover_reveal.peeking {
+                        let x: f32 = ev.position.x.into();
+                        if x > this.sidebar_width + 20.0 {
+                            this.hover_reveal.force_hide();
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(topbar)
+            .child(workspace_row);
+
+        if let Some(notice) = &self.notice {
+            let border_color = match notice.severity {
+                NoticeSeverity::Error => palette.danger,
+                NoticeSeverity::Warning => palette.warning,
+                NoticeSeverity::Info => palette.border,
+            };
+            let v = view.clone();
+            root = root.child(
+                div()
+                    .id("app-notice")
+                    .absolute()
+                    .top(px(54.0))
+                    .right(px(16.0))
+                    .w(px(380.0))
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(border_color))
+                    .bg(rgb(palette.bg_modal))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(ui_icon(UiIcon::Warning, 16.0, border_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(SharedString::from(notice.title.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .child(SharedString::from(notice.message.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("app-notice-dismiss")
+                            .cursor_pointer()
+                            .on_click(move |_ev, _win, cx| {
+                                let _ = v.update(cx, |this, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(ui_icon(UiIcon::Close, 14.0, palette.text_secondary)),
+                    ),
+            );
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_reveal_edge_trigger_debounce_suppression_and_retract() {
+        let mut hr = HoverRevealState::new(true, true);
+        assert!(hr.enabled());
+
+        // Pointer inside 14px left edge schedules reveal.
+        assert_eq!(
+            hr.on_pointer_move(8.0, 200.0, 800.0, 292.0, 52.0, 788.0),
+            Some(true)
+        );
+        let rev_gen = hr.reveal_generation;
+        assert!(hr.complete_reveal(rev_gen, 800.0));
+        assert!(hr.peeking);
+
+        // Moving onto sidebar interior cancels hide.
+        assert_eq!(
+            hr.on_pointer_move(120.0, 200.0, 800.0, 292.0, 52.0, 788.0),
+            None
+        );
+        assert!(hr.peeking);
+
+        // Moving onto editor/HTML preview schedules hide.
+        assert_eq!(
+            hr.on_pointer_move(500.0, 200.0, 800.0, 292.0, 52.0, 788.0),
+            Some(false)
+        );
+        let hide_gen = hr.hide_generation;
+
+        // While a menu is open, hide is suppressed.
+        hr.menu_open = true;
+        assert!(!hr.complete_hide(hide_gen, 800.0, 292.0, 52.0, 788.0));
+        assert!(hr.peeking);
+
+        // Once menu closes, hide retracts cleanly.
+        hr.menu_open = false;
+        assert!(hr.complete_hide(hide_gen, 800.0, 292.0, 52.0, 788.0));
+        assert!(!hr.peeking);
+    }
+
+    #[test]
+    fn extract_outline_headings_supports_atx_setext_skips_fences_and_caps_500() {
+        let md = "\
+# Intro
+```md
+# Not a heading
+```
+## Section One ##
+Title
+===
+Subtitle
+---
+###### Deep
+";
+        let headings = extract_outline_headings(md);
+        assert_eq!(headings.len(), 5);
+        assert_eq!(
+            (
+                headings[0].level,
+                headings[0].text.as_str(),
+                headings[0].line
+            ),
+            (1, "Intro", 1)
+        );
+        assert_eq!(
+            (
+                headings[1].level,
+                headings[1].text.as_str(),
+                headings[1].line
+            ),
+            (2, "Section One", 5)
+        );
+        assert_eq!((headings[2].level, headings[2].text.as_str()), (1, "Title"));
+        assert_eq!(
+            (headings[3].level, headings[3].text.as_str()),
+            (2, "Subtitle")
+        );
+        assert_eq!((headings[4].level, headings[4].text.as_str()), (6, "Deep"));
+
+        let huge = (0..600).map(|i| format!("## H{i}\n")).collect::<String>();
+        assert_eq!(extract_outline_headings(&huge).len(), MAX_OUTLINE_HEADINGS);
+    }
+
+    #[test]
+    fn filter_backlinks_excludes_self_case_insensitively_and_caps_100() {
+        let mut items = vec![BacklinkItem {
+            entry_id: "self".into(),
+            display_name: "Self".into(),
+            path: r"C:\Notes\Alpha.MD".into(),
+            snippet: "[[Alpha]]".into(),
+            line: 1,
+        }];
+        for i in 0..120 {
+            items.push(BacklinkItem {
+                entry_id: format!("e-{i}"),
+                display_name: format!("Note {i}"),
+                path: format!("c:/notes/other-{i}.md"),
+                snippet: "[[Alpha]]".into(),
+                line: i + 1,
+            });
+        }
+        let filtered = filter_backlinks(items, Some("c:/notes/alpha.md"));
+        assert_eq!(filtered.len(), MAX_BACKLINKS);
+        assert!(!filtered.iter().any(|b| b.entry_id == "self"));
+    }
+
+    #[test]
+    fn island_gap_responds_at_900px_breakpoint() {
+        assert_eq!(island_gap_for_viewport(1200.0), 12.0);
+        assert_eq!(island_gap_for_viewport(900.0), 8.0);
+        assert_eq!(island_gap_for_viewport(640.0), 8.0);
+    }
+}
