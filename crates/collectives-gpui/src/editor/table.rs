@@ -1,0 +1,1031 @@
+//! Interactive GFM Markdown Table engine (`DEC-018`, `TASK-142`, `TASK-094`)
+//! built on `gpui_kit::component::table::{Table, TableHeader, TableBody, TableRow, TableHead, TableCell}`
+//! and `gpui_kit::component::input::{Input, InputState}`.
+
+use crate::editor::commands::all_line_bounds;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TextAlign, Window, div, px,
+};
+use regex::Regex;
+use std::ops::Range;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(160);
+
+static DELIMITER_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$").unwrap());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+impl TableAlignment {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Left => Self::Center,
+            Self::Center => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    pub fn to_text_align(self) -> TextAlign {
+        match self {
+            Self::Left => TextAlign::Left,
+            Self::Center => TextAlign::Center,
+            Self::Right => TextAlign::Right,
+        }
+    }
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Left => ":---",
+            Self::Center => ":---:",
+            Self::Right => "---:",
+        }
+    }
+}
+
+/// Column sizing rule (`TASK-142`): `1–4` columns fit container width; `5+` scroll horizontally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableLayoutMode {
+    FitContainer,
+    HorizontalScroll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCellModel {
+    pub source: String,
+    pub range: Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableModel {
+    pub from: usize,
+    pub to: usize,
+    pub source: String,
+    pub headers: Vec<TableCellModel>,
+    pub rows: Vec<Vec<TableCellModel>>,
+    pub alignments: Vec<TableAlignment>,
+}
+
+impl TableModel {
+    pub fn column_count(&self) -> usize {
+        self.headers.len()
+    }
+
+    pub fn layout_mode(&self) -> TableLayoutMode {
+        if self.headers.len() >= 5 {
+            TableLayoutMode::HorizontalScroll
+        } else {
+            TableLayoutMode::FitContainer
+        }
+    }
+
+    /// Clone a mutation-owned draft (`DEC-018`: mutation drafts own their alignment arrays).
+    pub fn to_source_draft(&self) -> TableSourceDraft {
+        let cols = self.headers.len();
+        TableSourceDraft {
+            headers: self.headers.iter().map(|c| c.source.clone()).collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| {
+                    (0..cols)
+                        .map(|c| {
+                            row.get(c)
+                                .map(|cell| cell.source.clone())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .collect(),
+            alignments: self.alignments.clone(),
+        }
+    }
+}
+
+/// Mutable owned table draft used for structural & cell edits (`DEC-018`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSourceDraft {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub alignments: Vec<TableAlignment>,
+}
+
+impl TableSourceDraft {
+    pub fn update_cell(&mut self, row: isize, col: usize, value: &str) -> bool {
+        let normalized = normalize_table_cell(&value.replace(['\r', '\n'], " "));
+        if row < 0 {
+            if let Some(slot) = self.headers.get_mut(col) {
+                if *slot == normalized {
+                    return false;
+                }
+                *slot = normalized;
+                return true;
+            }
+            false
+        } else if let Some(target_row) = self.rows.get_mut(row as usize) {
+            while target_row.len() <= col {
+                target_row.push(String::new());
+            }
+            if target_row[col] == normalized {
+                return false;
+            }
+            target_row[col] = normalized;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert an empty row directly below `row` (`-1` = below header, `0..` = below body row).
+    pub fn add_row_below(&mut self, row: isize) -> usize {
+        let insert_idx = ((row + 1).max(0) as usize).min(self.rows.len());
+        self.rows
+            .insert(insert_idx, vec![String::new(); self.headers.len()]);
+        insert_idx
+    }
+
+    /// Delete body row `row` (header row cannot be deleted).
+    pub fn delete_row(&mut self, row: usize) -> Option<isize> {
+        if row >= self.rows.len() {
+            return None;
+        }
+        self.rows.remove(row);
+        if self.rows.is_empty() {
+            Some(-1)
+        } else {
+            Some(row.min(self.rows.len() - 1) as isize)
+        }
+    }
+
+    /// Insert a new left-aligned column immediately to the right of `col`.
+    pub fn add_column_right(&mut self, col: usize) -> usize {
+        let insert_idx = (col + 1).min(self.headers.len());
+        self.headers
+            .insert(insert_idx, format!("Column {}", insert_idx + 1));
+        self.alignments.insert(insert_idx, TableAlignment::Left);
+        for row in &mut self.rows {
+            while row.len() < insert_idx {
+                row.push(String::new());
+            }
+            row.insert(insert_idx, String::new());
+        }
+        insert_idx
+    }
+
+    /// Delete column `col` when more than one column exists.
+    pub fn delete_column(&mut self, col: usize) -> Option<usize> {
+        if self.headers.len() <= 1 || col >= self.headers.len() {
+            return None;
+        }
+        self.headers.remove(col);
+        if col < self.alignments.len() {
+            self.alignments.remove(col);
+        }
+        for row in &mut self.rows {
+            if col < row.len() {
+                row.remove(col);
+            }
+        }
+        Some(col.min(self.headers.len() - 1))
+    }
+
+    pub fn cycle_column_alignment(&mut self, col: usize) -> bool {
+        if let Some(align) = self.alignments.get_mut(col) {
+            *align = align.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Serialize back to canonical GFM pipe-table Markdown.
+    pub fn serialize(&self) -> String {
+        let cols = self.headers.len().max(1);
+        let mut headers = self.headers.clone();
+        headers.resize(cols, String::new());
+        let mut alignments = self.alignments.clone();
+        alignments.resize(cols, TableAlignment::Left);
+
+        let format_row = |cells: &[String]| -> String {
+            let rendered: Vec<String> = (0..cols)
+                .map(|idx| normalize_table_cell(cells.get(idx).map(String::as_str).unwrap_or("")))
+                .collect();
+            format!("| {} |", rendered.join(" | "))
+        };
+
+        let sep = format!(
+            "| {} |",
+            alignments
+                .iter()
+                .map(|a| a.marker())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+
+        let mut lines = Vec::with_capacity(self.rows.len() + 2);
+        lines.push(format_row(&headers));
+        lines.push(sep);
+        for row in &self.rows {
+            lines.push(format_row(row));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Escape unescaped `|` outside matched inline backtick spans (`normalizeTableCell` parity).
+pub fn normalize_table_cell(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let mut i = 0usize;
+    let mut escaped = false;
+    let mut code_ticks = 0usize;
+
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        if ch == '`' && !escaped {
+            let start = byte_idx;
+            let mut end_i = i + 1;
+            while end_i < chars.len() && chars[end_i].1 == '`' {
+                end_i += 1;
+            }
+            let tick_len = end_i - i;
+            if code_ticks == 0 {
+                code_ticks = tick_len;
+            } else if code_ticks == tick_len {
+                code_ticks = 0;
+            }
+            let end_byte = chars.get(end_i).map(|&(b, _)| b).unwrap_or(source.len());
+            output.push_str(&source[start..end_byte]);
+            i = end_i;
+            escaped = false;
+            continue;
+        }
+        if ch == '|' && !escaped && code_ticks == 0 {
+            output.push_str("\\|");
+            escaped = false;
+        } else {
+            output.push(ch);
+            escaped = !escaped && ch == '\\';
+        }
+        i += 1;
+    }
+    output
+}
+
+fn has_pipe_outside_code(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut escaped = false;
+    let mut code_ticks = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' && !escaped {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let len = i - start;
+            if code_ticks == 0 {
+                code_ticks = len;
+            } else if code_ticks == len {
+                code_ticks = 0;
+            }
+            escaped = false;
+            continue;
+        }
+        if bytes[i] == b'|' && !escaped && code_ticks == 0 {
+            return true;
+        }
+        escaped = !escaped && bytes[i] == b'\\';
+        i += 1;
+    }
+    false
+}
+
+/// Scan a GFM table row into cells without splitting pipes inside backtick code spans or `\|`.
+fn scan_table_row(line: &str, line_offset: usize) -> Vec<TableCellModel> {
+    let bytes = line.as_bytes();
+    let mut cells = Vec::new();
+    let mut cell_start: Option<usize> = None;
+    let mut cell_end: usize = 0;
+    let mut seg_start: usize = 0;
+    let mut first = true;
+    let mut escaped = false;
+    let mut code_ticks = 0usize;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' && !escaped {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if code_ticks == 0 {
+                code_ticks = run_len;
+            } else if code_ticks == run_len {
+                code_ticks = 0;
+            }
+            if cell_start.is_none() {
+                cell_start = Some(run_start);
+            }
+            cell_end = i;
+            escaped = false;
+            continue;
+        }
+        if b == b'|' && !escaped && code_ticks == 0 {
+            let has_cell_before = !first || cell_start.is_some();
+            first = false;
+            if has_cell_before {
+                if let Some(cs) = cell_start {
+                    cells.push(TableCellModel {
+                        source: line[cs..cell_end].to_string(),
+                        range: (line_offset + cs)..(line_offset + cell_end),
+                    });
+                } else {
+                    let mid = line_offset + (seg_start + i) / 2;
+                    cells.push(TableCellModel {
+                        source: String::new(),
+                        range: mid..mid,
+                    });
+                }
+            }
+            cell_start = None;
+            cell_end = 0;
+            seg_start = i + 1;
+            i += 1;
+            escaped = false;
+            continue;
+        }
+        if escaped || (b != b' ' && b != b'\t') {
+            if cell_start.is_none() {
+                cell_start = Some(i);
+            }
+            let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            cell_end = i + ch_len;
+            i += ch_len;
+            escaped = !escaped && b == b'\\';
+            continue;
+        }
+        escaped = false;
+        i += 1;
+    }
+
+    if let Some(cs) = cell_start {
+        cells.push(TableCellModel {
+            source: line[cs..cell_end].to_string(),
+            range: (line_offset + cs)..(line_offset + cell_end),
+        });
+    }
+    cells
+}
+
+fn parse_alignments(delimiter_line: &str, col_count: usize) -> Vec<TableAlignment> {
+    let trimmed = delimiter_line.trim();
+    let stripped = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    let parts: Vec<&str> = stripped.split('|').collect();
+    (0..col_count)
+        .map(|idx| {
+            let cell = parts.get(idx).copied().unwrap_or("---").trim();
+            let left = cell.starts_with(':');
+            let right = cell.ends_with(':');
+            match (left, right) {
+                (true, true) => TableAlignment::Center,
+                (false, true) => TableAlignment::Right,
+                _ => TableAlignment::Left,
+            }
+        })
+        .collect()
+}
+
+/// Parse all GFM tables in `source` (skipping fenced code blocks).
+pub fn parse_tables(source: &str) -> Vec<TableModel> {
+    let lines = all_line_bounds(source);
+    let mut tables = Vec::new();
+    let mut i = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    while i < lines.len() {
+        let (s, e) = lines[i];
+        let line = &source[s..e];
+        let trimmed = line.trim_start();
+
+        if let Some((fc, fl)) = in_fence {
+            if trimmed.starts_with(fc)
+                && trimmed.chars().take_while(|&c| c == fc).count() >= fl
+                && trimmed.trim_start_matches(fc).trim().is_empty()
+            {
+                in_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.chars().next().unwrap_or('`');
+            let fl = trimmed.chars().take_while(|&c| c == fc).count();
+            if fl >= 3 {
+                in_fence = Some((fc, fl));
+                i += 1;
+                continue;
+            }
+        }
+
+        if i + 1 < lines.len() && has_pipe_outside_code(line) {
+            let (ds, de) = lines[i + 1];
+            let delim_line = &source[ds..de];
+            if DELIMITER_LINE_RE.is_match(delim_line.trim()) {
+                let headers = scan_table_row(line, s);
+                let delim_cells = scan_table_row(delim_line, ds);
+                if !headers.is_empty() && headers.len() == delim_cells.len() {
+                    let alignments = parse_alignments(delim_line, headers.len());
+                    let mut rows = Vec::new();
+                    let mut end_idx = i + 1;
+                    let mut r = i + 2;
+                    while r < lines.len() {
+                        let (rs, re) = lines[r];
+                        let rline = &source[rs..re];
+                        if rline.trim().is_empty() || !has_pipe_outside_code(rline) {
+                            break;
+                        }
+                        rows.push(scan_table_row(rline, rs));
+                        end_idx = r;
+                        r += 1;
+                    }
+                    let table_from = s;
+                    let table_to = lines[end_idx].1;
+                    tables.push(TableModel {
+                        from: table_from,
+                        to: table_to,
+                        source: source[table_from..table_to].to_string(),
+                        headers,
+                        rows,
+                        alignments,
+                    });
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    tables
+}
+
+// ---------------------------------------------------------------------------
+// GPUI Interactive Table Widget (using `gpui_kit::component::table` & `Input`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum TableWidgetEvent {
+    /// Table source was mutated (cell edit or row/column add/delete/alignment).
+    TableChanged {
+        from: usize,
+        to: usize,
+        replacement: String,
+    },
+}
+
+/// Interactive Markdown table widget embedded in `EditorView` (`EditRender` & `View`).
+///
+/// - Uses built-in `gpui_kit::component::table::{Table, TableHeader, TableBody, TableRow, TableHead, TableCell}`
+/// - Uses built-in `gpui_kit::component::input::{Input, InputState}` for inline cell editing in Write mode
+/// - Enforces `1–4` column fit vs `5+` horizontal scroll (`TASK-142`)
+/// - Enforces strict Read-mode mutation lock (`TASK-094`)
+/// - Provides hover `+`/`−` row & column controls with `160ms` leave grace delay + active row/col highlight
+pub struct InteractiveTableWidget {
+    table: TableModel,
+    read_only: bool,
+    active_cell: Option<(isize, usize)>,
+    hovered_cell: Option<(isize, usize)>,
+    editing_cell: Option<(isize, usize)>,
+    cell_input: Option<Entity<InputState>>,
+    cell_subscription: Option<Subscription>,
+    hide_controls_task: Option<Task<()>>,
+}
+
+impl EventEmitter<TableWidgetEvent> for InteractiveTableWidget {}
+
+impl InteractiveTableWidget {
+    pub fn new(table: TableModel, read_only: bool) -> Self {
+        Self {
+            table,
+            read_only,
+            active_cell: None,
+            hovered_cell: None,
+            editing_cell: None,
+            cell_input: None,
+            cell_subscription: None,
+            hide_controls_task: None,
+        }
+    }
+
+    pub fn sync_table(&mut self, table: TableModel, read_only: bool, cx: &mut Context<Self>) {
+        let changed = self.table.source != table.source
+            || self.table.from != table.from
+            || self.table.to != table.to
+            || self.read_only != read_only;
+        if !changed {
+            return;
+        }
+        self.table = table;
+        self.read_only = read_only;
+        if read_only {
+            self.editing_cell = None;
+            self.cell_input = None;
+            self.cell_subscription = None;
+        }
+        cx.notify();
+    }
+
+    pub fn start_editing(
+        &mut self,
+        row: isize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        if self.editing_cell == Some((row, col)) {
+            return;
+        }
+        self.commit_active_edit(cx);
+
+        let initial = if row < 0 {
+            self.table
+                .headers
+                .get(col)
+                .map(|c| c.source.clone())
+                .unwrap_or_default()
+        } else {
+            self.table
+                .rows
+                .get(row as usize)
+                .and_then(|r| r.get(col))
+                .map(|c| c.source.clone())
+                .unwrap_or_default()
+        };
+
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+        input.update(cx, |state, cx| state.focus(window, cx));
+
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.commit_active_edit(cx);
+                        this.editing_cell = None;
+                        this.cell_input = None;
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        this.commit_active_edit(cx);
+                        this.editing_cell = None;
+                        this.cell_input = None;
+                        cx.notify();
+                    }
+                    InputEvent::Change => {
+                        let _ = window;
+                    }
+                    InputEvent::Focus => {}
+                },
+            );
+
+        self.active_cell = Some((row, col));
+        self.editing_cell = Some((row, col));
+        self.cell_input = Some(input);
+        self.cell_subscription = Some(sub);
+        cx.notify();
+    }
+
+    pub fn focus_next_cell(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let cols = self.table.column_count().max(1);
+        let total_rows = self.table.rows.len() as isize + 1;
+        let (cur_row, cur_col) = self.editing_cell.or(self.active_cell).unwrap_or((-1, 0));
+        let flat = ((cur_row + 1) as usize) * cols + cur_col;
+        let total = (total_rows as usize) * cols;
+        if total == 0 {
+            return;
+        }
+        let next_flat = if reverse {
+            flat.checked_sub(1).unwrap_or(total - 1)
+        } else {
+            (flat + 1) % total
+        };
+        let next_row = (next_flat / cols) as isize - 1;
+        let next_col = next_flat % cols;
+        self.start_editing(next_row, next_col, window, cx);
+    }
+
+    pub fn cancel_editing(&mut self, cx: &mut Context<Self>) {
+        self.editing_cell = None;
+        self.cell_input = None;
+        self.cell_subscription = None;
+        cx.notify();
+    }
+
+    fn commit_active_edit(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let Some((row, col)) = self.editing_cell else {
+            return;
+        };
+        let Some(input) = self.cell_input.as_ref() else {
+            return;
+        };
+        let value = input.read(cx).value().to_string();
+        let mut draft = self.table.to_source_draft();
+        if draft.update_cell(row, col, &value) {
+            self.emit_draft_change(draft, cx);
+        }
+    }
+
+    fn emit_draft_change(&mut self, draft: TableSourceDraft, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let replacement = draft.serialize();
+        cx.emit(TableWidgetEvent::TableChanged {
+            from: self.table.from,
+            to: self.table.to,
+            replacement,
+        });
+    }
+
+    fn on_hover_cell(&mut self, row: isize, col: usize, cx: &mut Context<Self>) {
+        self.hide_controls_task = None;
+        if self.hovered_cell != Some((row, col)) {
+            self.hovered_cell = Some((row, col));
+            self.active_cell = Some((row, col));
+            cx.notify();
+        }
+    }
+
+    fn schedule_hide_controls(&mut self, cx: &mut Context<Self>) {
+        if self.editing_cell.is_some() {
+            return;
+        }
+        self.hide_controls_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(HOVER_LEAVE_GRACE).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.editing_cell.is_none() {
+                    this.hovered_cell = None;
+                    this.active_cell = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+impl Render for InteractiveTableWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let accent_soft = theme.accent.opacity(0.08);
+        let accent_cross = theme.accent.opacity(0.15);
+        let read_only = self.read_only;
+        let wide_columns = self.table.layout_mode() == TableLayoutMode::HorizontalScroll;
+        let active = self.editing_cell.or(self.hovered_cell).or(self.active_cell);
+        let col_count = self.table.column_count();
+
+        let cell_min_width = if wide_columns { px(132.0) } else { px(0.0) };
+
+        // Header cells
+        let header_cells: Vec<TableHead> = self
+            .table
+            .headers
+            .iter()
+            .enumerate()
+            .map(|(col_ix, cell)| {
+                let is_editing = !read_only && self.editing_cell == Some((-1, col_ix));
+                let in_row = active.is_some_and(|(r, _)| r == -1);
+                let in_col = active.is_some_and(|(_, c)| c == col_ix);
+                let align = self
+                    .table
+                    .alignments
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(TableAlignment::Left);
+
+                let content = if is_editing {
+                    if let Some(input) = self.cell_input.as_ref() {
+                        Input::new(input).xsmall().into_any_element()
+                    } else {
+                        div().child(cell.source.clone()).into_any_element()
+                    }
+                } else {
+                    div()
+                        .id(("tbl-hdr", col_ix))
+                        .w_full()
+                        .min_h(px(22.0))
+                        .text_align(align.to_text_align())
+                        .child(if cell.source.is_empty() {
+                            SharedString::new_static(" ")
+                        } else {
+                            SharedString::from(cell.source.clone())
+                        })
+                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            this.on_hover_cell(-1, col_ix, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                if !this.read_only {
+                                    this.start_editing(-1, col_ix, window, cx);
+                                }
+                            }),
+                        )
+                        .into_any_element()
+                };
+
+                let mut head = TableHead::new()
+                    .min_w(cell_min_width)
+                    .border_r_1()
+                    .border_color(border_color)
+                    .child(content);
+                if in_row && in_col {
+                    head = head.bg(accent_cross);
+                } else if in_row || in_col {
+                    head = head.bg(accent_soft);
+                }
+                head
+            })
+            .collect();
+
+        // Body rows
+        let body_rows: Vec<TableRow> = self
+            .table
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row_ix, row)| {
+                let row_id = row_ix as isize;
+                let cells: Vec<TableCell> = (0..col_count)
+                    .map(|col_ix| {
+                        let cell_text = row
+                            .get(col_ix)
+                            .map(|c| c.source.clone())
+                            .unwrap_or_default();
+                        let is_editing = !read_only && self.editing_cell == Some((row_id, col_ix));
+                        let in_row = active.is_some_and(|(r, _)| r == row_id);
+                        let in_col = active.is_some_and(|(_, c)| c == col_ix);
+                        let align = self
+                            .table
+                            .alignments
+                            .get(col_ix)
+                            .copied()
+                            .unwrap_or(TableAlignment::Left);
+
+                        let content = if is_editing {
+                            if let Some(input) = self.cell_input.as_ref() {
+                                Input::new(input).xsmall().into_any_element()
+                            } else {
+                                div().child(cell_text).into_any_element()
+                            }
+                        } else {
+                            div()
+                                .id(("tbl-cell", row_ix * 1024 + col_ix))
+                                .w_full()
+                                .min_h(px(22.0))
+                                .text_align(align.to_text_align())
+                                .child(if cell_text.is_empty() {
+                                    SharedString::new_static(" ")
+                                } else {
+                                    SharedString::from(cell_text)
+                                })
+                                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                    this.on_hover_cell(row_id, col_ix, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if !this.read_only {
+                                            this.start_editing(row_id, col_ix, window, cx);
+                                        }
+                                    }),
+                                )
+                                .into_any_element()
+                        };
+
+                        let mut td = TableCell::new()
+                            .min_w(cell_min_width)
+                            .border_r_1()
+                            .border_color(border_color)
+                            .child(content);
+                        if in_row && in_col {
+                            td = td.bg(accent_cross);
+                        } else if in_row || in_col {
+                            td = td.bg(accent_soft);
+                        }
+                        td
+                    })
+                    .collect();
+
+                TableRow::new().id(("tbl-row", row_ix)).children(cells)
+            })
+            .collect();
+
+        // Built-in `gpui_kit::component::table::Table`
+        let table_el = Table::new()
+            .accessibility_label("Markdown table")
+            .small()
+            .border_1()
+            .border_color(border_color)
+            .rounded_md()
+            .child(TableHeader::new().child(TableRow::new().children(header_cells)))
+            .child(TableBody::new().children(body_rows));
+
+        let table_scroll = if wide_columns {
+            div()
+                .id(("tbl-hscroll", self.table.from))
+                .w_full()
+                .overflow_x_scroll()
+                .child(div().min_w(px((col_count as f32) * 136.0)).child(table_el))
+                .into_any_element()
+        } else {
+            div().w_full().child(table_el).into_any_element()
+        };
+
+        // Hover structural toolbar (`+`/`−` row/column & alignment) — Write mode ONLY (`TASK-094`)
+        let controls = if !read_only {
+            if let Some((active_row, active_col)) = active {
+                let row_label = if active_row < 0 {
+                    "header row".to_string()
+                } else {
+                    format!("row {}", active_row + 1)
+                };
+                let can_delete_row = active_row >= 0;
+                let can_delete_col = col_count > 1;
+                Some(
+                    h_flex()
+                        .gap_1()
+                        .mt_1()
+                        .justify_end()
+                        .child(
+                            Button::new(("tbl-add-row", self.table.from))
+                                .xsmall()
+                                .ghost()
+                                .label("+ Row")
+                                .tooltip(format!("Add row below {row_label}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.commit_active_edit(cx);
+                                    let mut draft = this.table.to_source_draft();
+                                    draft.add_row_below(active_row);
+                                    this.emit_draft_change(draft, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("tbl-del-row", self.table.from))
+                                .xsmall()
+                                .ghost()
+                                .label("− Row")
+                                .disabled(!can_delete_row)
+                                .tooltip(format!("Delete {row_label}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if active_row >= 0 {
+                                        this.commit_active_edit(cx);
+                                        let mut draft = this.table.to_source_draft();
+                                        if draft.delete_row(active_row as usize).is_some() {
+                                            this.emit_draft_change(draft, cx);
+                                        }
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("tbl-add-col", self.table.from))
+                                .xsmall()
+                                .ghost()
+                                .label("+ Col")
+                                .tooltip(format!("Add column right of column {}", active_col + 1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.commit_active_edit(cx);
+                                    let mut draft = this.table.to_source_draft();
+                                    draft.add_column_right(active_col);
+                                    this.emit_draft_change(draft, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("tbl-del-col", self.table.from))
+                                .xsmall()
+                                .ghost()
+                                .label("− Col")
+                                .disabled(!can_delete_col)
+                                .tooltip(format!("Delete column {}", active_col + 1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.commit_active_edit(cx);
+                                    let mut draft = this.table.to_source_draft();
+                                    if draft.delete_column(active_col).is_some() {
+                                        this.emit_draft_change(draft, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("tbl-align-col", self.table.from))
+                                .xsmall()
+                                .ghost()
+                                .label("Align")
+                                .tooltip(format!("Cycle alignment for column {}", active_col + 1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.commit_active_edit(cx);
+                                    let mut draft = this.table.to_source_draft();
+                                    if draft.cycle_column_alignment(active_col) {
+                                        this.emit_draft_change(draft, cx);
+                                    }
+                                })),
+                        ),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        v_flex()
+            .id(("tbl-container", self.table.from))
+            .w_full()
+            .my_3()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hide_controls_task = None;
+                } else {
+                    this.schedule_hide_controls(cx);
+                }
+            }))
+            .child(table_scroll)
+            .children(controls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_table_with_pipe_inside_code_span_and_alignments() {
+        let md = "Intro\n\n| Name | Expr | Count |\n| :--- | :---: | ---: |\n| A | `x | y` | 10 |\n\nAfter";
+        let tables = parse_tables(md);
+        assert_eq!(tables.len(), 1);
+        let t = &tables[0];
+        assert_eq!(t.headers.len(), 3);
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.rows[0][1].source, "`x | y`");
+        assert_eq!(
+            t.alignments,
+            vec![
+                TableAlignment::Left,
+                TableAlignment::Center,
+                TableAlignment::Right
+            ]
+        );
+        assert_eq!(t.layout_mode(), TableLayoutMode::FitContainer);
+    }
+
+    #[test]
+    fn switches_to_horizontal_scroll_at_five_columns() {
+        let md = "| 1 | 2 | 3 | 4 | 5 |\n| --- | --- | --- | --- | --- |\n| a | b | c | d | e |";
+        let tables = parse_tables(md);
+        assert_eq!(tables[0].layout_mode(), TableLayoutMode::HorizontalScroll);
+    }
+
+    #[test]
+    fn structural_mutations_clone_alignments_and_escape_pipes() {
+        let md = "| A | B |\n| :--- | ---: |\n| 1 | 2 |";
+        let table = &parse_tables(md)[0];
+        let mut draft = table.to_source_draft();
+        draft.add_column_right(0);
+        draft.add_row_below(0);
+        draft.update_cell(1, 0, "left | right");
+        // Original table alignments remain untouched (`DEC-018`)
+        assert_eq!(table.alignments.len(), 2);
+        assert_eq!(draft.alignments.len(), 3);
+        let serialized = draft.serialize();
+        assert!(serialized.contains("left \\| right"));
+        assert!(serialized.contains("Column 2"));
+    }
+}

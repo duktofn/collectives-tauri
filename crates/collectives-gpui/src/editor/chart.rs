@@ -1,0 +1,963 @@
+//! Native GPUI Chart engine (`bar`, `line`, `area`, `pie`, `doughnut`) powered
+//! by built-in `gpui_kit::component::chart::{BarChart, LineChart, AreaChart, PieChart}`.
+//!
+//! Includes YAML/JSON spec parsing, WCAG luminance contrast labels, interactive
+//! toggleable percentage legend, session-verified Edit/Delete widget actions,
+//! and a built-in `ChartMarkdownPlugin` (`MarkdownPlugin`) for `TextView::markdown`.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::chart::{AreaChart, BarChart, LineChart, PieChart};
+use gpui_kit::component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, Context, EventEmitter, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, rgb,
+};
+use serde_yaml::Value;
+use std::ops::Range;
+
+/// Default 7-color chart palette matching `chartModel.ts`.
+pub const CHART_COLORS: &[&str] = &[
+    "#4f8ef7", "#f59e0b", "#10b981", "#ec4899", "#8b5cf6", "#06b6d4", "#ef4444",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartKind {
+    Bar,
+    Line,
+    Area,
+    Pie,
+    Doughnut,
+}
+
+impl ChartKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bar => "bar",
+            Self::Line => "line",
+            Self::Area => "area",
+            Self::Pie => "pie",
+            Self::Doughnut => "doughnut",
+        }
+    }
+
+    pub fn is_pie(self) -> bool {
+        matches!(self, Self::Pie | Self::Doughnut)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bar" => Some(Self::Bar),
+            "line" => Some(Self::Line),
+            "area" => Some(Self::Area),
+            "pie" => Some(Self::Pie),
+            "doughnut" | "donut" => Some(Self::Doughnut),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for ChartKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("Unsupported chart type '{s}'."))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartSeries {
+    pub label: String,
+    pub values: Vec<f64>,
+    pub color: String,
+    pub slice_colors: Vec<String>,
+    pub fill: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartSpec {
+    pub kind: ChartKind,
+    pub title: Option<String>,
+    pub show_legend: bool,
+    pub show_percentages: bool,
+    pub labels: Vec<String>,
+    pub series: Vec<ChartSeries>,
+}
+
+/// Parse a YAML or JSON `chart` fenced block body into a validated `ChartSpec`.
+pub fn parse_chart_spec(source: &str) -> Result<ChartSpec, String> {
+    let parsed: Value = serde_yaml::from_str(source).map_err(|err| err.to_string())?;
+    let map = parsed
+        .as_mapping()
+        .ok_or_else(|| "Chart source must define a configuration object.".to_string())?;
+
+    let raw_type = map
+        .get(Value::String("type".into()))
+        .and_then(Value::as_str)
+        .unwrap_or("bar");
+    let mut kind = ChartKind::parse(raw_type)
+        .ok_or_else(|| format!("Unsupported chart type '{raw_type}'."))?;
+
+    let data = map
+        .get(Value::String("data".into()))
+        .and_then(Value::as_mapping);
+    let raw_labels: Vec<String> = data
+        .and_then(|d| d.get(Value::String("labels".into())))
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .map(yaml_scalar_to_string)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+
+    let raw_datasets = data
+        .and_then(|d| d.get(Value::String("datasets".into())))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+
+    let max_len = raw_datasets
+        .iter()
+        .filter_map(|ds| {
+            ds.as_mapping()?
+                .get(Value::String("data".into()))?
+                .as_sequence()
+                .map(Vec::len)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(raw_labels.len())
+        .max(1);
+
+    let labels: Vec<String> = (0..max_len)
+        .map(|idx| {
+            raw_labels
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("Item {}", idx + 1))
+        })
+        .collect();
+
+    let mut series = Vec::new();
+    for (ds_idx, ds_val) in raw_datasets.iter().enumerate() {
+        let Some(ds) = ds_val.as_mapping() else {
+            continue;
+        };
+        let label = ds
+            .get(Value::String("label".into()))
+            .map(yaml_scalar_to_string)
+            .unwrap_or_else(|| format!("Series {}", ds_idx + 1));
+
+        let values: Vec<f64> = ds
+            .get(Value::String("data".into()))
+            .and_then(Value::as_sequence)
+            .map(|seq| {
+                (0..max_len)
+                    .map(|idx| seq.get(idx).and_then(yaml_number).unwrap_or(0.0))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![0.0; max_len]);
+
+        let fill = ds
+            .get(Value::String("fill".into()))
+            .is_some_and(|v| !matches!(v, Value::Bool(false) | Value::Null));
+        if kind == ChartKind::Line && fill {
+            kind = ChartKind::Area;
+        }
+
+        let fallback_series_color = CHART_COLORS[ds_idx % CHART_COLORS.len()].to_string();
+        let color = extract_color(
+            ds.get(Value::String("borderColor".into()))
+                .or_else(|| ds.get(Value::String("backgroundColor".into()))),
+            0,
+            &fallback_series_color,
+        );
+        let bg = ds.get(Value::String("backgroundColor".into()));
+        let slice_colors = (0..max_len)
+            .map(|row| extract_color(bg, row, CHART_COLORS[row % CHART_COLORS.len()]))
+            .collect();
+
+        series.push(ChartSeries {
+            label,
+            values,
+            color,
+            slice_colors,
+            fill: fill || kind == ChartKind::Area,
+        });
+    }
+
+    if series.is_empty() {
+        series.push(ChartSeries {
+            label: "Series 1".into(),
+            values: vec![0.0; labels.len()],
+            color: CHART_COLORS[0].into(),
+            slice_colors: (0..labels.len())
+                .map(|i| CHART_COLORS[i % CHART_COLORS.len()].into())
+                .collect(),
+            fill: kind == ChartKind::Area,
+        });
+    }
+
+    let options = map
+        .get(Value::String("options".into()))
+        .and_then(Value::as_mapping);
+    let plugins = options
+        .and_then(|o| o.get(Value::String("plugins".into())))
+        .and_then(Value::as_mapping);
+
+    let title = plugins
+        .and_then(|p| p.get(Value::String("title".into())))
+        .and_then(Value::as_mapping)
+        .and_then(|t| {
+            let display = t
+                .get(Value::String("display".into()))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let text = t
+                .get(Value::String("text".into()))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if display {
+                text.map(str::to_string)
+            } else {
+                None
+            }
+        });
+
+    let show_legend = plugins
+        .and_then(|p| p.get(Value::String("legend".into())))
+        .and_then(Value::as_mapping)
+        .and_then(|l| l.get(Value::String("display".into())))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let show_percentages = map
+        .get(Value::String("collectives".into()))
+        .and_then(Value::as_mapping)
+        .and_then(|c| c.get(Value::String("showPercentages".into())))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    Ok(ChartSpec {
+        kind,
+        title,
+        show_legend,
+        show_percentages,
+        labels,
+        series,
+    })
+}
+
+/// Serialize a `ChartSpec` back to clean YAML.
+pub fn serialize_chart_spec(spec: &ChartSpec) -> String {
+    let mut out = String::new();
+    let emit_type = if spec.kind == ChartKind::Area {
+        "line"
+    } else {
+        spec.kind.as_str()
+    };
+    out.push_str(&format!("type: {emit_type}\n"));
+    out.push_str("data:\n");
+    out.push_str("  labels:\n");
+    for label in &spec.labels {
+        out.push_str(&format!("    - {}\n", yaml_quote(label)));
+    }
+    out.push_str("  datasets:\n");
+    for s in &spec.series {
+        out.push_str(&format!("    - label: {}\n", yaml_quote(&s.label)));
+        let vals = s
+            .values
+            .iter()
+            .map(|v| format_number(*v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("      data: [{vals}]\n"));
+        if spec.kind == ChartKind::Bar || spec.kind.is_pie() {
+            let cols = s
+                .slice_colors
+                .iter()
+                .map(|c| yaml_quote(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("      backgroundColor: [{cols}]\n"));
+        } else {
+            out.push_str(&format!("      borderColor: {}\n", yaml_quote(&s.color)));
+            out.push_str(&format!(
+                "      fill: {}\n",
+                if spec.kind == ChartKind::Area || s.fill {
+                    "true"
+                } else {
+                    "false"
+                }
+            ));
+        }
+    }
+    out.push_str("options:\n  plugins:\n");
+    if let Some(title) = &spec.title {
+        out.push_str(&format!(
+            "    title:\n      display: true\n      text: {}\n",
+            yaml_quote(title)
+        ));
+    }
+    out.push_str(&format!(
+        "    legend:\n      display: {}\n",
+        if spec.show_legend { "true" } else { "false" }
+    ));
+    out.push_str(&format!(
+        "collectives:\n  showPercentages: {}\n",
+        if spec.show_percentages {
+            "true"
+        } else {
+            "false"
+        }
+    ));
+    out
+}
+
+/// Compute pie/doughnut percentage shares for visible positive finite values (`pieShares` parity).
+pub fn pie_shares(values: &[f64], visible: &[bool]) -> Vec<f64> {
+    let total: f64 = values
+        .iter()
+        .enumerate()
+        .filter(|&(i, v)| *visible.get(i).unwrap_or(&true) && v.is_finite() && *v > 0.0)
+        .map(|(_, v)| *v)
+        .sum();
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if total > 0.0 && *visible.get(i).unwrap_or(&true) && v.is_finite() && *v > 0.0 {
+                (*v / total) * 100.0
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+pub fn format_percentage(value: f64) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    if (rounded.fract()).abs() < 1e-6 {
+        format!("{}%", rounded as i64)
+    } else {
+        format!("{rounded:.1}%")
+    }
+}
+
+/// Parse `#RRGGBB` / `#RGB` color into GPUI `Hsla`, falling back to `CHART_COLORS[0]`.
+pub fn parse_hex_hsla(input: &str) -> Hsla {
+    let hex = input.trim().trim_start_matches('#');
+    let value = if hex.len() == 6 {
+        u32::from_str_radix(hex, 16).ok()
+    } else if hex.len() == 3 {
+        let chars: Vec<char> = hex.chars().collect();
+        let expanded = format!("{0}{0}{1}{1}{2}{2}", chars[0], chars[1], chars[2]);
+        u32::from_str_radix(&expanded, 16).ok()
+    } else {
+        None
+    };
+    rgb(value.unwrap_or(0x4f8ef7)).into()
+}
+
+/// WCAG relative luminance contrast test (`> 0.179` -> dark text `#000000`, else `#ffffff`).
+pub fn wcag_prefers_dark_text(hex: &str) -> bool {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return false;
+    }
+    let Ok(v) = u32::from_str_radix(hex, 16) else {
+        return false;
+    };
+    let linear = |channel: u32| -> f64 {
+        let c = (channel as f64) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * linear((v >> 16) & 0xff)
+        + 0.7152 * linear((v >> 8) & 0xff)
+        + 0.0722 * linear(v & 0xff);
+    lum > 0.179
+}
+
+fn yaml_scalar_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn yaml_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Mapping(m) => m.get(Value::String("value".into())).and_then(yaml_number),
+        _ => None,
+    }
+}
+
+fn extract_color(val: Option<&Value>, index: usize, fallback: &str) -> String {
+    match val {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Sequence(seq)) if !seq.is_empty() => seq[index % seq.len()]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback.to_string()),
+        _ => fallback.to_string(),
+    }
+}
+
+fn yaml_quote(s: &str) -> String {
+    if s.is_empty()
+        || s.contains([':', '#', '[', ']', '{', '}', ',', '"', '\'', '\n'])
+        || s.starts_with(' ')
+        || s.ends_with(' ')
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn format_number(v: f64) -> String {
+    if v.fract().abs() < 1e-9 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in GPUI Chart Rendering (`BarChart`, `LineChart`, `AreaChart`, `PieChart`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ChartDatum {
+    label: SharedString,
+    values: Vec<f64>,
+    color: Hsla,
+}
+
+/// Render a parsed `ChartSpec` using `gpui-component`'s built-in chart elements.
+pub fn render_chart_plot(
+    id_seed: usize,
+    spec: &ChartSpec,
+    slice_visibility: Option<&[bool]>,
+) -> AnyElement {
+    let first_series = &spec.series[0];
+    let data: Vec<ChartDatum> = spec
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let values = spec
+                .series
+                .iter()
+                .map(|s| s.values.get(i).copied().unwrap_or(0.0))
+                .collect();
+            let color = parse_hex_hsla(
+                first_series
+                    .slice_colors
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or(CHART_COLORS[i % CHART_COLORS.len()]),
+            );
+            ChartDatum {
+                label: SharedString::from(label.clone()),
+                values,
+                color,
+            }
+        })
+        .collect();
+
+    match spec.kind {
+        ChartKind::Bar => BarChart::new(data)
+            .id(("collectives-bar", id_seed))
+            .band(|d| d.label.clone())
+            .value(|d| d.values.first().copied().unwrap_or(0.0))
+            .fill(|d, _, _, _| d.color)
+            .name(first_series.label.clone())
+            .appear(false)
+            .into_any_element(),
+        ChartKind::Line => LineChart::new(data)
+            .id(("collectives-line", id_seed))
+            .x(|d| d.label.clone())
+            .y(|d| d.values.first().copied().unwrap_or(0.0))
+            .stroke(parse_hex_hsla(&first_series.color))
+            .name(first_series.label.clone())
+            .dot()
+            .natural()
+            .appear(false)
+            .into_any_element(),
+        ChartKind::Area => {
+            let mut chart = AreaChart::new(data)
+                .id(("collectives-area", id_seed))
+                .x(|d| d.label.clone())
+                .appear(false);
+            for (s_idx, s) in spec.series.iter().enumerate() {
+                let stroke = parse_hex_hsla(&s.color);
+                chart = chart
+                    .y(move |d: &ChartDatum| d.values.get(s_idx).copied().unwrap_or(0.0))
+                    .stroke(stroke)
+                    .fill(stroke.opacity(0.25))
+                    .name(s.label.clone())
+                    .natural();
+            }
+            chart.into_any_element()
+        }
+        ChartKind::Pie | ChartKind::Doughnut => {
+            let visible: Vec<bool> = match slice_visibility {
+                Some(vis) => vis.to_vec(),
+                None => vec![true; spec.labels.len()],
+            };
+            let shares = pie_shares(&first_series.values, &visible);
+            let show_pct = spec.show_percentages;
+
+            #[derive(Clone)]
+            struct PieSlice {
+                label: SharedString,
+                value: f32,
+                share_text: SharedString,
+                color: Hsla,
+            }
+
+            let slices: Vec<PieSlice> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| *visible.get(i).unwrap_or(&true))
+                .filter_map(|(i, lbl)| {
+                    let v = first_series.values.get(i).copied().unwrap_or(0.0);
+                    if !v.is_finite() || v <= 0.0 {
+                        return None;
+                    }
+                    let color = parse_hex_hsla(
+                        first_series
+                            .slice_colors
+                            .get(i)
+                            .map(String::as_str)
+                            .unwrap_or(CHART_COLORS[i % CHART_COLORS.len()]),
+                    );
+                    Some(PieSlice {
+                        label: SharedString::from(lbl.clone()),
+                        value: v as f32,
+                        share_text: SharedString::from(format_percentage(
+                            shares.get(i).copied().unwrap_or(0.0),
+                        )),
+                        color,
+                    })
+                })
+                .collect();
+
+            let mut pie = PieChart::new(slices)
+                .id(("collectives-pie", id_seed))
+                .value(|s| s.value)
+                .color(|s| s.color)
+                .pad_angle(0.02)
+                .appear(false);
+            if spec.kind == ChartKind::Doughnut {
+                pie = pie.inner_radius_ratio(0.58);
+            }
+            if show_pct {
+                pie = pie.label(|s| SharedString::from(format!("{} ({})", s.label, s.share_text)));
+            }
+            pie.into_any_element()
+        }
+    }
+}
+
+/// Built-in `MarkdownPlugin` so `TextView::markdown` renders ```` ```chart ```` fenced
+/// blocks directly using `BarChart`, `LineChart`, `AreaChart`, and `PieChart`!
+#[derive(Default, Clone)]
+pub struct ChartMarkdownPlugin;
+
+impl ChartMarkdownPlugin {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Clone)]
+struct ParsedChartNode {
+    result: Result<ChartSpec, String>,
+    seed: usize,
+}
+
+impl MarkdownPlugin for ChartMarkdownPlugin {
+    fn is_block(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        "chart"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
+        if !code
+            .lang
+            .as_deref()
+            .is_some_and(|l| l.trim().eq_ignore_ascii_case("chart"))
+        {
+            return None;
+        }
+        let seed = node.position().map(|p| p.start.offset).unwrap_or(0);
+        let result = parse_chart_spec(&code.value);
+        let payload = ParsedChartNode { result, seed };
+        Some(
+            MarkdownNode::new("chart", payload)
+                .text("Chart")
+                .markdown(cx.node_source(node).unwrap_or(code.value.as_str())),
+        )
+    }
+
+    fn render(&self, node: &MarkdownNode, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(parsed) = node.data::<ParsedChartNode>() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        match &parsed.result {
+            Ok(spec) => v_flex()
+                .w_full()
+                .my_3()
+                .p_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .gap_2()
+                .children(spec.title.as_ref().map(|title| {
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(title.clone())
+                }))
+                .child(div().w_full().h(px(250.0)).child(render_chart_plot(
+                    parsed.seed,
+                    spec,
+                    None,
+                )))
+                .into_any_element(),
+            Err(err) => render_chart_error_box(err, cx),
+        }
+    }
+}
+
+pub fn render_chart_error_box(err: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .my_3()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.danger)
+        .bg(theme.danger.opacity(0.1))
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(theme.danger)
+                .child("Chart Config Error:"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(err.to_string()),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Interactive ChartBlockView (with toggleable legend & session-verified Edit/Delete)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum ChartWidgetEvent {
+    EditRequested {
+        session_key: String,
+        block_range: Range<usize>,
+        yaml_range: Range<usize>,
+        yaml: String,
+    },
+    DeleteRequested {
+        session_key: String,
+        block_range: Range<usize>,
+    },
+}
+
+/// Interactive chart block entity for `EditorView` (`EditRender` & `View`).
+pub struct ChartBlockView {
+    session_key: String,
+    block_range: Range<usize>,
+    yaml_range: Range<usize>,
+    yaml: String,
+    parsed: Result<ChartSpec, String>,
+    read_only: bool,
+    slice_visibility: Vec<bool>,
+}
+
+impl EventEmitter<ChartWidgetEvent> for ChartBlockView {}
+
+impl ChartBlockView {
+    pub fn new(
+        session_key: String,
+        block_range: Range<usize>,
+        yaml_range: Range<usize>,
+        yaml: String,
+        read_only: bool,
+    ) -> Self {
+        let parsed = parse_chart_spec(&yaml);
+        let len = parsed.as_ref().map(|s| s.labels.len()).unwrap_or(0);
+        Self {
+            session_key,
+            block_range,
+            yaml_range,
+            yaml,
+            parsed,
+            read_only,
+            slice_visibility: vec![true; len],
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        session_key: String,
+        block_range: Range<usize>,
+        yaml_range: Range<usize>,
+        yaml: String,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_key == session_key
+            && self.block_range == block_range
+            && self.yaml == yaml
+            && self.read_only == read_only
+        {
+            return;
+        }
+        let yaml_changed = self.yaml != yaml;
+        self.session_key = session_key;
+        self.block_range = block_range;
+        self.yaml_range = yaml_range;
+        self.yaml = yaml;
+        self.read_only = read_only;
+        if yaml_changed {
+            self.parsed = parse_chart_spec(&self.yaml);
+            let len = self.parsed.as_ref().map(|s| s.labels.len()).unwrap_or(0);
+            self.slice_visibility = vec![true; len];
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ChartBlockView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let read_only = self.read_only;
+        let seed = self.block_range.start;
+
+        let actions = (!read_only).then(|| {
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new(("chart-edit", seed))
+                        .xsmall()
+                        .ghost()
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.read_only {
+                                cx.emit(ChartWidgetEvent::EditRequested {
+                                    session_key: this.session_key.clone(),
+                                    block_range: this.block_range.clone(),
+                                    yaml_range: this.yaml_range.clone(),
+                                    yaml: this.yaml.clone(),
+                                });
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(("chart-delete", seed))
+                        .xsmall()
+                        .ghost()
+                        .label("Delete")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.read_only {
+                                cx.emit(ChartWidgetEvent::DeleteRequested {
+                                    session_key: this.session_key.clone(),
+                                    block_range: this.block_range.clone(),
+                                });
+                            }
+                        })),
+                )
+        });
+
+        let body = match &self.parsed {
+            Ok(spec) => {
+                let plot = div().w_full().h(px(250.0)).child(render_chart_plot(
+                    seed,
+                    spec,
+                    Some(&self.slice_visibility),
+                ));
+
+                // Interactive toggleable percentage legend for Pie / Doughnut charts
+                let legend = (spec.kind.is_pie() && spec.show_legend).then(|| {
+                    let shares = pie_shares(&spec.series[0].values, &self.slice_visibility);
+                    let show_pct = spec.show_percentages;
+                    h_flex().flex_wrap().gap_2().mt_2().children(
+                        spec.labels.iter().enumerate().map(|(idx, label)| {
+                            let visible = *self.slice_visibility.get(idx).unwrap_or(&true);
+                            let swatch = parse_hex_hsla(
+                                spec.series[0]
+                                    .slice_colors
+                                    .get(idx)
+                                    .map(String::as_str)
+                                    .unwrap_or(CHART_COLORS[idx % CHART_COLORS.len()]),
+                            );
+                            let pct = format_percentage(shares.get(idx).copied().unwrap_or(0.0));
+                            let mut btn = h_flex()
+                                .id(("chart-legend-item", seed * 100 + idx))
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(div().w(px(9.0)).h(px(9.0)).rounded(px(3.0)).bg(swatch))
+                                .child(label.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(slot) = this.slice_visibility.get_mut(idx) {
+                                        *slot = !*slot;
+                                        cx.notify();
+                                    }
+                                }));
+                            if show_pct {
+                                btn = btn.child(div().font_semibold().child(pct));
+                            }
+                            if !visible {
+                                btn = btn.opacity(0.45).line_through();
+                            }
+                            btn
+                        }),
+                    )
+                });
+
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(spec.title.clone().unwrap_or_default()),
+                            )
+                            .children(actions),
+                    )
+                    .child(plot)
+                    .children(legend)
+                    .into_any_element()
+            }
+            Err(err) => v_flex()
+                .w_full()
+                .gap_2()
+                .child(h_flex().w_full().justify_end().children(actions))
+                .child(render_chart_error_box(err, cx))
+                .into_any_element(),
+        };
+
+        v_flex()
+            .w_full()
+            .my_3()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yaml_and_json_chart_specs() {
+        let yaml = r#"
+type: pie
+data:
+  labels: [Alpha, Beta, Gamma]
+  datasets:
+    - label: Share
+      data: [25, 50, 25]
+options:
+  plugins:
+    title:
+      display: true
+      text: Distribution
+collectives:
+  showPercentages: true
+"#;
+        let spec = parse_chart_spec(yaml).unwrap();
+        assert_eq!(spec.kind, ChartKind::Pie);
+        assert_eq!(spec.title.as_deref(), Some("Distribution"));
+        assert_eq!(spec.labels, vec!["Alpha", "Beta", "Gamma"]);
+        assert_eq!(spec.series[0].values, vec![25.0, 50.0, 25.0]);
+
+        let json = r#"{"type":"doughnut","data":{"labels":["A","B"],"datasets":[{"data":[1,3]}]}}"#;
+        let d = parse_chart_spec(json).unwrap();
+        assert_eq!(d.kind, ChartKind::Doughnut);
+
+        let area = parse_chart_spec(
+            "type: line\ndata:\n  labels: [A]\n  datasets:\n    - data: [1]\n      fill: true\n",
+        )
+        .unwrap();
+        assert_eq!(area.kind, ChartKind::Area);
+
+        assert!(parse_chart_spec("- just\n- a\n- list").is_err());
+    }
+
+    #[test]
+    fn computes_pie_shares_and_wcag_contrast() {
+        let shares = pie_shares(&[25.0, 50.0, 25.0], &[true, false, true]);
+        assert_eq!(shares, vec![50.0, 0.0, 50.0]);
+        assert_eq!(format_percentage(33.34), "33.3%");
+        assert_eq!(format_percentage(50.0), "50%");
+
+        assert!(wcag_prefers_dark_text("#ffffff"));
+        assert!(!wcag_prefers_dark_text("#000000"));
+    }
+
+    #[test]
+    fn serializes_and_reparses_cleanly() {
+        let spec = parse_chart_spec("type: bar\ndata:\n  labels: [A, B]\n  datasets:\n    - label: Sales\n      data: [10, 20]\n").unwrap();
+        let yaml = serialize_chart_spec(&spec);
+        let reparsed = parse_chart_spec(&yaml).unwrap();
+        assert_eq!(reparsed.kind, ChartKind::Bar);
+        assert_eq!(reparsed.series[0].values, vec![10.0, 20.0]);
+    }
+}

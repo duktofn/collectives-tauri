@@ -1,0 +1,2308 @@
+//! Unified GPUI `EditorView` supporting Markdown (`EditRender` real-time Write,
+//! `View` Read, `EditSource` Source), standalone `.html`/`.htm` (`View` Read preview
+//! + `EditSource` Source), and 94+ code/text languages (`EditSource` & read-only `View`).
+//!
+//! Built directly on `gpui-component` primitives:
+//! - `TextView::markdown` (`FrontmatterPlugin`, `ChartMarkdownPlugin`, `raw_html(false)`,
+//!   `code_block_actions`, `on_task_toggle`, `on_link_click`)
+//! - `TextView::html` (standalone HTML sandboxed Read preview)
+//! - `BarChart` / `LineChart` / `AreaChart` / `PieChart` (via `ChartBlockView`)
+//! - `Table` / `TableHeader` / `TableBody` / `TableRow` / `TableHead` / `TableCell` (via `InteractiveTableWidget`)
+//! - `Editor` / `EditorState` + `InputHighlighter` (`syntect` + 17 custom grammars + live Markdown decorations)
+//! - `NativeMenu` (9-item right-click context menu)
+//! - `Button` (bottom-right floating `EditorModeSwitcher`)
+//! - `Scrollbar` (custom vertical scrollbar)
+
+use crate::actions::{
+    ContentSearch, CycleEditorMode, FormatDocument, InsertChart, InsertCodeBlock, InsertLink,
+    InsertTable, RefreshRender, SaveDocument, SetHeading0, SetHeading1, SetHeading2, SetHeading3,
+    SetHeading4, SetHeading5, SetHeading6, ToggleBold, ToggleBulletList, ToggleInlineCode,
+    ToggleItalic, ToggleOrderedList, ToggleStrikethrough, ToggleTaskList,
+};
+use crate::editor::chart::{ChartBlockView, ChartWidgetEvent};
+use crate::editor::commands::{
+    LinePrefixKind, TextEditResult, can_format_document, clamp_char_boundary, code_bracket_edit,
+    code_symmetric_backspace, duplicate_lines, format_document_source, handle_smart_enter,
+    in_fenced_code_body, indent_code_selection, indent_list_item, insert_markdown_link,
+    insert_soft_continuation_newline, is_inside_fenced_code, markdown_asymmetric_backspace,
+    markdown_asymmetric_delete, markdown_delimiter_edit, move_lines, smart_url_paste,
+    toggle_code_block, toggle_heading_level, toggle_line_prefix, toggle_task_list, toggle_wrap,
+};
+use crate::editor::highlight::{
+    collectives_highlighter_factory, resolve_language_for_path, syntect_language_token,
+    uses_custom_highlighter,
+};
+use crate::editor::html_preview::render_standalone_html_preview;
+use crate::editor::markdown::{
+    MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks, build_live_markdown_decorations,
+    build_markdown_text_view, extract_outline_headings, normalize_draft_on_exit,
+    parse_markdown_blocks,
+};
+use crate::editor::slash_menu::{
+    BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,
+    apply_builtin_slash_command, apply_custom_template_insertion, detect_slash_query,
+    filter_slash_items, validate_custom_template_revision,
+};
+use crate::editor::table::{InteractiveTableWidget, TableWidgetEvent};
+use crate::editor::wikilink::{
+    WIKILINK_URI_PREFIX, WikiLinkPreviewData, WikiLinkStatus, WikiLinkToken, decode_wikilink_href,
+    find_fragment_line,
+};
+use crate::types::{
+    DocumentFileKind, EditorMode, OutlineHeading, ThemeTokens, WikiLinkFragment, is_html_file_path,
+    is_html_preview_mode,
+};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{
+    Copy as InputCopy, Cut as InputCut, Editor, EditorState, InputEvent, Paste as InputPaste,
+    SelectAll as InputSelectAll, TextDecorationCollection,
+};
+use gpui_kit::component::native_menu::NativeMenu;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, div, px,
+};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+gpui_kit::actions!(
+    collectives_editor_menu,
+    [
+        SaveSelectionAsTemplate,
+        InsertChartBar,
+        InsertChartLine,
+        InsertChartArea,
+        InsertChartPie,
+        InsertChartDoughnut,
+    ]
+);
+
+/// Events emitted by `EditorView` for consumption by the shell/session layer.
+#[derive(Debug, Clone)]
+pub enum EditorViewEvent {
+    ContentChanged {
+        session_key: String,
+        content: String,
+    },
+    ModeChanged {
+        mode: EditorMode,
+    },
+    SaveRequested,
+    WikiLinkClicked {
+        token: WikiLinkToken,
+    },
+    SearchInNotesRequested {
+        query: String,
+    },
+    SaveSelectionAsTemplateRequested {
+        content: String,
+    },
+    EditChartRequested {
+        session_key: String,
+        block_range: Range<usize>,
+        yaml_range: Range<usize>,
+        yaml: String,
+    },
+    Notice {
+        message: String,
+    },
+}
+
+/// Allowed mode buttons for the floating bottom-right `EditorModeSwitcher`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeButtonSpec {
+    pub mode: EditorMode,
+    pub label: &'static str,
+}
+
+/// Exact mode-button visibility rules from `EditorModeSwitcher.tsx`.
+pub fn available_modes_for(
+    file_kind: DocumentFileKind,
+    path: Option<&str>,
+    read_only: bool,
+) -> Vec<ModeButtonSpec> {
+    if file_kind == DocumentFileKind::TextSource {
+        if is_html_file_path(path) {
+            if read_only {
+                vec![ModeButtonSpec {
+                    mode: EditorMode::View,
+                    label: "Read",
+                }]
+            } else {
+                vec![
+                    ModeButtonSpec {
+                        mode: EditorMode::View,
+                        label: "Read",
+                    },
+                    ModeButtonSpec {
+                        mode: EditorMode::EditSource,
+                        label: "Source",
+                    },
+                ]
+            }
+        } else {
+            vec![ModeButtonSpec {
+                mode: EditorMode::EditSource,
+                label: "Source",
+            }]
+        }
+    } else if read_only {
+        vec![ModeButtonSpec {
+            mode: EditorMode::View,
+            label: "Read",
+        }]
+    } else {
+        vec![
+            ModeButtonSpec {
+                mode: EditorMode::View,
+                label: "Read",
+            },
+            ModeButtonSpec {
+                mode: EditorMode::EditRender,
+                label: "Write",
+            },
+            ModeButtonSpec {
+                mode: EditorMode::EditSource,
+                label: "Source",
+            },
+        ]
+    }
+}
+
+/// Exact initial mode rule on file open (`documentSession.ts`).
+pub fn initial_mode_for_document(
+    file_kind: DocumentFileKind,
+    path: Option<&str>,
+    read_only: bool,
+    last_markdown_mode: EditorMode,
+) -> EditorMode {
+    if read_only {
+        return EditorMode::View;
+    }
+    match file_kind {
+        DocumentFileKind::TextSource => {
+            if is_html_file_path(path) {
+                EditorMode::View
+            } else {
+                EditorMode::EditSource
+            }
+        }
+        DocumentFileKind::Markdown => last_markdown_mode,
+    }
+}
+
+/// Whether the Render Refresh button should be visible (`App.tsx` `isRenderMode`).
+pub fn is_render_refresh_visible(
+    file_kind: Option<DocumentFileKind>,
+    path: Option<&str>,
+    mode: EditorMode,
+) -> bool {
+    if path.is_none() {
+        return false;
+    }
+    (file_kind == Some(DocumentFileKind::Markdown) && mode != EditorMode::EditSource)
+        || is_html_preview_mode(file_kind, path, mode)
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    source: String,
+    selection: Range<usize>,
+}
+
+/// Primary GPUI Editor view hosting real-time Markdown Write (`EditRender`),
+/// Markdown Read (`View`), Source/Code (`EditSource`), and standalone HTML Preview (`View`).
+pub struct EditorView {
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+
+    session_key: String,
+    file_path: Option<String>,
+    file_kind: DocumentFileKind,
+    mode: EditorMode,
+    last_markdown_mode: EditorMode,
+    read_only: bool,
+
+    source: String,
+    selection: Range<usize>,
+    blocks: Vec<MarkdownBlock>,
+    outline_headings: Vec<OutlineHeading>,
+    render_version: u64,
+    theme_tokens: ThemeTokens,
+
+    // Built-in `gpui-component` editor entities
+    source_editor: Entity<EditorState>,
+    source_editor_uses_custom_factory: bool,
+    active_block_editor: Entity<EditorState>,
+    active_block_decorations: Option<TextDecorationCollection>,
+    active_block_index: Option<usize>,
+    active_block_last_cursor: usize,
+    suppress_editor_sync: bool,
+
+    // Cached interactive block widgets (keyed by block start byte)
+    table_widgets: HashMap<usize, Entity<InteractiveTableWidget>>,
+    chart_widgets: HashMap<usize, Entity<ChartBlockView>>,
+    widget_subscriptions: Vec<Subscription>,
+    source_editor_subscription: Subscription,
+    _active_block_subscription: Subscription,
+
+    // Undo / Redo history for full-document operations (table, chart, task toggle, formatting)
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+
+    // Slash menu & Custom templates (`DEC-022`)
+    custom_templates: Vec<CustomTemplateEntry>,
+    slash_query: Option<SlashQuery>,
+    slash_items: Vec<SlashMenuItem>,
+    slash_selected_index: usize,
+
+    // WikiLink status resolver & preview popover
+    wikilink_status_resolver: Arc<dyn Fn(&str) -> WikiLinkStatus + Send + Sync>,
+    wikilink_preview: Option<WikiLinkPreviewData>,
+
+    // Code block copy button temporary feedback (`1500ms`)
+    copied_code_key: Option<String>,
+    copy_reset_task: Option<Task<()>>,
+}
+
+impl EventEmitter<EditorViewEvent> for EditorView {}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EditorView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let scroll_handle = ScrollHandle::new();
+
+        let source_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .searchable(true)
+                .soft_wrap(false)
+                .line_number(true)
+                .placeholder("Start writing…");
+            state.set_highlighter_factory(collectives_highlighter_factory(), cx);
+            state.set_highlighter("markdown", cx);
+            state
+        });
+
+        let active_block_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .soft_wrap(true)
+                .line_number(false)
+                .placeholder("Type Markdown or '/' for commands…");
+            state.set_highlighter_factory(collectives_highlighter_factory(), cx);
+            state.set_highlighter("markdown", cx);
+            state
+        });
+
+        let active_block_decorations = active_block_editor.update(cx, |state, cx| {
+            Some(state.create_decorations_collection(Vec::new(), cx))
+        });
+
+        let src_sub = cx.subscribe_in(
+            &source_editor,
+            window,
+            |this, editor, event: &InputEvent, window, cx| {
+                if this.suppress_editor_sync {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let new_text = editor.read(cx).value().to_string();
+                        let sel = editor.read(cx).selected_range();
+                        if new_text != this.source {
+                            this.source = new_text;
+                            this.selection = sel;
+                            this.rebuild_derived_state();
+                            this.refresh_slash_menu(cx);
+                            this.emit_content_changed(cx);
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { secondary, shift } => {
+                        if this.file_kind == DocumentFileKind::Markdown
+                            && !this.read_only
+                            && *secondary
+                        {
+                            this.apply_text_transform(toggle_task_list, window, cx);
+                        } else if *shift {
+                            let _ = shift;
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
+
+        let blk_sub = cx.subscribe_in(
+            &active_block_editor,
+            window,
+            |this, editor, event: &InputEvent, window, cx| {
+                if this.suppress_editor_sync {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        this.sync_active_block_into_document(editor.clone(), cx);
+                    }
+                    InputEvent::Blur => {
+                        this.commit_and_deactivate_active_block(window, cx);
+                    }
+                    InputEvent::PressEnter { secondary, .. } => {
+                        if *secondary && !this.read_only {
+                            this.apply_text_transform(toggle_task_list, window, cx);
+                        }
+                    }
+                    InputEvent::Focus => {
+                        this.update_active_block_decorations(cx);
+                    }
+                }
+            },
+        );
+
+        Self {
+            focus_handle,
+            scroll_handle,
+            session_key: String::new(),
+            file_path: None,
+            file_kind: DocumentFileKind::Markdown,
+            mode: EditorMode::EditRender,
+            last_markdown_mode: EditorMode::EditRender,
+            read_only: false,
+            source: String::new(),
+            selection: 0..0,
+            blocks: parse_markdown_blocks(""),
+            outline_headings: Vec::new(),
+            render_version: 0,
+            theme_tokens: ThemeTokens::default(),
+            source_editor,
+            source_editor_uses_custom_factory: true,
+            active_block_editor,
+            active_block_decorations,
+            active_block_index: None,
+            active_block_last_cursor: 0,
+            suppress_editor_sync: false,
+            table_widgets: HashMap::new(),
+            chart_widgets: HashMap::new(),
+            widget_subscriptions: Vec::new(),
+            source_editor_subscription: src_sub,
+            _active_block_subscription: blk_sub,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            custom_templates: Vec::new(),
+            slash_query: None,
+            slash_items: Vec::new(),
+            slash_selected_index: 0,
+            wikilink_status_resolver: Arc::new(|_| WikiLinkStatus::Resolved),
+            wikilink_preview: None,
+            copied_code_key: None,
+            copy_reset_task: None,
+        }
+    }
+
+    /// Open a document in this editor view, configuring mode, grammar, and history cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_document(
+        &mut self,
+        session_key: impl Into<String>,
+        path: Option<String>,
+        file_kind: DocumentFileKind,
+        content: impl Into<String>,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_key = session_key.into();
+        self.file_path = path;
+        self.file_kind = file_kind;
+        self.read_only = read_only;
+        self.mode = initial_mode_for_document(
+            file_kind,
+            self.file_path.as_deref(),
+            read_only,
+            self.last_markdown_mode,
+        );
+        self.source = content.into();
+        self.selection = 0..0;
+        self.active_block_index = None;
+        self.slash_query = None;
+        self.slash_items.clear();
+        self.wikilink_preview = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.table_widgets.clear();
+        self.chart_widgets.clear();
+        self.widget_subscriptions.clear();
+        self.rebuild_derived_state();
+
+        let lang = match file_kind {
+            DocumentFileKind::Markdown => "markdown",
+            DocumentFileKind::TextSource => self
+                .file_path
+                .as_deref()
+                .map(resolve_language_for_path)
+                .map(syntect_language_token)
+                .unwrap_or("plaintext"),
+        };
+
+        let needs_custom = uses_custom_highlighter(lang);
+        if needs_custom != self.source_editor_uses_custom_factory {
+            let new_source_editor = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx)
+                    .searchable(true)
+                    .soft_wrap(false)
+                    .line_number(true)
+                    .placeholder("Start writing…");
+                if needs_custom {
+                    state.set_highlighter_factory(collectives_highlighter_factory(), cx);
+                }
+                state.set_highlighter(lang, cx);
+                state
+            });
+            let new_sub = cx.subscribe_in(
+                &new_source_editor,
+                window,
+                |this, editor, event: &InputEvent, window, cx| {
+                    if this.suppress_editor_sync {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Change => {
+                            let new_text = editor.read(cx).value().to_string();
+                            let sel = editor.read(cx).selected_range();
+                            if new_text != this.source {
+                                this.source = new_text;
+                                this.selection = sel;
+                                this.rebuild_derived_state();
+                                this.refresh_slash_menu(cx);
+                                this.emit_content_changed(cx);
+                                cx.notify();
+                            }
+                        }
+                        InputEvent::PressEnter { secondary, .. }
+                            if this.file_kind == DocumentFileKind::Markdown
+                                && !this.read_only
+                                && *secondary =>
+                        {
+                            this.apply_text_transform(toggle_task_list, window, cx);
+                        }
+                        _ => {}
+                    }
+                },
+            );
+            self.source_editor = new_source_editor;
+            self.source_editor_subscription = new_sub;
+            self.source_editor_uses_custom_factory = needs_custom;
+        }
+
+        self.suppress_editor_sync = true;
+        self.source_editor.update(cx, |state, cx| {
+            state.set_value(self.source.clone(), window, cx);
+            state.set_highlighter(lang, cx);
+        });
+        self.suppress_editor_sync = false;
+        cx.notify();
+    }
+
+    pub fn set_theme_tokens(&mut self, tokens: ThemeTokens, cx: &mut Context<Self>) {
+        self.theme_tokens = tokens;
+        self.update_active_block_decorations(cx);
+        cx.notify();
+    }
+
+    pub fn set_custom_templates(
+        &mut self,
+        templates: Vec<CustomTemplateEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.custom_templates = templates;
+        self.refresh_slash_menu(cx);
+        cx.notify();
+    }
+
+    pub fn set_wikilink_status_resolver(
+        &mut self,
+        resolver: Arc<dyn Fn(&str) -> WikiLinkStatus + Send + Sync>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wikilink_status_resolver = resolver;
+        self.render_version = self.render_version.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn show_wikilink_preview(
+        &mut self,
+        preview: Option<WikiLinkPreviewData>,
+        cx: &mut Context<Self>,
+    ) {
+        self.wikilink_preview = preview;
+        cx.notify();
+    }
+
+    pub fn content(&self) -> &str {
+        &self.source
+    }
+
+    pub fn mode(&self) -> EditorMode {
+        self.mode
+    }
+
+    pub fn file_kind(&self) -> DocumentFileKind {
+        self.file_kind
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn outline_headings(&self) -> &[OutlineHeading] {
+        &self.outline_headings
+    }
+
+    /// Switch editor mode honoring Markdown, standalone HTML, code, and read-only rules.
+    pub fn set_mode(&mut self, next: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
+        let allowed =
+            available_modes_for(self.file_kind, self.file_path.as_deref(), self.read_only);
+        if !allowed.iter().any(|spec| spec.mode == next) {
+            return;
+        }
+        if self.mode == next {
+            return;
+        }
+        self.commit_and_deactivate_active_block(window, cx);
+        self.mode = next;
+        if self.file_kind == DocumentFileKind::Markdown && !self.read_only {
+            self.last_markdown_mode = next;
+        }
+        if next == EditorMode::EditSource {
+            self.sync_source_editor_from_doc(window, cx);
+        }
+        cx.emit(EditorViewEvent::ModeChanged { mode: next });
+        cx.notify();
+    }
+
+    /// Cleanly refresh rendered Markdown or HTML preview without losing document text or undo history.
+    pub fn refresh_render(&mut self, cx: &mut Context<Self>) {
+        self.render_version = self.render_version.wrapping_add(1);
+        self.rebuild_derived_state();
+        self.table_widgets.clear();
+        self.chart_widgets.clear();
+        self.widget_subscriptions.clear();
+        cx.notify();
+    }
+
+    /// Apply a verified YAML body update from the external `ChartEditorDialog`.
+    pub fn apply_chart_yaml_update(
+        &mut self,
+        expected_session_key: &str,
+        yaml_range: Range<usize>,
+        new_yaml: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only
+            || self.session_key != expected_session_key
+            || yaml_range.start > yaml_range.end
+            || yaml_range.end > self.source.len()
+        {
+            return false;
+        }
+        self.push_undo_snapshot();
+        let mut replacement = new_yaml.to_string();
+        if !replacement.is_empty() && !replacement.ends_with('\n') {
+            replacement.push('\n');
+        }
+        let mut updated = String::with_capacity(self.source.len() + replacement.len());
+        updated.push_str(&self.source[..yaml_range.start]);
+        updated.push_str(&replacement);
+        updated.push_str(&self.source[yaml_range.end..]);
+        self.replace_document(updated, yaml_range.start..yaml_range.start, window, cx);
+        true
+    }
+
+    /// Navigate to a `#heading` or `#^blockId` fragment inside the active document.
+    pub fn navigate_to_fragment(
+        &mut self,
+        fragment: &WikiLinkFragment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(line_idx) = find_fragment_line(&self.source, fragment) {
+            self.navigate_to_position(line_idx + 1, 0, window, cx);
+        }
+    }
+
+    /// Navigate to a 1-based `line_number` and UTF-16 column (switches HTML Read preview -> Source).
+    pub fn navigate_to_position(
+        &mut self,
+        line_number: usize,
+        column_utf16: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode)
+            && !self.read_only
+        {
+            self.set_mode(EditorMode::EditSource, window, cx);
+        }
+        let lines = crate::editor::commands::all_line_bounds(&self.source);
+        let idx = line_number
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1));
+        let (ls, le) = lines[idx];
+        let mut byte_col = 0usize;
+        let mut utf16_seen = 0usize;
+        for ch in self.source[ls..le].chars() {
+            if utf16_seen >= column_utf16 {
+                break;
+            }
+            utf16_seen += ch.len_utf16();
+            byte_col += ch.len_utf8();
+        }
+        let target = (ls + byte_col).min(le);
+        self.selection = target..target;
+
+        if self.mode == EditorMode::EditSource {
+            self.source_editor.update(cx, |state, cx| {
+                state.set_selected_range(target..target, cx);
+                state.focus(window, cx);
+            });
+        } else if self.mode == EditorMode::EditRender
+            && !self.read_only
+            && let Some(block_idx) = self
+                .blocks
+                .iter()
+                .position(|b| target >= b.range.start && target <= b.range.end)
+        {
+            let rel = target.saturating_sub(self.blocks[block_idx].range.start);
+            self.activate_block(block_idx, Some(rel), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Format JSON/HTML source document (`documentFormatting.ts` parity).
+    pub fn format_document(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let Some(path) = self.file_path.as_deref() else {
+            return Ok(false);
+        };
+        if self.read_only || !can_format_document(path) {
+            return Ok(false);
+        }
+        let formatted = format_document_source(&self.source, path)?;
+        if formatted != self.source {
+            self.push_undo_snapshot();
+            let caret = self.selection.end.min(formatted.len());
+            self.replace_document(formatted, caret..caret, window, cx);
+        }
+        Ok(true)
+    }
+
+    /// Undo the last full-document snapshot (tables, charts, formatting, tasks, templates).
+    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(UndoEntry {
+            source: self.source.clone(),
+            selection: self.selection.clone(),
+        });
+        self.replace_document(prev.source, prev.selection, window, cx);
+        true
+    }
+
+    /// Redo the last undone snapshot.
+    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(UndoEntry {
+            source: self.source.clone(),
+            selection: self.selection.clone(),
+        });
+        self.replace_document(next.source, next.selection, window, cx);
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Real-time Live Block Activation (`EditRender` Write mode)
+    // -----------------------------------------------------------------------
+
+    fn activate_block(
+        &mut self,
+        block_index: usize,
+        cursor_in_block: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only || self.mode != EditorMode::EditRender {
+            return;
+        }
+        if self.active_block_index == Some(block_index) {
+            return;
+        }
+        self.commit_and_deactivate_active_block(window, cx);
+
+        let Some(block) = self.blocks.get(block_index) else {
+            return;
+        };
+        let block_text = self.source[block.range.clone()].to_string();
+        let caret = cursor_in_block
+            .unwrap_or(block_text.len())
+            .min(block_text.len());
+        let block_start = block.range.start;
+
+        self.active_block_index = Some(block_index);
+        self.active_block_last_cursor = caret;
+        self.selection = (block_start + caret)..(block_start + caret);
+
+        self.suppress_editor_sync = true;
+        self.active_block_editor.update(cx, |state, cx| {
+            state.set_value(block_text, window, cx);
+            state.set_selected_range(caret..caret, cx);
+            state.focus(window, cx);
+        });
+        self.suppress_editor_sync = false;
+        self.update_active_block_decorations(cx);
+        cx.notify();
+    }
+
+    fn sync_active_block_into_document(
+        &mut self,
+        editor: Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block_idx) = self.active_block_index else {
+            return;
+        };
+        let Some(block) = self.blocks.get(block_idx).cloned() else {
+            return;
+        };
+
+        let mut new_block_text = editor.read(cx).value().to_string();
+        let sel = editor.read(cx).selected_range();
+
+        // Trailing-whitespace draft exit normalization (`DEC-002`) when cursor leaves draft within block
+        if sel.start == sel.end
+            && sel.start != self.active_block_last_cursor
+            && let Some(normalized) =
+                normalize_draft_on_exit(&new_block_text, self.active_block_last_cursor, sel.start)
+        {
+            new_block_text = normalized.new_text;
+        }
+        self.active_block_last_cursor = sel.start;
+
+        let old_slice = &self.source[block.range.clone()];
+        if old_slice != new_block_text {
+            let mut next_source = String::with_capacity(
+                self.source.len() - (block.range.end - block.range.start) + new_block_text.len(),
+            );
+            next_source.push_str(&self.source[..block.range.start]);
+            next_source.push_str(&new_block_text);
+            next_source.push_str(&self.source[block.range.end..]);
+            let delta_end = block.range.start + new_block_text.len();
+            self.source = next_source;
+            self.selection = (block.range.start + sel.start)..(block.range.start + sel.end);
+            // Update active block end in place without tearing down the active editor mid-keystroke
+            self.blocks[block_idx].range.end = delta_end;
+            let shift: isize =
+                new_block_text.len() as isize - (block.range.end - block.range.start) as isize;
+            for later in &mut self.blocks[block_idx + 1..] {
+                later.range.start = (later.range.start as isize + shift).max(0) as usize;
+                later.range.end = (later.range.end as isize + shift).max(0) as usize;
+            }
+            self.outline_headings = extract_outline_headings(&self.source);
+            self.emit_content_changed(cx);
+        } else {
+            self.selection = (block.range.start + sel.start)..(block.range.start + sel.end);
+        }
+
+        self.update_active_block_decorations(cx);
+        self.refresh_slash_menu(cx);
+        cx.notify();
+    }
+
+    fn commit_and_deactivate_active_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(block_idx) = self.active_block_index.take() else {
+            return;
+        };
+        if let Some(block) = self.blocks.get(block_idx) {
+            let current_block_text = &self.source[block.range.clone()];
+            // Commit any trailing-whitespace draft when leaving the active block (`DEC-002`)
+            if let Some(normalized) = normalize_draft_on_exit(
+                current_block_text,
+                self.active_block_last_cursor,
+                current_block_text.len(),
+            ) {
+                let mut next = String::with_capacity(self.source.len());
+                next.push_str(&self.source[..block.range.start]);
+                next.push_str(&normalized.new_text);
+                next.push_str(&self.source[block.range.end..]);
+                self.source = next;
+                self.emit_content_changed(cx);
+            }
+        }
+        self.slash_query = None;
+        self.slash_items.clear();
+        self.rebuild_derived_state();
+        let _ = window;
+        cx.notify();
+    }
+
+    fn update_active_block_decorations(&mut self, cx: &mut Context<Self>) {
+        let Some(collection) = self.active_block_decorations.as_ref() else {
+            return;
+        };
+        let (text, sel) = {
+            let editor = self.active_block_editor.read(cx);
+            (editor.value().to_string(), editor.selected_range())
+        };
+        let decs = build_live_markdown_decorations(&text, &sel, self.theme_tokens.is_dark);
+        collection.set(decs, cx);
+    }
+
+    // -----------------------------------------------------------------------
+    // Document Mutation Helpers
+    // -----------------------------------------------------------------------
+
+    fn push_undo_snapshot(&mut self) {
+        self.undo_stack.push(UndoEntry {
+            source: self.source.clone(),
+            selection: self.selection.clone(),
+        });
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn replace_document(
+        &mut self,
+        new_source: String,
+        new_selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source = new_source;
+        self.selection = clamp_char_boundary(&self.source, new_selection.start)
+            ..clamp_char_boundary(&self.source, new_selection.end);
+        self.rebuild_derived_state();
+        self.sync_source_editor_from_doc(window, cx);
+        if let Some(active_idx) = self.active_block_index {
+            if let Some(block) = self.blocks.get(active_idx) {
+                let rel_start = self
+                    .selection
+                    .start
+                    .saturating_sub(block.range.start)
+                    .min(block.range.len());
+                let rel_end = self
+                    .selection
+                    .end
+                    .saturating_sub(block.range.start)
+                    .min(block.range.len());
+                self.suppress_editor_sync = true;
+                self.active_block_editor.update(cx, |state, cx| {
+                    state.set_value(self.source[block.range.clone()].to_string(), window, cx);
+                    state.set_selected_range(rel_start..rel_end, cx);
+                });
+                self.suppress_editor_sync = false;
+                self.update_active_block_decorations(cx);
+            } else {
+                self.active_block_index = None;
+            }
+        }
+        self.emit_content_changed(cx);
+        cx.notify();
+    }
+
+    fn sync_source_editor_from_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_editor_sync = true;
+        self.source_editor.update(cx, |state, cx| {
+            state.set_value(self.source.clone(), window, cx);
+            state.set_selected_range(self.selection.clone(), cx);
+        });
+        self.suppress_editor_sync = false;
+    }
+
+    fn rebuild_derived_state(&mut self) {
+        if self.file_kind == DocumentFileKind::Markdown {
+            self.blocks = parse_markdown_blocks(&self.source);
+            self.outline_headings = extract_outline_headings(&self.source);
+        } else {
+            self.blocks.clear();
+            self.outline_headings.clear();
+        }
+    }
+
+    fn emit_content_changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(EditorViewEvent::ContentChanged {
+            session_key: self.session_key.clone(),
+            content: self.source.clone(),
+        });
+    }
+
+    fn current_selection(&self, cx: &App) -> Range<usize> {
+        if self.mode == EditorMode::EditSource {
+            return self.source_editor.read(cx).selected_range();
+        }
+        if let Some(idx) = self.active_block_index
+            && let Some(block) = self.blocks.get(idx)
+        {
+            let rel = self.active_block_editor.read(cx).selected_range();
+            return (block.range.start + rel.start)..(block.range.start + rel.end);
+        }
+        self.selection.clone()
+    }
+
+    fn apply_text_transform(
+        &mut self,
+        transform: impl FnOnce(&str, Range<usize>) -> Option<TextEditResult>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let sel = self.current_selection(cx);
+        if let Some(res) = transform(&self.source, sel) {
+            self.push_undo_snapshot();
+            self.replace_document(res.new_text, res.new_selection, window, cx);
+        }
+    }
+
+    fn apply_markdown_formatting(
+        &mut self,
+        transform: impl FnOnce(&str, Range<usize>) -> Option<TextEditResult>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only || self.file_kind != DocumentFileKind::Markdown {
+            return;
+        }
+        let sel = self.current_selection(cx);
+        if is_inside_fenced_code(&self.source, sel.start) {
+            return;
+        }
+        self.apply_text_transform(transform, window, cx);
+    }
+
+    fn insert_builtin_template(
+        &mut self,
+        cmd: BuiltinSlashCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.current_selection(cx);
+        if let Some(res) =
+            apply_builtin_slash_command(&self.source, sel, cmd, self.file_kind, self.read_only)
+        {
+            self.push_undo_snapshot();
+            self.replace_document(res.new_text, res.new_selection, window, cx);
+        } else {
+            cx.emit(EditorViewEvent::Notice {
+                message: "Place the cursor in editable Markdown outside a code block.".into(),
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Slash Menu & Custom Template Execution (`DEC-022`)
+    // -----------------------------------------------------------------------
+
+    fn refresh_slash_menu(&mut self, cx: &App) {
+        if self.read_only || self.mode == EditorMode::View {
+            self.slash_query = None;
+            self.slash_items.clear();
+            return;
+        }
+        let sel = self.current_selection(cx);
+        if sel.start != sel.end {
+            self.slash_query = None;
+            self.slash_items.clear();
+            return;
+        }
+        if let Some(q) = detect_slash_query(&self.source, sel.start, self.file_kind, self.read_only)
+        {
+            let items = filter_slash_items(&q.query, &self.custom_templates);
+            if items.is_empty() {
+                self.slash_query = None;
+                self.slash_items.clear();
+            } else {
+                self.slash_selected_index = self.slash_selected_index.min(items.len() - 1);
+                self.slash_query = Some(q);
+                self.slash_items = items;
+            }
+        } else {
+            self.slash_query = None;
+            self.slash_items.clear();
+        }
+    }
+
+    fn accept_slash_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = self.slash_query.clone() else {
+            return;
+        };
+        let Some(item) = self.slash_items.get(index).cloned() else {
+            return;
+        };
+        self.slash_query = None;
+        self.slash_items.clear();
+
+        let result = match item.kind {
+            SlashMenuItemKind::Builtin(cmd) => apply_builtin_slash_command(
+                &self.source,
+                query.range,
+                cmd,
+                self.file_kind,
+                self.read_only,
+            ),
+            SlashMenuItemKind::CustomTemplate(entry) => {
+                match validate_custom_template_revision(&entry, &self.custom_templates) {
+                    Ok(live) => apply_custom_template_insertion(
+                        &self.source,
+                        query.range,
+                        &live.content,
+                        self.file_kind,
+                        self.read_only,
+                    ),
+                    Err(msg) => {
+                        cx.emit(EditorViewEvent::Notice {
+                            message: msg.to_string(),
+                        });
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(res) = result {
+            self.push_undo_snapshot();
+            self.replace_document(res.new_text, res.new_selection, window, cx);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 9-Item Right-Click Context Menu (`EditorSurface.tsx` parity)
+    // -----------------------------------------------------------------------
+
+    fn build_context_menu(&self, cx: &App) -> NativeMenu {
+        let sel = self.current_selection(cx);
+        let has_selection = sel.start != sel.end;
+        let editable = !self.read_only && self.mode != EditorMode::View;
+        let is_md_editable = editable
+            && self.file_kind == DocumentFileKind::Markdown
+            && !is_inside_fenced_code(&self.source, sel.start);
+
+        let heading_submenu = NativeMenu::new()
+            .menu("Header 1", Box::new(SetHeading1))
+            .menu("Header 2", Box::new(SetHeading2))
+            .menu("Header 3", Box::new(SetHeading3));
+
+        let chart_submenu = NativeMenu::new()
+            .menu("Bar", Box::new(InsertChartBar))
+            .menu("Line", Box::new(InsertChartLine))
+            .menu("Area", Box::new(InsertChartArea))
+            .menu("Pie", Box::new(InsertChartPie))
+            .menu("Doughnut", Box::new(InsertChartDoughnut));
+
+        NativeMenu::new()
+            .menu("Search in notes", Box::new(ContentSearch))
+            .menu_with_disabled(
+                "Save selection as new template",
+                !editable || !has_selection,
+                Box::new(SaveSelectionAsTemplate),
+            )
+            .menu_with_disabled("Copy", !has_selection, Box::new(InputCopy))
+            .menu_with_disabled("Cut", !editable || !has_selection, Box::new(InputCut))
+            .menu_with_disabled("Paste", !editable, Box::new(InputPaste))
+            .separator()
+            .menu("Select All", Box::new(InputSelectAll))
+            .separator()
+            .submenu("Heading", heading_submenu)
+            .menu_with_disabled("Table", !is_md_editable, Box::new(InsertTable))
+            .submenu("Chart", chart_submenu)
+    }
+
+    // -----------------------------------------------------------------------
+    // Sync & Build Interactive Block Widgets (`Table` & `Chart`)
+    // -----------------------------------------------------------------------
+
+    fn ensure_table_widget(
+        &mut self,
+        table: &crate::editor::table::TableModel,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<InteractiveTableWidget> {
+        let key = table.from;
+        if let Some(existing) = self.table_widgets.get(&key) {
+            existing.update(cx, |w, cx| w.sync_table(table.clone(), read_only, cx));
+            return existing.clone();
+        }
+        let widget = cx.new(|_| InteractiveTableWidget::new(table.clone(), read_only));
+        let sub = cx.subscribe(&widget, |this, _, event: &TableWidgetEvent, cx| {
+            let TableWidgetEvent::TableChanged {
+                from,
+                to,
+                replacement,
+            } = event;
+            if this.read_only || *from > *to || *to > this.source.len() {
+                return;
+            }
+            this.push_undo_snapshot();
+            let mut next = String::with_capacity(this.source.len() + replacement.len());
+            next.push_str(&this.source[..*from]);
+            next.push_str(replacement);
+            next.push_str(&this.source[*to..]);
+            this.source = next;
+            this.rebuild_derived_state();
+            this.emit_content_changed(cx);
+            cx.notify();
+        });
+        self.widget_subscriptions.push(sub);
+        self.table_widgets.insert(key, widget.clone());
+        widget
+    }
+
+    fn ensure_chart_widget(
+        &mut self,
+        block_range: Range<usize>,
+        yaml_range: Range<usize>,
+        yaml: &str,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChartBlockView> {
+        let key = block_range.start;
+        let session_key = self.session_key.clone();
+        if let Some(existing) = self.chart_widgets.get(&key) {
+            existing.update(cx, |w, cx| {
+                w.sync(
+                    session_key,
+                    block_range.clone(),
+                    yaml_range.clone(),
+                    yaml.to_string(),
+                    read_only,
+                    cx,
+                )
+            });
+            return existing.clone();
+        }
+        let widget = cx.new(|_| {
+            ChartBlockView::new(
+                session_key,
+                block_range.clone(),
+                yaml_range.clone(),
+                yaml.to_string(),
+                read_only,
+            )
+        });
+        let sub = cx.subscribe(
+            &widget,
+            |this, _, event: &ChartWidgetEvent, cx| match event {
+                ChartWidgetEvent::EditRequested {
+                    session_key,
+                    block_range,
+                    yaml_range,
+                    yaml,
+                } => {
+                    if !this.read_only && *session_key == this.session_key {
+                        cx.emit(EditorViewEvent::EditChartRequested {
+                            session_key: session_key.clone(),
+                            block_range: block_range.clone(),
+                            yaml_range: yaml_range.clone(),
+                            yaml: yaml.clone(),
+                        });
+                    }
+                }
+                ChartWidgetEvent::DeleteRequested {
+                    session_key,
+                    block_range,
+                } => {
+                    if !this.read_only
+                        && *session_key == this.session_key
+                        && block_range.start <= block_range.end
+                        && block_range.end <= this.source.len()
+                    {
+                        this.push_undo_snapshot();
+                        let mut next = String::with_capacity(this.source.len());
+                        next.push_str(&this.source[..block_range.start]);
+                        next.push_str(&this.source[block_range.end..]);
+                        this.source = next;
+                        this.selection = block_range.start..block_range.start;
+                        this.rebuild_derived_state();
+                        this.emit_content_changed(cx);
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self.widget_subscriptions.push(sub);
+        self.chart_widgets.insert(key, widget.clone());
+        widget
+    }
+
+    fn make_text_view_hooks(
+        &self,
+        block_offset: usize,
+        read_only: bool,
+        cx: &Context<Self>,
+    ) -> MarkdownTextViewHooks {
+        let weak = cx.entity().downgrade();
+        let status_lookup = self.wikilink_status_resolver.clone();
+        let copied_code_key = self.copied_code_key.clone();
+
+        let weak_link = weak.clone();
+        let on_link_click = Arc::new(
+            move |url: &SharedString,
+                  _event: &gpui_kit::ClickEvent,
+                  _window: &mut Window,
+                  cx: &mut App| {
+                if url.starts_with(WIKILINK_URI_PREFIX) {
+                    if let Some((token, _)) = decode_wikilink_href(url.as_ref()) {
+                        let _ = weak_link.update(cx, |_, cx| {
+                            cx.emit(EditorViewEvent::WikiLinkClicked { token });
+                        });
+                    }
+                } else {
+                    cx.open_url(url.as_ref());
+                }
+            },
+        );
+
+        let weak_copy = weak.clone();
+        let on_code_copy = Arc::new(
+            move |key: String, body: String, _window: &mut Window, cx: &mut App| {
+                cx.write_to_clipboard(ClipboardItem::new_string(body));
+                let _ = weak_copy.update(cx, |this, cx| {
+                    this.copied_code_key = Some(key);
+                    this.copy_reset_task = Some(cx.spawn(async move |w, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1500))
+                            .await;
+                        let _ = w.update(cx, |this, cx| {
+                            this.copied_code_key = None;
+                            cx.notify();
+                        });
+                    }));
+                    cx.emit(EditorViewEvent::Notice {
+                        message: "Code copied to clipboard.".into(),
+                    });
+                    cx.notify();
+                });
+            },
+        );
+
+        let on_task_toggle = if !read_only {
+            let weak_task = weak.clone();
+            Some(Arc::new(
+                move |event: &gpui_kit::component::text::TaskToggleEvent,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let marker = event.marker_range();
+                    let checked = event.checked();
+                    let _ = weak_task.update(cx, |this, cx| {
+                        if this.read_only {
+                            return;
+                        }
+                        let abs_start = block_offset + marker.start;
+                        let abs_end = block_offset + marker.end;
+                        if abs_end <= this.source.len() && abs_end - abs_start == 3 {
+                            this.push_undo_snapshot();
+                            let replacement = if checked { "[x]" } else { "[ ]" };
+                            let mut next = String::with_capacity(this.source.len());
+                            next.push_str(&this.source[..abs_start]);
+                            next.push_str(replacement);
+                            next.push_str(&this.source[abs_end..]);
+                            this.source = next;
+                            this.rebuild_derived_state();
+                            this.emit_content_changed(cx);
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+                as Arc<
+                    dyn Fn(&gpui_kit::component::text::TaskToggleEvent, &mut Window, &mut App)
+                        + Send
+                        + Sync,
+                >)
+        } else {
+            None
+        };
+
+        MarkdownTextViewHooks {
+            read_only,
+            status_lookup,
+            on_link_click,
+            on_task_toggle,
+            on_code_copy,
+            copied_code_key,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Render Surfaces
+    // -----------------------------------------------------------------------
+
+    fn render_write_live_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.blocks.clone();
+        let active_idx = self.active_block_index;
+        let max_width = if self.theme_tokens.note_layout_wide {
+            None
+        } else {
+            Some(px(self.theme_tokens.note_width.max(480.0)))
+        };
+        let is_markdown = self.file_kind == DocumentFileKind::Markdown;
+        let read_only = self.read_only;
+        let weak_paste = cx.entity().downgrade();
+        let weak_menu = cx.entity().downgrade();
+
+        let mut column = v_flex().w_full().gap_2().pb(px(88.0));
+        if let Some(w) = max_width {
+            column = column.max_w(w).mx_auto();
+        }
+
+        for block in blocks {
+            let block_idx = block.index;
+            let is_active = active_idx == Some(block_idx);
+
+            if is_active {
+                let block_slice = &self.source[block.range.clone()];
+                let line_count = block_slice.split('\n').count().max(1);
+                let editor_height = px(((line_count as f32) * 24.0 + 16.0).clamp(40.0, 480.0));
+                let active_editor = Editor::new(&self.active_block_editor)
+                    .h(editor_height)
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(read_only)
+                    .context_menu({
+                        let weak_menu = weak_menu.clone();
+                        move |_menu, _window, cx| {
+                            weak_menu
+                                .read_with(cx, |this, cx| this.build_context_menu(cx))
+                                .unwrap_or_default()
+                        }
+                    })
+                    .on_paste({
+                        let weak_paste = weak_paste.clone();
+                        move |item, window, cx| {
+                            let Some(clip_text) = item.text() else {
+                                return false;
+                            };
+                            weak_paste
+                                .update(cx, |this, cx| {
+                                    let sel = this.current_selection(cx);
+                                    if let Some(res) = smart_url_paste(
+                                        &this.source,
+                                        sel,
+                                        &clip_text,
+                                        is_markdown,
+                                        this.read_only,
+                                    ) {
+                                        this.push_undo_snapshot();
+                                        this.replace_document(
+                                            res.new_text,
+                                            res.new_selection,
+                                            window,
+                                            cx,
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false)
+                        }
+                    });
+
+                column = column.child(
+                    div()
+                        .id(("live-block-active", block_idx))
+                        .w_full()
+                        .rounded_md()
+                        .bg(cx.theme().secondary.opacity(0.35))
+                        .px_2()
+                        .py_1()
+                        .child(active_editor),
+                );
+                continue;
+            }
+
+            // Inactive block renders live in real time using built-in GPUI components!
+            match &block.kind {
+                MarkdownBlockKind::Table(table) => {
+                    let widget = self.ensure_table_widget(table, false, cx);
+                    column = column.child(div().w_full().child(widget));
+                }
+                MarkdownBlockKind::Chart {
+                    yaml_range, yaml, ..
+                } => {
+                    let widget = self.ensure_chart_widget(
+                        block.range.clone(),
+                        yaml_range.clone(),
+                        yaml,
+                        false,
+                        cx,
+                    );
+                    column = column.child(div().w_full().child(widget));
+                }
+                _ => {
+                    let slice = self.source[block.range.clone()].to_string();
+                    let hooks = self.make_text_view_hooks(block.range.start, false, cx);
+                    let tv = build_markdown_text_view(
+                        (
+                            "live-md-block",
+                            block_idx + self.render_version as usize * 10_000,
+                        ),
+                        &slice,
+                        hooks,
+                    );
+                    column = column.child(
+                        div()
+                            .id(("live-block-rendered", block_idx))
+                            .w_full()
+                            .cursor_text()
+                            .rounded_sm()
+                            .px_1()
+                            .child(tv)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.activate_block(block_idx, None, window, cx);
+                                }),
+                            ),
+                    );
+                }
+            }
+        }
+
+        // Trailing click zone to append/activate last block effortlessly
+        let last_idx = self.blocks.len().saturating_sub(1);
+        column = column.child(
+            div()
+                .id("live-block-tail-click")
+                .w_full()
+                .min_h(px(120.0))
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.activate_block(last_idx, None, window, cx);
+                    }),
+                ),
+        );
+
+        div()
+            .id("editor-live-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .px(px(40.0))
+            .py(px(24.0))
+            .child(column)
+            .into_any_element()
+    }
+
+    fn render_read_markdown_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.blocks.clone();
+        let max_width = if self.theme_tokens.note_layout_wide {
+            None
+        } else {
+            Some(px(self.theme_tokens.note_width.max(480.0)))
+        };
+
+        let mut column = v_flex().w_full().gap_2().pb(px(88.0));
+        if let Some(w) = max_width {
+            column = column.max_w(w).mx_auto();
+        }
+
+        for block in blocks {
+            match &block.kind {
+                MarkdownBlockKind::Table(table) => {
+                    let widget = self.ensure_table_widget(table, true, cx);
+                    column = column.child(div().w_full().child(widget));
+                }
+                MarkdownBlockKind::Chart {
+                    yaml_range, yaml, ..
+                } => {
+                    let widget = self.ensure_chart_widget(
+                        block.range.clone(),
+                        yaml_range.clone(),
+                        yaml,
+                        true,
+                        cx,
+                    );
+                    column = column.child(div().w_full().child(widget));
+                }
+                _ => {
+                    let slice = self.source[block.range.clone()].to_string();
+                    let hooks = self.make_text_view_hooks(block.range.start, true, cx);
+                    let tv = build_markdown_text_view(
+                        (
+                            "read-md-block",
+                            block.index + self.render_version as usize * 10_000,
+                        ),
+                        &slice,
+                        hooks,
+                    );
+                    column = column.child(div().w_full().child(tv));
+                }
+            }
+        }
+
+        div()
+            .id("editor-read-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .px(px(40.0))
+            .py(px(24.0))
+            .child(column)
+            .into_any_element()
+    }
+
+    fn render_source_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let read_only = self.read_only || self.mode == EditorMode::View;
+        let is_markdown = self.file_kind == DocumentFileKind::Markdown;
+        let weak_paste = cx.entity().downgrade();
+        let weak_menu = cx.entity().downgrade();
+
+        div()
+            .size_full()
+            .child(
+                Editor::new(&self.source_editor)
+                    .size_full()
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(read_only)
+                    .context_menu(move |_menu, _window, cx| {
+                        weak_menu
+                            .read_with(cx, |this, cx| this.build_context_menu(cx))
+                            .unwrap_or_default()
+                    })
+                    .on_paste(move |item, window, cx| {
+                        let Some(clip_text) = item.text() else {
+                            return false;
+                        };
+                        weak_paste
+                            .update(cx, |this, cx| {
+                                let sel = this.current_selection(cx);
+                                if let Some(res) = smart_url_paste(
+                                    &this.source,
+                                    sel,
+                                    &clip_text,
+                                    is_markdown,
+                                    this.read_only,
+                                ) {
+                                    this.push_undo_snapshot();
+                                    this.replace_document(
+                                        res.new_text,
+                                        res.new_selection,
+                                        window,
+                                        cx,
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_mode_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let modes = available_modes_for(self.file_kind, self.file_path.as_deref(), self.read_only);
+        let is_non_html_code = self.file_kind == DocumentFileKind::TextSource
+            && !is_html_file_path(self.file_path.as_deref());
+
+        h_flex()
+            .absolute()
+            .right(px(16.0))
+            .bottom(px(16.0))
+            .gap_1()
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .shadow_md()
+            .children(modes.into_iter().enumerate().map(|(idx, spec)| {
+                let active = is_non_html_code || self.mode == spec.mode;
+                let target_mode = spec.mode;
+                let mut btn = Button::new(("editor-mode", idx))
+                    .small()
+                    .label(spec.label)
+                    .tooltip(spec.label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_mode(target_mode, window, cx);
+                    }));
+                if active {
+                    btn = btn.primary();
+                } else {
+                    btn = btn.ghost();
+                }
+                btn
+            }))
+    }
+
+    fn render_slash_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.slash_items.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let selected = self.slash_selected_index;
+        Some(
+            v_flex()
+                .id("slash-menu-popover")
+                .absolute()
+                .left(px(48.0))
+                .bottom(px(72.0))
+                .w(px(340.0))
+                .max_h(px(280.0))
+                .overflow_y_scroll()
+                .p(px(5.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_lg()
+                .gap(px(2.0))
+                .children(self.slash_items.iter().enumerate().map(|(idx, item)| {
+                    let is_sel = idx == selected;
+                    let mut row = v_flex()
+                        .id(("slash-item", idx))
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(item.display_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(item.detail.clone()),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.accept_slash_item(idx, window, cx);
+                            }),
+                        );
+                    if is_sel {
+                        row = row.bg(theme.accent.opacity(0.18));
+                    }
+                    row
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn render_wikilink_preview_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let preview = self.wikilink_preview.as_ref()?;
+        let theme = cx.theme();
+        let title = preview
+            .display_name
+            .clone()
+            .unwrap_or_else(|| preview.note_name.clone());
+
+        Some(
+            v_flex()
+                .id("wikilink-preview-popover")
+                .absolute()
+                .left(px(48.0))
+                .top(px(48.0))
+                .w(px(320.0))
+                .max_h(px(240.0))
+                .p_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_lg()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            Button::new("close-wikilink-preview")
+                                .xsmall()
+                                .ghost()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.wikilink_preview = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(preview.path.as_ref().map(|p| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(p.clone())
+                }))
+                .children(preview.missing.then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("This note is missing from the active collection.")
+                }))
+                .children((!preview.ambiguous_candidates.is_empty()).then(|| {
+                    v_flex()
+                        .gap_1()
+                        .children(preview.ambiguous_candidates.iter().take(5).map(|cand| {
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(format!("{} — {}", cand.display_name, cand.path))
+                        }))
+                }))
+                .children(preview.error.as_ref().map(|err| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(format!("Preview unavailable: {err}"))
+                }))
+                .children(preview.preview.as_ref().map(|snippet| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(snippet.clone())
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Slash menu keyboard navigation
+        if !self.slash_items.is_empty() {
+            match event.keystroke.key.as_str() {
+                "down" => {
+                    self.slash_selected_index =
+                        (self.slash_selected_index + 1) % self.slash_items.len();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.slash_selected_index = self
+                        .slash_selected_index
+                        .checked_sub(1)
+                        .unwrap_or(self.slash_items.len() - 1);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" | "tab" => {
+                    let idx = self.slash_selected_index;
+                    self.accept_slash_item(idx, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.slash_query = None;
+                    self.slash_items.clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if event.keystroke.key == "escape" && self.wikilink_preview.is_some() {
+            self.wikilink_preview = None;
+            cx.notify();
+            return;
+        }
+
+        if self.read_only || self.mode == EditorMode::View {
+            return;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = mods.control || mods.platform;
+        let is_md = self.file_kind == DocumentFileKind::Markdown;
+
+        // Undo / Redo (full-document history)
+        if primary && !mods.alt {
+            if key == "z" && !mods.shift {
+                if !self.undo_stack.is_empty() {
+                    self.undo(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            } else if ((key == "y" && !mods.shift) || (key == "z" && mods.shift))
+                && !self.redo_stack.is_empty()
+            {
+                self.redo(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Ctrl+Enter: Toggle task list (single & multi-line)
+        if key == "enter" && primary && !mods.alt && !mods.shift && is_md {
+            self.apply_markdown_formatting(toggle_task_list, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Shift+Enter: Soft aligned continuation in Markdown lists & blockquotes
+        if key == "enter" && mods.shift && !primary && !mods.alt && is_md {
+            let sel = self.current_selection(cx);
+            if let Some(res) = insert_soft_continuation_newline(&self.source, sel) {
+                self.push_undo_snapshot();
+                self.replace_document(res.new_text, res.new_selection, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Plain Enter: Smart Enter in Markdown (auto-close fence, draft commit, list continuation)
+        if key == "enter" && !primary && !mods.alt && !mods.shift && is_md {
+            let sel = self.current_selection(cx);
+            if let Some(res) = handle_smart_enter(
+                &self.source,
+                sel,
+                self.mode == EditorMode::EditRender,
+                self.read_only,
+            ) {
+                self.push_undo_snapshot();
+                self.replace_document(res.new_text, res.new_selection, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Tab / Shift+Tab: 2-space indent/outdent in code files, fenced code blocks, and Markdown lists
+        if key == "tab" && !primary && !mods.alt {
+            let sel = self.current_selection(cx);
+            let delta: i8 = if mods.shift { -1 } else { 1 };
+            let in_code_ctx = !is_md || in_fenced_code_body(&self.source, &sel);
+            let edit = if in_code_ctx {
+                indent_code_selection(&self.source, sel, delta)
+            } else {
+                indent_list_item(&self.source, sel, delta)
+            };
+            if let Some(res) = edit {
+                self.push_undo_snapshot();
+                self.replace_document(res.new_text, res.new_selection, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Alt+Up/Down (Move lines) and Shift+Alt+Up/Down (Duplicate lines)
+        if mods.alt && !primary && (key == "up" || key == "down") {
+            let sel = self.current_selection(cx);
+            let up = key == "up";
+            let edit = if mods.shift {
+                duplicate_lines(&self.source, sel, up)
+            } else {
+                move_lines(&self.source, sel, up)
+            };
+            if let Some(res) = edit {
+                self.push_undo_snapshot();
+                self.replace_document(res.new_text, res.new_selection, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Backspace / Delete empty delimiter or bracket pair removal
+        if (key == "backspace" || key == "delete") && !primary && !mods.alt && !mods.shift {
+            let sel = self.current_selection(cx);
+            let in_code_ctx = !is_md || in_fenced_code_body(&self.source, &sel);
+            let edit = if in_code_ctx {
+                if key == "backspace" {
+                    code_symmetric_backspace(&self.source, sel)
+                } else {
+                    None
+                }
+            } else if key == "backspace" {
+                markdown_asymmetric_backspace(&self.source, sel)
+            } else {
+                markdown_asymmetric_delete(&self.source, sel)
+            };
+            if let Some(res) = edit {
+                self.push_undo_snapshot();
+                self.replace_document(res.new_text, res.new_selection, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Delimiter & bracket pairing / wrapping / overtype (`delimiter-pairs.ts`)
+        if !primary
+            && !mods.alt
+            && let Some(ch_str) = event.keystroke.key_char.as_deref()
+        {
+            let mut chars = ch_str.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && matches!(
+                    ch,
+                    '*' | '_' | '~' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+                )
+            {
+                let sel = self.current_selection(cx);
+                let in_code_ctx = !is_md || in_fenced_code_body(&self.source, &sel);
+                if in_code_ctx {
+                    if let Some(res) = code_bracket_edit(&self.source, sel, ch) {
+                        self.push_undo_snapshot();
+                        self.replace_document(res.new_text, res.new_selection, window, cx);
+                        cx.stop_propagation();
+                    }
+                } else if let Some(ed) =
+                    markdown_delimiter_edit(&self.source, sel.start, sel.end, ch)
+                {
+                    self.push_undo_snapshot();
+                    let mut next = String::with_capacity(self.source.len() + ed.insert.len());
+                    next.push_str(&self.source[..ed.from]);
+                    next.push_str(&ed.insert);
+                    next.push_str(&self.source[ed.to..]);
+                    self.replace_document(next, ed.cursor..ed.cursor, window, cx);
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_html_preview =
+            is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode);
+
+        let main_surface: AnyElement = if let Some(html_el) = render_standalone_html_preview(
+            Some(self.file_kind),
+            self.file_path.as_deref(),
+            self.mode,
+            &self.source,
+            self.render_version,
+        ) {
+            html_el
+        } else if self.file_kind == DocumentFileKind::Markdown {
+            match self.mode {
+                EditorMode::EditRender => self.render_write_live_surface(cx),
+                EditorMode::View => self.render_read_markdown_surface(cx),
+                EditorMode::EditSource => self.render_source_surface(cx),
+            }
+        } else {
+            self.render_source_surface(cx)
+        };
+
+        let show_scrollbar = !is_html_preview
+            && self.file_kind == DocumentFileKind::Markdown
+            && self.mode != EditorMode::EditSource;
+
+        div()
+            .id("collectives-editor-root")
+            .key_context("Editor")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(cx.theme().background)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_wrap(text, sel, "**", "**", false),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_wrap(text, sel, "*", "*", true),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_wrap(text, sel, "`", "`", true),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_wrap(text, sel, "~~", "~~", false),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| Some(insert_markdown_link(text, sel)),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading0, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 0),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading1, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 1),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading2, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 2),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading3, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 3),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading4, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 4),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading5, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 5),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &SetHeading6, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_heading_level(text, sel, 6),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBulletList, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Unordered),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOrderedList, window, cx| {
+                this.apply_markdown_formatting(
+                    |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Ordered),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTaskList, window, cx| {
+                this.apply_markdown_formatting(toggle_task_list, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertCodeBlock, window, cx| {
+                this.apply_text_transform(
+                    |text, sel| Some(toggle_code_block(text, sel)),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &InsertTable, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::Table, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChart, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChartBar, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChartLine, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartLine, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChartArea, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartArea, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChartPie, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartPie, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InsertChartDoughnut, window, cx| {
+                this.insert_builtin_template(BuiltinSlashCommand::ChartDoughnut, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &SaveSelectionAsTemplate, _window, cx| {
+                    let sel = this.current_selection(cx);
+                    if !this.read_only && sel.start < sel.end && sel.end <= this.source.len() {
+                        cx.emit(EditorViewEvent::SaveSelectionAsTemplateRequested {
+                            content: this.source[sel].to_string(),
+                        });
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ContentSearch, _window, cx| {
+                let sel = this.current_selection(cx);
+                let query = if sel.start < sel.end && sel.end <= this.source.len() {
+                    this.source[sel]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    String::new()
+                };
+                cx.emit(EditorViewEvent::SearchInNotesRequested { query });
+            }))
+            .on_action(cx.listener(|_this, _: &SaveDocument, _window, cx| {
+                cx.emit(EditorViewEvent::SaveRequested);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshRender, _window, cx| {
+                this.refresh_render(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
+                if let Err(err) = this.format_document(window, cx) {
+                    cx.emit(EditorViewEvent::Notice { message: err });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CycleEditorMode, window, cx| {
+                let modes =
+                    available_modes_for(this.file_kind, this.file_path.as_deref(), this.read_only);
+                if let Some(pos) = modes.iter().position(|m| m.mode == this.mode) {
+                    let next = modes[(pos + 1) % modes.len()].mode;
+                    this.set_mode(next, window, cx);
+                }
+            }))
+            .child(main_surface)
+            .children(show_scrollbar.then(|| {
+                div()
+                    .absolute()
+                    .top(px(24.0))
+                    .bottom(px(24.0))
+                    .right(px(4.0))
+                    .w(px(12.0))
+                    .child(Scrollbar::vertical(&self.scroll_handle))
+            }))
+            .child(self.render_mode_switcher(cx))
+            .children(self.render_slash_popup(cx))
+            .children(self.render_wikilink_preview_popover(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_mode_matrix_for_markdown_html_and_code() {
+        let md_modes = available_modes_for(DocumentFileKind::Markdown, Some("note.md"), false);
+        assert_eq!(
+            md_modes.iter().map(|m| m.label).collect::<Vec<_>>(),
+            vec!["Read", "Write", "Source"]
+        );
+
+        let html_modes =
+            available_modes_for(DocumentFileKind::TextSource, Some("demo.html"), false);
+        assert_eq!(
+            html_modes.iter().map(|m| m.label).collect::<Vec<_>>(),
+            vec!["Read", "Source"]
+        );
+        assert_eq!(
+            initial_mode_for_document(
+                DocumentFileKind::TextSource,
+                Some("demo.html"),
+                false,
+                EditorMode::EditRender
+            ),
+            EditorMode::View
+        );
+
+        let ts_modes = available_modes_for(DocumentFileKind::TextSource, Some("app.ts"), false);
+        assert_eq!(
+            ts_modes.iter().map(|m| m.label).collect::<Vec<_>>(),
+            vec!["Source"]
+        );
+
+        let ro_html = available_modes_for(DocumentFileKind::TextSource, Some("ro.htm"), true);
+        assert_eq!(
+            ro_html.iter().map(|m| m.label).collect::<Vec<_>>(),
+            vec!["Read"]
+        );
+    }
+
+    #[test]
+    fn render_refresh_visibility_matches_spec() {
+        assert!(is_render_refresh_visible(
+            Some(DocumentFileKind::Markdown),
+            Some("note.md"),
+            EditorMode::EditRender
+        ));
+        assert!(is_render_refresh_visible(
+            Some(DocumentFileKind::Markdown),
+            Some("note.md"),
+            EditorMode::View
+        ));
+        assert!(!is_render_refresh_visible(
+            Some(DocumentFileKind::Markdown),
+            Some("note.md"),
+            EditorMode::EditSource
+        ));
+        assert!(is_render_refresh_visible(
+            Some(DocumentFileKind::TextSource),
+            Some("index.html"),
+            EditorMode::View
+        ));
+        assert!(!is_render_refresh_visible(
+            Some(DocumentFileKind::TextSource),
+            Some("index.html"),
+            EditorMode::EditSource
+        ));
+        assert!(!is_render_refresh_visible(
+            Some(DocumentFileKind::TextSource),
+            Some("main.rs"),
+            EditorMode::EditSource
+        ));
+    }
+}
