@@ -8,9 +8,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TextAlign, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText,
+    Subscription, Task, TextAlign, Window, div, px,
 };
 use regex::Regex;
 use std::ops::Range;
@@ -314,7 +315,8 @@ fn has_pipe_outside_code(line: &str) -> bool {
 }
 
 /// Scan a GFM table row into cells without splitting pipes inside backtick code spans or `\|`.
-fn scan_table_row(line: &str, line_offset: usize) -> Vec<TableCellModel> {
+fn scan_table_row(raw_line: &str, line_offset: usize) -> Vec<TableCellModel> {
+    let line = raw_line.trim_end_matches('\r');
     let bytes = line.as_bytes();
     let mut cells = Vec::new();
     let mut cell_start: Option<usize> = None;
@@ -500,6 +502,151 @@ pub enum TableWidgetEvent {
         to: usize,
         replacement: String,
     },
+}
+
+/// Inline formatting kind extracted from a Markdown table cell for rendered display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableInlineStyle {
+    Bold,
+    Italic,
+    BoldItalic,
+    Strikethrough,
+    InlineCode,
+}
+
+/// Parse inline Markdown inside an inactive table cell (`**bold**`, `*italic*`, `~~strike~~`,
+/// `` `code` ``, and GFM `\|` pipe escapes) into display text plus UTF-8 byte style spans.
+pub fn parse_table_cell_inline_runs(
+    source: &str,
+) -> (String, Vec<(Range<usize>, TableInlineStyle)>) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut plain = String::with_capacity(len);
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        // Escaped pipe or markdown punctuation (`\|`, `\*`, `\\`, etc.)
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next_ch = source[i + 1..].chars().next().unwrap_or('\\');
+            plain.push(next_ch);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        // Inline code span `` `...` `` (GFM unescapes `\|` inside table cell code spans too)
+        if bytes[i] == b'`' {
+            let ticks = source[i..].bytes().take_while(|&b| b == b'`').count();
+            let needle = "`".repeat(ticks);
+            if let Some(rel) = source[i + ticks..].find(&needle) {
+                let inner = &source[i + ticks..i + ticks + rel];
+                let unescaped = inner.replace("\\|", "|");
+                let start = plain.len();
+                plain.push_str(&unescaped);
+                let end = plain.len();
+                if start < end {
+                    runs.push((start..end, TableInlineStyle::InlineCode));
+                }
+                i += ticks + rel + ticks;
+                continue;
+            }
+        }
+        // Bold+Italic / Bold / Italic / Strikethrough delimiters
+        let matched = [
+            ("***", TableInlineStyle::BoldItalic),
+            ("___", TableInlineStyle::BoldItalic),
+            ("**", TableInlineStyle::Bold),
+            ("__", TableInlineStyle::Bold),
+            ("~~", TableInlineStyle::Strikethrough),
+            ("*", TableInlineStyle::Italic),
+            ("_", TableInlineStyle::Italic),
+        ]
+        .into_iter()
+        .find_map(|(delim, style)| {
+            if !source[i..].starts_with(delim) {
+                return None;
+            }
+            let open_end = i + delim.len();
+            if open_end >= len
+                || matches!(bytes[open_end], b' ' | b'\t')
+                || bytes[open_end] == delim.as_bytes()[0]
+            {
+                return None;
+            }
+            let rel = source[open_end..].find(delim)?;
+            if rel == 0 || matches!(bytes[open_end + rel - 1], b' ' | b'\t' | b'\\') {
+                return None;
+            }
+            Some((
+                delim,
+                style,
+                &source[open_end..open_end + rel],
+                open_end + rel + delim.len(),
+            ))
+        });
+
+        if let Some((_, style, inner, next_i)) = matched {
+            let start = plain.len();
+            let unescaped = inner.replace("\\|", "|");
+            plain.push_str(&unescaped);
+            let end = plain.len();
+            if start < end {
+                runs.push((start..end, style));
+            }
+            i = next_i;
+            continue;
+        }
+
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (plain, runs)
+}
+
+fn render_formatted_table_cell(source: &str, code_bg: Hsla) -> StyledText {
+    if source.is_empty() {
+        return StyledText::new(SharedString::new_static(" "));
+    }
+    let (plain, runs) = parse_table_cell_inline_runs(source);
+    let display = if plain.is_empty() {
+        SharedString::new_static(" ")
+    } else {
+        SharedString::from(plain)
+    };
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
+        .into_iter()
+        .map(|(range, style)| {
+            let hl = match style {
+                TableInlineStyle::Bold => HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+                TableInlineStyle::Italic => HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                TableInlineStyle::BoldItalic => HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                TableInlineStyle::Strikethrough => HighlightStyle {
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: None,
+                    }),
+                    ..Default::default()
+                },
+                TableInlineStyle::InlineCode => HighlightStyle {
+                    background_color: Some(code_bg),
+                    ..Default::default()
+                },
+            };
+            (range, hl)
+        })
+        .collect();
+    StyledText::new(display).with_highlights(highlights)
 }
 
 /// Interactive Markdown table widget embedded in `EditorView` (`EditRender` & `View`).
@@ -706,6 +853,7 @@ impl Render for InteractiveTableWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border_color = theme.border;
+        let code_bg = theme.secondary;
         let accent_soft = theme.accent.opacity(0.08);
         let accent_cross = theme.accent.opacity(0.15);
         let read_only = self.read_only;
@@ -736,7 +884,9 @@ impl Render for InteractiveTableWidget {
                     if let Some(input) = self.cell_input.as_ref() {
                         Input::new(input).xsmall().into_any_element()
                     } else {
-                        div().child(cell.source.clone()).into_any_element()
+                        div()
+                            .child(render_formatted_table_cell(&cell.source, code_bg))
+                            .into_any_element()
                     }
                 } else {
                     div()
@@ -744,11 +894,7 @@ impl Render for InteractiveTableWidget {
                         .w_full()
                         .min_h(px(22.0))
                         .text_align(align.to_text_align())
-                        .child(if cell.source.is_empty() {
-                            SharedString::new_static(" ")
-                        } else {
-                            SharedString::from(cell.source.clone())
-                        })
+                        .child(render_formatted_table_cell(&cell.source, code_bg))
                         .on_mouse_move(cx.listener(move |this, _, _, cx| {
                             this.on_hover_cell(-1, col_ix, cx);
                         }))
@@ -756,6 +902,7 @@ impl Render for InteractiveTableWidget {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 if !this.read_only {
+                                    cx.stop_propagation();
                                     this.start_editing(-1, col_ix, window, cx);
                                 }
                             }),
@@ -805,7 +952,9 @@ impl Render for InteractiveTableWidget {
                             if let Some(input) = self.cell_input.as_ref() {
                                 Input::new(input).xsmall().into_any_element()
                             } else {
-                                div().child(cell_text).into_any_element()
+                                div()
+                                    .child(render_formatted_table_cell(&cell_text, code_bg))
+                                    .into_any_element()
                             }
                         } else {
                             div()
@@ -813,11 +962,7 @@ impl Render for InteractiveTableWidget {
                                 .w_full()
                                 .min_h(px(22.0))
                                 .text_align(align.to_text_align())
-                                .child(if cell_text.is_empty() {
-                                    SharedString::new_static(" ")
-                                } else {
-                                    SharedString::from(cell_text)
-                                })
+                                .child(render_formatted_table_cell(&cell_text, code_bg))
                                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                     this.on_hover_cell(row_id, col_ix, cx);
                                 }))
@@ -825,6 +970,7 @@ impl Render for InteractiveTableWidget {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         if !this.read_only {
+                                            cx.stop_propagation();
                                             this.start_editing(row_id, col_ix, window, cx);
                                         }
                                     }),
@@ -970,6 +1116,22 @@ impl Render for InteractiveTableWidget {
             .id(("tbl-container", self.table.from))
             .w_full()
             .my_3()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.read_only || this.editing_cell.is_none() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "tab" => {
+                        this.focus_next_cell(event.keystroke.modifiers.shift, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel_editing(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.hide_controls_task = None;

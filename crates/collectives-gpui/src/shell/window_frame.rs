@@ -57,31 +57,11 @@ pub fn tab_label_for_path(path: &str) -> String {
     }
 }
 
-/// Returns true when the file path can be formatted from the topbar `Format` button.
+/// Returns true when the file path can be formatted from the topbar `Format` button
+/// (matches `editor::commands::can_format_document`: `.json`, `.html`, `.htm`).
 pub fn can_format_document_path(path: &str) -> bool {
     let ext = crate::shell::icons::file_extension(path);
-    matches!(
-        ext.as_str(),
-        "json"
-            | "jsonc"
-            | "html"
-            | "htm"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "jsx"
-            | "ts"
-            | "mts"
-            | "cts"
-            | "tsx"
-            | "css"
-            | "scss"
-            | "sass"
-            | "less"
-            | "xml"
-            | "yaml"
-            | "yml"
-    )
+    matches!(ext.as_str(), "json" | "html" | "htm")
 }
 
 /// Per-collection open-file tab strip state matching `src/features/editor/editorTabs.ts`.
@@ -457,6 +437,9 @@ fn render_tab_item(
                     .bg(rgb(palette.bg_hover))
                     .text_color(rgb(palette.text_primary))
             })
+            .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+                cx.stop_propagation();
+            })
             .on_click(move |_ev, win, cx| {
                 cx.stop_propagation();
                 on_close(tab_for_close.clone(), win, cx);
@@ -543,7 +526,8 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
                 let dx: f32 = delta.x.into();
                 if dy.abs() > dx.abs() {
                     let current = scroll_handle_for_wheel.offset();
-                    let next_x = (f32::from(current.x) + dy).min(0.0);
+                    let max_x = f32::from(scroll_handle_for_wheel.max_offset().x).max(0.0);
+                    let next_x = (f32::from(current.x) + dy).clamp(-max_x, 0.0);
                     scroll_handle_for_wheel.set_offset(point(px(next_x), current.y));
                 }
             });
@@ -781,8 +765,9 @@ mod tests {
     fn can_format_document_path_matches_supported_code_formats() {
         assert!(can_format_document_path("config.json"));
         assert!(can_format_document_path("page.html"));
-        assert!(can_format_document_path("index.ts"));
-        assert!(can_format_document_path("style.css"));
+        assert!(can_format_document_path("page.htm"));
+        assert!(!can_format_document_path("index.ts"));
+        assert!(!can_format_document_path("style.css"));
         assert!(!can_format_document_path("note.md"));
         assert!(!can_format_document_path("readme.txt"));
     }

@@ -353,7 +353,7 @@ impl EditorView {
                 }
                 match event {
                     InputEvent::Change => {
-                        this.sync_active_block_into_document(editor.clone(), cx);
+                        this.sync_active_block_into_document(editor.clone(), window, cx);
                     }
                     InputEvent::Blur => {
                         this.commit_and_deactivate_active_block(window, cx);
@@ -624,13 +624,10 @@ impl EditorView {
             return false;
         }
         self.push_undo_snapshot();
-        let mut replacement = new_yaml.to_string();
-        if !replacement.is_empty() && !replacement.ends_with('\n') {
-            replacement.push('\n');
-        }
+        let replacement = new_yaml.trim_end_matches(['\r', '\n']);
         let mut updated = String::with_capacity(self.source.len() + replacement.len());
         updated.push_str(&self.source[..yaml_range.start]);
-        updated.push_str(&replacement);
+        updated.push_str(replacement);
         updated.push_str(&self.source[yaml_range.end..]);
         self.replace_document(updated, yaml_range.start..yaml_range.start, window, cx);
         true
@@ -683,15 +680,16 @@ impl EditorView {
                 state.set_selected_range(target..target, cx);
                 state.focus(window, cx);
             });
-        } else if self.mode == EditorMode::EditRender
-            && !self.read_only
-            && let Some(block_idx) = self
-                .blocks
-                .iter()
-                .position(|b| target >= b.range.start && target <= b.range.end)
+        } else if let Some(block_idx) = self
+            .blocks
+            .iter()
+            .position(|b| target >= b.range.start && target <= b.range.end)
         {
-            let rel = target.saturating_sub(self.blocks[block_idx].range.start);
-            self.activate_block(block_idx, Some(rel), window, cx);
+            self.scroll_handle.scroll_to_top_of_item(block_idx);
+            if self.mode == EditorMode::EditRender && !self.read_only {
+                let rel = target.saturating_sub(self.blocks[block_idx].range.start);
+                self.activate_block(block_idx, Some(rel), window, cx);
+            }
         }
         cx.notify();
     }
@@ -795,6 +793,7 @@ impl EditorView {
     fn sync_active_block_into_document(
         &mut self,
         editor: Entity<EditorState>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(block_idx) = self.active_block_index else {
@@ -805,7 +804,7 @@ impl EditorView {
         };
 
         let mut new_block_text = editor.read(cx).value().to_string();
-        let sel = editor.read(cx).selected_range();
+        let mut sel = editor.read(cx).selected_range();
 
         // Trailing-whitespace draft exit normalization (`DEC-002`) when cursor leaves draft within block
         if sel.start == sel.end
@@ -814,6 +813,13 @@ impl EditorView {
                 normalize_draft_on_exit(&new_block_text, self.active_block_last_cursor, sel.start)
         {
             new_block_text = normalized.new_text;
+            sel = normalized.new_selection;
+            self.suppress_editor_sync = true;
+            editor.update(cx, |state, cx| {
+                state.set_value(new_block_text.clone(), window, cx);
+                state.set_selected_range(sel.clone(), cx);
+            });
+            self.suppress_editor_sync = false;
         }
         self.active_block_last_cursor = sel.start;
 
@@ -953,9 +959,31 @@ impl EditorView {
         if self.file_kind == DocumentFileKind::Markdown {
             self.blocks = parse_markdown_blocks(&self.source);
             self.outline_headings = extract_outline_headings(&self.source);
+            let live_table_keys: std::collections::HashSet<usize> = self
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.kind {
+                    MarkdownBlockKind::Table(t) => Some(t.from),
+                    _ => None,
+                })
+                .collect();
+            let live_chart_keys: std::collections::HashSet<usize> = self
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.kind {
+                    MarkdownBlockKind::Chart { .. } => Some(b.range.start),
+                    _ => None,
+                })
+                .collect();
+            self.table_widgets
+                .retain(|k, _| live_table_keys.contains(k));
+            self.chart_widgets
+                .retain(|k, _| live_chart_keys.contains(k));
         } else {
             self.blocks.clear();
             self.outline_headings.clear();
+            self.table_widgets.clear();
+            self.chart_widgets.clear();
         }
     }
 
@@ -1319,17 +1347,16 @@ impl EditorView {
         let on_task_toggle = if !read_only {
             let weak_task = weak.clone();
             Some(Arc::new(
-                move |event: &gpui_kit::component::text::TaskToggleEvent,
-                      _window: &mut Window,
+                move |raw_marker_range: Range<usize>,
+                      checked: bool,
+                      window: &mut Window,
                       cx: &mut App| {
-                    let marker = event.marker_range();
-                    let checked = event.checked();
                     let _ = weak_task.update(cx, |this, cx| {
                         if this.read_only {
                             return;
                         }
-                        let abs_start = block_offset + marker.start;
-                        let abs_end = block_offset + marker.end;
+                        let abs_start = block_offset + raw_marker_range.start;
+                        let abs_end = block_offset + raw_marker_range.end;
                         if abs_end <= this.source.len() && abs_end - abs_start == 3 {
                             this.push_undo_snapshot();
                             let replacement = if checked { "[x]" } else { "[ ]" };
@@ -1337,18 +1364,13 @@ impl EditorView {
                             next.push_str(&this.source[..abs_start]);
                             next.push_str(replacement);
                             next.push_str(&this.source[abs_end..]);
-                            this.source = next;
-                            this.rebuild_derived_state();
-                            this.emit_content_changed(cx);
-                            cx.notify();
+                            this.replace_document(next, abs_start..abs_end, window, cx);
                         }
                     });
                 },
             )
                 as Arc<
-                    dyn Fn(&gpui_kit::component::text::TaskToggleEvent, &mut Window, &mut App)
-                        + Send
-                        + Sync,
+                    dyn Fn(Range<usize>, bool, &mut Window, &mut App) + Send + Sync,
                 >)
         } else {
             None
@@ -1381,10 +1403,30 @@ impl EditorView {
         let weak_paste = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
 
-        let mut column = v_flex().w_full().gap_2().pb(px(88.0));
-        if let Some(w) = max_width {
-            column = column.max_w(w).mx_auto();
-        }
+        let mut scroll_container = div()
+            .id("editor-live-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .px(px(40.0))
+            .pt(px(24.0))
+            .pb(px(88.0));
+
+        let wrap_width = |el: AnyElement| -> AnyElement {
+            if let Some(w) = max_width {
+                div()
+                    .w_full()
+                    .max_w(w)
+                    .mx_auto()
+                    .child(el)
+                    .into_any_element()
+            } else {
+                div().w_full().child(el).into_any_element()
+            }
+        };
 
         for block in blocks {
             let block_idx = block.index;
@@ -1439,7 +1481,7 @@ impl EditorView {
                         }
                     });
 
-                column = column.child(
+                scroll_container = scroll_container.child(wrap_width(
                     div()
                         .id(("live-block-active", block_idx))
                         .w_full()
@@ -1447,8 +1489,9 @@ impl EditorView {
                         .bg(cx.theme().secondary.opacity(0.35))
                         .px_2()
                         .py_1()
-                        .child(active_editor),
-                );
+                        .child(active_editor)
+                        .into_any_element(),
+                ));
                 continue;
             }
 
@@ -1456,7 +1499,8 @@ impl EditorView {
             match &block.kind {
                 MarkdownBlockKind::Table(table) => {
                     let widget = self.ensure_table_widget(table, false, cx);
-                    column = column.child(div().w_full().child(widget));
+                    scroll_container =
+                        scroll_container.child(wrap_width(widget.into_any_element()));
                 }
                 MarkdownBlockKind::Chart {
                     yaml_range, yaml, ..
@@ -1468,7 +1512,8 @@ impl EditorView {
                         false,
                         cx,
                     );
-                    column = column.child(div().w_full().child(widget));
+                    scroll_container =
+                        scroll_container.child(wrap_width(widget.into_any_element()));
                 }
                 _ => {
                     let slice = self.source[block.range.clone()].to_string();
@@ -1481,7 +1526,10 @@ impl EditorView {
                         &slice,
                         hooks,
                     );
-                    column = column.child(
+                    // Use `on_click` (not `on_mouse_down`) so interactive children inside `TextView`
+                    // (task checkboxes, WikiLinks, external links, code copy buttons) receive clicks
+                    // and stop propagation before block activation replaces the view with raw text.
+                    scroll_container = scroll_container.child(wrap_width(
                         div()
                             .id(("live-block-rendered", block_idx))
                             .w_full()
@@ -1489,42 +1537,30 @@ impl EditorView {
                             .rounded_sm()
                             .px_1()
                             .child(tv)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.activate_block(block_idx, None, window, cx);
-                                }),
-                            ),
-                    );
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_block(block_idx, None, window, cx);
+                            }))
+                            .into_any_element(),
+                    ));
                 }
             }
         }
 
         // Trailing click zone to append/activate last block effortlessly
         let last_idx = self.blocks.len().saturating_sub(1);
-        column = column.child(
+        scroll_container = scroll_container.child(wrap_width(
             div()
                 .id("live-block-tail-click")
                 .w_full()
                 .min_h(px(120.0))
                 .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.activate_block(last_idx, None, window, cx);
-                    }),
-                ),
-        );
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_block(last_idx, None, window, cx);
+                }))
+                .into_any_element(),
+        ));
 
-        div()
-            .id("editor-live-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .px(px(40.0))
-            .py(px(24.0))
-            .child(column)
-            .into_any_element()
+        scroll_container.into_any_element()
     }
 
     fn render_read_markdown_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1535,16 +1571,37 @@ impl EditorView {
             Some(px(self.theme_tokens.note_width.max(480.0)))
         };
 
-        let mut column = v_flex().w_full().gap_2().pb(px(88.0));
-        if let Some(w) = max_width {
-            column = column.max_w(w).mx_auto();
-        }
+        let mut scroll_container = div()
+            .id("editor-read-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .px(px(40.0))
+            .pt(px(24.0))
+            .pb(px(88.0));
+
+        let wrap_width = |el: AnyElement| -> AnyElement {
+            if let Some(w) = max_width {
+                div()
+                    .w_full()
+                    .max_w(w)
+                    .mx_auto()
+                    .child(el)
+                    .into_any_element()
+            } else {
+                div().w_full().child(el).into_any_element()
+            }
+        };
 
         for block in blocks {
             match &block.kind {
                 MarkdownBlockKind::Table(table) => {
                     let widget = self.ensure_table_widget(table, true, cx);
-                    column = column.child(div().w_full().child(widget));
+                    scroll_container =
+                        scroll_container.child(wrap_width(widget.into_any_element()));
                 }
                 MarkdownBlockKind::Chart {
                     yaml_range, yaml, ..
@@ -1556,7 +1613,8 @@ impl EditorView {
                         true,
                         cx,
                     );
-                    column = column.child(div().w_full().child(widget));
+                    scroll_container =
+                        scroll_container.child(wrap_width(widget.into_any_element()));
                 }
                 _ => {
                     let slice = self.source[block.range.clone()].to_string();
@@ -1569,20 +1627,12 @@ impl EditorView {
                         &slice,
                         hooks,
                     );
-                    column = column.child(div().w_full().child(tv));
+                    scroll_container = scroll_container.child(wrap_width(tv.into_any_element()));
                 }
             }
         }
 
-        div()
-            .id("editor-read-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .px(px(40.0))
-            .py(px(24.0))
-            .child(column)
-            .into_any_element()
+        scroll_container.into_any_element()
     }
 
     fn render_source_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1643,6 +1693,7 @@ impl EditorView {
             && !is_html_file_path(self.file_path.as_deref());
 
         h_flex()
+            .id("editor-mode-switcher")
             .absolute()
             .right(px(16.0))
             .bottom(px(16.0))
@@ -1653,6 +1704,7 @@ impl EditorView {
             .border_color(theme.border)
             .bg(theme.secondary)
             .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(modes.into_iter().enumerate().map(|(idx, spec)| {
                 let active = is_non_html_code || self.mode == spec.mode;
                 let target_mode = spec.mode;
@@ -1661,6 +1713,7 @@ impl EditorView {
                     .label(spec.label)
                     .tooltip(spec.label)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.set_mode(target_mode, window, cx);
                     }));
                 if active {
@@ -1694,6 +1747,7 @@ impl EditorView {
                 .bg(theme.popover)
                 .shadow_lg()
                 .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(self.slash_items.iter().enumerate().map(|(idx, item)| {
                     let is_sel = idx == selected;
                     let mut row = v_flex()
@@ -1754,6 +1808,7 @@ impl EditorView {
                 .bg(theme.popover)
                 .shadow_lg()
                 .gap_1p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .justify_between()

@@ -34,6 +34,8 @@ static DRAFT_CLOSER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\t ]+(\*\*\*|\*\*|___|__|~~|\*|_)").unwrap());
 static HR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ {0,3}(?:([-*_])[ \t]*){3,}\r?$").unwrap());
+static TASK_CHECKBOX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]*[-*+][ \t]+(\[[ xX]\])(?:[ \t]|$|\r)").unwrap());
 
 /// High-level segmented Markdown block used by `EditorMode::EditRender` (real-time live render).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +148,15 @@ pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 let block_end = lines[end_idx].1;
                 let body_start = (e + 1).min(block_end);
                 let body_end = if let Some(ci) = close_idx {
-                    lines[ci].0.saturating_sub(1).max(body_start)
+                    let before_nl = lines[ci].0.saturating_sub(1);
+                    let trimmed_cr = if before_nl > body_start
+                        && source.as_bytes().get(before_nl - 1) == Some(&b'\r')
+                    {
+                        before_nl - 1
+                    } else {
+                        before_nl
+                    };
+                    trimmed_cr.max(body_start)
                 } else {
                     block_end
                 };
@@ -928,13 +938,77 @@ pub fn build_live_markdown_decorations(
     decs
 }
 
+/// Locate all `[ ]`/`[x]`/`[X]` task checkbox marker byte ranges in a Markdown block (skipping fences).
+pub fn find_task_checkbox_ranges(markdown: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+    for (ls, le) in all_line_bounds(markdown) {
+        let line = &markdown[ls..le];
+        if let Some((fc, fl)) = in_fence {
+            if let Some(cc) = FENCE_CLOSE_RE.captures(line)
+                && cc[1].starts_with(fc)
+                && cc[1].len() >= fl
+            {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(oc) = FENCE_OPEN_RE.captures(line) {
+            let fc = oc[1].chars().next().unwrap_or('`');
+            if !(fc == '`' && oc[2].contains('`')) {
+                in_fence = Some((fc, oc[1].len()));
+                continue;
+            }
+        }
+        if let Some(cap) = TASK_CHECKBOX_RE.captures(line)
+            && let Some(m) = cap.get(1)
+        {
+            out.push((ls + m.start())..(ls + m.end()));
+        }
+    }
+    out
+}
+
+/// Map a `TaskToggleEvent` marker byte range from preprocessed `TextView` Markdown back to the
+/// corresponding raw `[ ]`/`[x]` marker range in `raw_block`, immune to WikiLink expansions and
+/// stripped ` ^blockId` suffixes.
+pub fn resolve_raw_task_marker_range(
+    raw_block: &str,
+    processed_block: &str,
+    processed_marker_range: Range<usize>,
+) -> Option<Range<usize>> {
+    let raw_ranges = find_task_checkbox_ranges(raw_block);
+    if raw_ranges.is_empty() {
+        return None;
+    }
+    let processed_ranges = find_task_checkbox_ranges(processed_block);
+    if let Some(idx) = processed_ranges
+        .iter()
+        .position(|r| *r == processed_marker_range)
+        && let Some(raw_range) = raw_ranges.get(idx)
+    {
+        return Some(raw_range.clone());
+    }
+    // Fallback: match by closest start offset if `processed_marker_range` came from a nested offset.
+    if let Some(idx) = processed_ranges.iter().position(|r| {
+        r.start <= processed_marker_range.start && processed_marker_range.start < r.end
+    }) && let Some(raw_range) = raw_ranges.get(idx)
+    {
+        return Some(raw_range.clone());
+    }
+    raw_ranges
+        .into_iter()
+        .find(|r| *r == processed_marker_range)
+}
+
 /// Callback bundle passed to `build_markdown_text_view` so `TextView::markdown` integrates
 /// seamlessly with `EditorView` for Write and Read modes.
 pub struct MarkdownTextViewHooks {
     pub read_only: bool,
     pub status_lookup: Arc<dyn Fn(&str) -> WikiLinkStatus + Send + Sync>,
     pub on_link_click: Arc<dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync>,
-    pub on_task_toggle: Option<Arc<dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync>>,
+    pub on_task_toggle:
+        Option<Arc<dyn Fn(Range<usize>, bool, &mut Window, &mut App) + Send + Sync>>,
     pub on_code_copy: Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>,
     pub copied_code_key: Option<String>,
 }
@@ -960,6 +1034,8 @@ pub fn build_markdown_text_view(
     let on_code_copy = hooks.on_code_copy;
     let copied_code_key = hooks.copied_code_key;
     let on_link_click = hooks.on_link_click;
+    let raw_for_tasks = raw_markdown.to_string();
+    let processed_for_tasks = processed.clone();
 
     let mut view = TextView::markdown(id, SharedString::from(processed))
         .markdown_extensions(extensions)
@@ -997,6 +1073,7 @@ pub fn build_markdown_text_view(
                         theme.muted_foreground
                     })
                     .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
                         (on_copy)(copy_key.clone(), copy_body.clone(), window, cx);
                     }),
             )
@@ -1008,8 +1085,14 @@ pub fn build_markdown_text_view(
     if !hooks.read_only
         && let Some(on_toggle) = hooks.on_task_toggle
     {
-        view = view.on_task_toggle(move |event, window, cx| {
-            (on_toggle)(event, window, cx);
+        view = view.on_task_toggle(move |event: &TaskToggleEvent, window, cx| {
+            if let Some(raw_range) = resolve_raw_task_marker_range(
+                &raw_for_tasks,
+                &processed_for_tasks,
+                event.marker_range(),
+            ) {
+                (on_toggle)(raw_range, event.checked(), window, cx);
+            }
         });
     }
 

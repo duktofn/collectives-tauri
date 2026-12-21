@@ -23,16 +23,16 @@ const PREVIEW_MAX_LINES: usize = 8;
 const PREVIEW_MAX_CHARS: usize = 700;
 
 static WIKILINK_EXACT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[\[([^\]#]+?)(?:#(?:\^([a-zA-Z0-9]+)|([^\]]+)))?\]\]$").unwrap()
+    Regex::new(r"^\[\[([^\]#]+?)(?:#(?:\^([a-zA-Z0-9_-]+)|([^\]]+)))?\]\]$").unwrap()
 });
 static WIKILINK_SCAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
 static BLOCK_ID_END_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r" \^([a-zA-Z0-9]+)$").unwrap());
+    LazyLock::new(|| Regex::new(r" \^([a-zA-Z0-9_-]+)$").unwrap());
 static BLOCK_ID_ANY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r" \^([a-zA-Z0-9]+)").unwrap());
+    LazyLock::new(|| Regex::new(r" \^([a-zA-Z0-9_-]+)").unwrap());
 static BLOCK_FRAGMENT_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\^([a-zA-Z0-9]+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"\^([a-zA-Z0-9_-]+)$").unwrap());
 static HEADING_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+)$").unwrap());
 

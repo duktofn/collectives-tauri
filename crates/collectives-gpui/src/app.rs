@@ -436,10 +436,7 @@ impl CollectivesController {
         {
             return Ok(false);
         }
-        let mut replacement = new_yaml.to_string();
-        if !replacement.is_empty() && !replacement.ends_with('\n') {
-            replacement.push('\n');
-        }
+        let replacement = new_yaml.trim_end_matches(['\r', '\n']).to_string();
         let current = &self.store.document.current_content;
         let mut updated = String::with_capacity(current.len() + replacement.len());
         updated.push_str(&current[..yaml_range.start]);

@@ -446,12 +446,39 @@ struct ChartDatum {
 }
 
 /// Render a parsed `ChartSpec` using `gpui-component`'s built-in chart elements.
+/// Supports multi-series `Bar`, `Line`, and `Area` charts as well as `Pie` and `Doughnut`.
 pub fn render_chart_plot(
     id_seed: usize,
     spec: &ChartSpec,
     slice_visibility: Option<&[bool]>,
+    series_visibility: Option<&[bool]>,
 ) -> AnyElement {
-    let first_series = &spec.series[0];
+    let visible_series: Vec<(usize, &ChartSeries)> = spec
+        .series
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| {
+            series_visibility
+                .and_then(|vis| vis.get(idx).copied())
+                .unwrap_or(true)
+        })
+        .collect();
+
+    if !spec.kind.is_pie() && visible_series.is_empty() {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .child("All series are hidden. Click a legend item below to restore.")
+            .into_any_element();
+    }
+
+    let first_series = visible_series
+        .first()
+        .map(|(_, s)| *s)
+        .unwrap_or(&spec.series[0]);
     let data: Vec<ChartDatum> = spec
         .labels
         .iter()
@@ -478,30 +505,99 @@ pub fn render_chart_plot(
         .collect();
 
     match spec.kind {
-        ChartKind::Bar => BarChart::new(data)
-            .id(("collectives-bar", id_seed))
-            .band(|d| d.label.clone())
-            .value(|d| d.values.first().copied().unwrap_or(0.0))
-            .fill(|d, _, _, _| d.color)
-            .name(first_series.label.clone())
-            .appear(false)
-            .into_any_element(),
-        ChartKind::Line => LineChart::new(data)
-            .id(("collectives-line", id_seed))
-            .x(|d| d.label.clone())
-            .y(|d| d.values.first().copied().unwrap_or(0.0))
-            .stroke(parse_hex_hsla(&first_series.color))
-            .name(first_series.label.clone())
-            .dot()
-            .natural()
-            .appear(false)
-            .into_any_element(),
+        ChartKind::Bar => {
+            if visible_series.len() <= 1 {
+                let s_idx = visible_series.first().map(|(i, _)| *i).unwrap_or(0);
+                let series_name = first_series.label.clone();
+                BarChart::new(data)
+                    .id(("collectives-bar", id_seed))
+                    .band(|d| d.label.clone())
+                    .value(move |d| d.values.get(s_idx).copied().unwrap_or(0.0))
+                    .fill(|d, _, _, _| d.color)
+                    .value_axis(true)
+                    .name(series_name)
+                    .appear(false)
+                    .into_any_element()
+            } else {
+                #[derive(Clone)]
+                struct GroupedBarDatum {
+                    band_label: SharedString,
+                    tooltip_title: SharedString,
+                    value: f64,
+                    color: Hsla,
+                }
+                let mut grouped = Vec::with_capacity(spec.labels.len() * visible_series.len());
+                for (i, label) in spec.labels.iter().enumerate() {
+                    for (pos, &(_, series)) in visible_series.iter().enumerate() {
+                        let color = parse_hex_hsla(&series.color);
+                        // Show category label on the first bar of each group and compact tag on siblings
+                        let band_label = if pos == 0 {
+                            SharedString::from(label.clone())
+                        } else {
+                            SharedString::from(format!("{label} · {}", series.label))
+                        };
+                        grouped.push(GroupedBarDatum {
+                            band_label,
+                            tooltip_title: SharedString::from(format!(
+                                "{label} — {}",
+                                series.label
+                            )),
+                            value: series.values.get(i).copied().unwrap_or(0.0),
+                            color,
+                        });
+                    }
+                }
+                BarChart::new(grouped)
+                    .id(("collectives-bar-multi", id_seed))
+                    .band(|d| d.band_label.clone())
+                    .value(|d| d.value)
+                    .fill(|d, _, _, _| d.color)
+                    .tooltip_title(|d| d.tooltip_title.clone())
+                    .value_axis(true)
+                    .padding_inner(0.22)
+                    .appear(false)
+                    .into_any_element()
+            }
+        }
+        ChartKind::Line => {
+            if visible_series.len() <= 1 {
+                let s_idx = visible_series.first().map(|(i, _)| *i).unwrap_or(0);
+                LineChart::new(data)
+                    .id(("collectives-line", id_seed))
+                    .x(|d| d.label.clone())
+                    .y(move |d| d.values.get(s_idx).copied().unwrap_or(0.0))
+                    .stroke(parse_hex_hsla(&first_series.color))
+                    .name(first_series.label.clone())
+                    .y_axis(true)
+                    .dot()
+                    .natural()
+                    .appear(false)
+                    .into_any_element()
+            } else {
+                let mut chart = AreaChart::new(data)
+                    .id(("collectives-line-multi", id_seed))
+                    .x(|d| d.label.clone())
+                    .y_axis(true)
+                    .appear(false);
+                for (s_idx, s) in visible_series {
+                    let stroke = parse_hex_hsla(&s.color);
+                    chart = chart
+                        .y(move |d: &ChartDatum| d.values.get(s_idx).copied().unwrap_or(0.0))
+                        .stroke(stroke)
+                        .fill(gpui_kit::transparent_black())
+                        .name(s.label.clone())
+                        .natural();
+                }
+                chart.into_any_element()
+            }
+        }
         ChartKind::Area => {
             let mut chart = AreaChart::new(data)
                 .id(("collectives-area", id_seed))
                 .x(|d| d.label.clone())
+                .y_axis(true)
                 .appear(false);
-            for (s_idx, s) in spec.series.iter().enumerate() {
+            for (s_idx, s) in visible_series {
                 let stroke = parse_hex_hsla(&s.color);
                 chart = chart
                     .y(move |d: &ChartDatum| d.values.get(s_idx).copied().unwrap_or(0.0))
@@ -517,7 +613,7 @@ pub fn render_chart_plot(
                 Some(vis) => vis.to_vec(),
                 None => vec![true; spec.labels.len()],
             };
-            let shares = pie_shares(&first_series.values, &visible);
+            let shares = pie_shares(&spec.series[0].values, &visible);
             let show_pct = spec.show_percentages;
 
             #[derive(Clone)]
@@ -534,12 +630,12 @@ pub fn render_chart_plot(
                 .enumerate()
                 .filter(|&(i, _)| *visible.get(i).unwrap_or(&true))
                 .filter_map(|(i, lbl)| {
-                    let v = first_series.values.get(i).copied().unwrap_or(0.0);
+                    let v = spec.series[0].values.get(i).copied().unwrap_or(0.0);
                     if !v.is_finite() || v <= 0.0 {
                         return None;
                     }
                     let color = parse_hex_hsla(
-                        first_series
+                        spec.series[0]
                             .slice_colors
                             .get(i)
                             .map(String::as_str)
@@ -555,6 +651,17 @@ pub fn render_chart_plot(
                     })
                 })
                 .collect();
+
+            if slices.is_empty() {
+                return div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .child("All slices are hidden. Click a legend item below to restore.")
+                    .into_any_element();
+            }
 
             let mut pie = PieChart::new(slices)
                 .id(("collectives-pie", id_seed))
@@ -650,6 +757,7 @@ impl MarkdownPlugin for ChartMarkdownPlugin {
                     parsed.seed,
                     spec,
                     None,
+                    None,
                 )))
                 .into_any_element(),
             Err(err) => render_chart_error_box(err, cx),
@@ -711,6 +819,7 @@ pub struct ChartBlockView {
     parsed: Result<ChartSpec, String>,
     read_only: bool,
     slice_visibility: Vec<bool>,
+    series_visibility: Vec<bool>,
 }
 
 impl EventEmitter<ChartWidgetEvent> for ChartBlockView {}
@@ -725,6 +834,7 @@ impl ChartBlockView {
     ) -> Self {
         let parsed = parse_chart_spec(&yaml);
         let len = parsed.as_ref().map(|s| s.labels.len()).unwrap_or(0);
+        let series_len = parsed.as_ref().map(|s| s.series.len()).unwrap_or(0);
         Self {
             session_key,
             block_range,
@@ -733,6 +843,7 @@ impl ChartBlockView {
             parsed,
             read_only,
             slice_visibility: vec![true; len],
+            series_visibility: vec![true; series_len],
         }
     }
 
@@ -761,7 +872,9 @@ impl ChartBlockView {
         if yaml_changed {
             self.parsed = parse_chart_spec(&self.yaml);
             let len = self.parsed.as_ref().map(|s| s.labels.len()).unwrap_or(0);
+            let series_len = self.parsed.as_ref().map(|s| s.series.len()).unwrap_or(0);
             self.slice_visibility = vec![true; len];
+            self.series_visibility = vec![true; series_len];
         }
         cx.notify();
     }
@@ -814,13 +927,14 @@ impl Render for ChartBlockView {
                     seed,
                     spec,
                     Some(&self.slice_visibility),
+                    Some(&self.series_visibility),
                 ));
 
-                // Interactive toggleable percentage legend for Pie / Doughnut charts
-                let legend = (spec.kind.is_pie() && spec.show_legend).then(|| {
+                // Interactive toggleable legend: slice percentages for Pie/Doughnut, series toggles for Bar/Line/Area
+                let legend = if spec.kind.is_pie() && spec.show_legend {
                     let shares = pie_shares(&spec.series[0].values, &self.slice_visibility);
                     let show_pct = spec.show_percentages;
-                    h_flex().flex_wrap().gap_2().mt_2().children(
+                    Some(h_flex().flex_wrap().gap_2().mt_2().children(
                         spec.labels.iter().enumerate().map(|(idx, label)| {
                             let visible = *self.slice_visibility.get(idx).unwrap_or(&true);
                             let swatch = parse_hex_hsla(
@@ -844,6 +958,7 @@ impl Render for ChartBlockView {
                                 .child(div().w(px(9.0)).h(px(9.0)).rounded(px(3.0)).bg(swatch))
                                 .child(label.clone())
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     if let Some(slot) = this.slice_visibility.get_mut(idx) {
                                         *slot = !*slot;
                                         cx.notify();
@@ -857,8 +972,40 @@ impl Render for ChartBlockView {
                             }
                             btn
                         }),
-                    )
-                });
+                    ))
+                } else if !spec.kind.is_pie() && spec.show_legend {
+                    Some(h_flex().flex_wrap().gap_2().mt_2().children(
+                        spec.series.iter().enumerate().map(|(idx, series)| {
+                            let visible = *self.series_visibility.get(idx).unwrap_or(&true);
+                            let swatch = parse_hex_hsla(&series.color);
+                            let mut btn = h_flex()
+                                .id(("chart-series-legend", seed * 100 + idx))
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(div().w(px(9.0)).h(px(9.0)).rounded(px(3.0)).bg(swatch))
+                                .child(series.label.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(slot) = this.series_visibility.get_mut(idx) {
+                                        *slot = !*slot;
+                                        cx.notify();
+                                    }
+                                }));
+                            if !visible {
+                                btn = btn.opacity(0.45).line_through();
+                            }
+                            btn
+                        }),
+                    ))
+                } else {
+                    None
+                };
 
                 v_flex()
                     .w_full()

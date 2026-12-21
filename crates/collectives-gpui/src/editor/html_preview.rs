@@ -10,32 +10,61 @@
 //!   handlers to uphold the `sandbox=""` no-script contract.
 
 use crate::types::{DocumentFileKind, EditorMode, is_html_preview_mode};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::{
-    AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px, rgb,
+    AnyElement, HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, div, px, rgb,
 };
 use regex::Regex;
 use std::sync::LazyLock;
 
-static SCRIPT_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</(script|iframe|object|embed)>")
-        .unwrap()
+static STRIP_BLOCK_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        "head", "style", "script", "noscript", "iframe", "object", "embed",
+    ]
+    .into_iter()
+    .map(|tag| Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}\s*>")).unwrap())
+    .collect()
 });
-static SELF_CLOSING_UNSAFE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<(script|iframe|object|embed)\b[^>]*/?>").unwrap());
+static SELF_CLOSING_UNSAFE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(script|iframe|object|embed|meta|link)\b[^>]*/?>").unwrap()
+});
 static EVENT_ATTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
 static JAVASCRIPT_HREF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?is)(href|src)\s*=\s*["']\s*javascript:[^"']*["']"#).unwrap());
 
 /// Sanitize standalone HTML for safe script-free rendering (`sandbox=""` parity).
+/// Also strips `<head>` and `<style>` blocks so `<title>` or CSS rules never leak as body text
+/// in `TextView::html`.
 pub fn sanitize_html_for_sandbox(raw_html: &str) -> String {
-    let step1 = SCRIPT_BLOCK_RE.replace_all(raw_html, "");
-    let step2 = SELF_CLOSING_UNSAFE_RE.replace_all(&step1, "");
+    let mut current = raw_html.to_string();
+    for re in STRIP_BLOCK_RES.iter() {
+        current = re.replace_all(&current, "").into_owned();
+    }
+    let step2 = SELF_CLOSING_UNSAFE_RE.replace_all(&current, "");
     let step3 = EVENT_ATTR_RE.replace_all(&step2, "");
     let step4 = JAVASCRIPT_HREF_RE.replace_all(&step3, "");
     step4.into_owned()
+}
+
+/// Build a light-surface `TextViewStyle` so standalone HTML on `#ffffff` stays crisp and
+/// high-contrast even when Collectives is in Dark theme.
+fn standalone_html_light_style() -> TextViewStyle {
+    TextViewStyle {
+        highlight_theme: HighlightTheme::default_light(),
+        is_dark: false,
+        table_head: StyleRefinement::default()
+            .bg(rgb(0xeef2f8))
+            .text_color(rgb(0x152033)),
+        inline_code: HighlightStyle {
+            background_color: Some(rgb(0xeef2f8).into()),
+            color: Some(rgb(0x152033).into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// Render a standalone HTML document preview using built-in `TextView::html`
@@ -56,16 +85,19 @@ pub fn render_standalone_html_preview(
         ("collectives-html-preview", render_version as usize),
         SharedString::from(sanitized),
     )
-    .selectable(true)
-    .scrollable(true);
+    .style(standalone_html_light_style())
+    .selectable(true);
 
     Some(
         div()
             .id(("html-preview-surface", render_version as usize))
             .size_full()
+            .min_h_0()
             .bg(rgb(0xffffff))
-            .text_color(rgb(0x191919))
-            .p(px(24.0))
+            .text_color(rgb(0x152033))
+            .px(px(32.0))
+            .py(px(24.0))
+            .pb(px(88.0))
             .overflow_y_scroll()
             .child(view)
             .into_any_element(),

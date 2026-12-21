@@ -9,10 +9,13 @@ use crate::sidebar::collection_picker::{
 use crate::sidebar::file_tree::{
     FlattenedTreeRow, InlineTreeEdit, TreeCallbacks, render_virtual_file_tree,
 };
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, ClickEvent, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, div, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, ClickEvent, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::FluentBuilder as _,
+    px, rgb,
 };
 use std::rc::Rc;
 use tauri_app_lib::collection::model::Collection;
@@ -48,6 +51,8 @@ pub struct SidebarRenderProps<'a> {
     pub show_move_reminder: bool,
     pub action_error: Option<&'a SidebarActionError>,
     pub inline_edit: Option<&'a InlineTreeEdit>,
+    pub inline_edit_input: Option<&'a Entity<InputState>>,
+    pub tree_focus_handle: Option<&'a FocusHandle>,
     pub tree_rows: Vec<FlattenedTreeRow>,
     pub tree_scroll_handle: &'a UniformListScrollHandle,
     pub on_new_note: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
@@ -402,7 +407,25 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
             };
             let on_commit = props.tree_callbacks.on_inline_input_commit.clone();
             let on_cancel = props.tree_callbacks.on_inline_input_cancel.clone();
+            let input_field: AnyElement = if let Some(input_entity) = props.inline_edit_input {
+                Input::new(input_entity).xsmall().into_any_element()
+            } else {
+                div()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .text_color(rgb(palette.text_primary))
+                    .child(SharedString::from(if draft.is_empty() {
+                        "Type a name…".to_string()
+                    } else {
+                        draft.to_string()
+                    }))
+                    .into_any_element()
+            };
             let mut box_el = div()
+                .id("sidebar-inline-edit-box")
                 .mx(px(8.0))
                 .mt(px(6.0))
                 .p(px(8.0))
@@ -414,6 +437,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 .flex_col()
                 .gap(px(6.0))
                 .text_size(px(12.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -421,20 +445,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                         .text_color(rgb(palette.accent))
                         .child(title),
                 )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(rgb(palette.border))
-                        .text_color(rgb(palette.text_primary))
-                        .child(SharedString::from(if draft.is_empty() {
-                            "Type a name…".to_string()
-                        } else {
-                            draft.to_string()
-                        })),
-                );
+                .child(input_field);
             if let Some(msg) = err {
                 box_el = box_el.child(
                     div()
@@ -479,20 +490,23 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
 
         // Virtualized tree scroll area or empty state
         if has_rows {
-            content = content.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .child(render_virtual_file_tree(
-                        props.tree_rows,
-                        props.tree_scroll_handle,
-                        palette,
-                        props.tree_callbacks,
-                    )),
-            );
+            let mut tree_wrap = div()
+                .id("sidebar-tree-focus-container")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .child(render_virtual_file_tree(
+                    props.tree_rows,
+                    props.tree_scroll_handle,
+                    palette,
+                    props.tree_callbacks,
+                ));
+            if let Some(fh) = props.tree_focus_handle {
+                tree_wrap = tree_wrap.track_focus(fh);
+            }
+            content = content.child(tree_wrap);
         } else {
             let on_add_files = props.on_add_files;
             let on_add_folder = props.on_add_folder;

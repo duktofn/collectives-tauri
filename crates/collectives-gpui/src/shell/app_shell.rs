@@ -33,12 +33,13 @@ use crate::types::{
     BacklinkItem, DocumentFileKind, EditorMode, NoticeBanner, NoticeSeverity, OutlineHeading,
     SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
 };
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Decorations, Div, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    AnyElement, AppContext as _, ClickEvent, Context, Decorations, Div, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -664,6 +665,7 @@ pub struct ShellCallbacks {
 pub struct CollectivesShellView {
     pub runtime: BackendRuntime,
     focus_handle: Option<FocusHandle>,
+    tree_focus_handle: Option<FocusHandle>,
     theme_tokens: ThemeTokens,
     startup_progress: StartupProgress,
     collections: Vec<Collection>,
@@ -684,6 +686,7 @@ pub struct CollectivesShellView {
     loading_folder_ids: HashSet<String>,
     folder_ref_readiness: HashMap<String, FolderRefChildReadiness>,
     active_folder_ref_banner: Option<FolderRefReadinessBanner>,
+    active_folder_ref_retry_target: Option<(String, String)>,
     focused_row_id: Option<String>,
     typeahead: TreeTypeahead,
     sidebar_open: bool,
@@ -694,6 +697,8 @@ pub struct CollectivesShellView {
     hover_reveal: HoverRevealState,
     collection_picker_open: bool,
     inline_edit: Option<InlineTreeEdit>,
+    inline_edit_input: Option<Entity<InputState>>,
+    _inline_edit_sub: Option<Subscription>,
     sidebar_error: Option<SidebarActionError>,
     recovery_draft_count: usize,
     show_move_reminder: bool,
@@ -740,6 +745,7 @@ impl CollectivesShellView {
         Self {
             runtime,
             focus_handle: None,
+            tree_focus_handle: None,
             theme_tokens,
             startup_progress: StartupProgress::ready(),
             collections,
@@ -760,6 +766,7 @@ impl CollectivesShellView {
             loading_folder_ids: HashSet::new(),
             folder_ref_readiness: HashMap::new(),
             active_folder_ref_banner: None,
+            active_folder_ref_retry_target: None,
             focused_row_id: None,
             typeahead: TreeTypeahead::default(),
             sidebar_open: true,
@@ -770,6 +777,8 @@ impl CollectivesShellView {
             hover_reveal: HoverRevealState::new(false, hover_enabled),
             collection_picker_open: false,
             inline_edit: None,
+            inline_edit_input: None,
+            _inline_edit_sub: None,
             sidebar_error: None,
             recovery_draft_count: 0,
             show_move_reminder: false,
@@ -784,11 +793,150 @@ impl CollectivesShellView {
         }
     }
 
-    /// Construct with a pre-allocated GPUI `FocusHandle`.
+    /// Construct with pre-allocated GPUI `FocusHandle`s for shell and sidebar tree.
     pub fn new_with_cx(runtime: BackendRuntime, cx: &mut Context<Self>) -> Self {
         let mut view = Self::new(runtime);
         view.focus_handle = Some(cx.focus_handle());
+        view.tree_focus_handle = Some(cx.focus_handle());
         view
+    }
+
+    fn reveal_active_tab(&self) {
+        let displayed = self.tabs.display_tabs(
+            self.active_collection_id.as_deref(),
+            self.open_file_path.as_deref(),
+        );
+        if let Some(idx) = displayed
+            .iter()
+            .position(|tab| is_same_tab_path(Some(&tab.path), self.open_file_path.as_deref()))
+        {
+            self.tab_scroll_handle.scroll_to_item(idx);
+        }
+    }
+
+    fn start_inline_edit(
+        &mut self,
+        edit: InlineTreeEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &edit {
+            InlineTreeEdit::CreateRootGroup { draft, .. }
+            | InlineTreeEdit::CreateSubGroup { draft, .. }
+            | InlineTreeEdit::RenameGroup { draft, .. } => draft.clone(),
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Group name…")
+                .default_value(initial)
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, event: &InputEvent, win, cx| match event {
+                InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(edit) = &mut this.inline_edit {
+                        match edit {
+                            InlineTreeEdit::CreateRootGroup { draft, error }
+                            | InlineTreeEdit::CreateSubGroup { draft, error, .. }
+                            | InlineTreeEdit::RenameGroup { draft, error, .. } => {
+                                *draft = val;
+                                *error = None;
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_inline_edit(win, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        self.inline_edit = Some(edit);
+        self.inline_edit_input = Some(input);
+        self._inline_edit_sub = Some(sub);
+        self.hover_reveal.sidebar_input_focused = true;
+        cx.notify();
+    }
+
+    fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
+        self.inline_edit = None;
+        self.inline_edit_input = None;
+        self._inline_edit_sub = None;
+        self.hover_reveal.sidebar_input_focused = false;
+        cx.notify();
+    }
+
+    fn commit_inline_edit(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.inline_edit.take() else {
+            return;
+        };
+        let raw_draft = self
+            .inline_edit_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_else(|| match &edit {
+                InlineTreeEdit::CreateRootGroup { draft, .. }
+                | InlineTreeEdit::CreateSubGroup { draft, .. }
+                | InlineTreeEdit::RenameGroup { draft, .. } => draft.clone(),
+            });
+        let name = raw_draft.trim().to_string();
+        if name.is_empty() {
+            match &mut edit {
+                InlineTreeEdit::CreateRootGroup { draft, error }
+                | InlineTreeEdit::CreateSubGroup { draft, error, .. }
+                | InlineTreeEdit::RenameGroup { draft, error, .. } => {
+                    *draft = raw_draft;
+                    *error = Some("Group name cannot be empty".to_string());
+                }
+            }
+            self.inline_edit = Some(edit);
+            cx.notify();
+            return;
+        }
+        self.inline_edit_input = None;
+        self._inline_edit_sub = None;
+        self.hover_reveal.sidebar_input_focused = false;
+
+        let Some(col_id) = self.active_collection_id.clone() else {
+            cx.notify();
+            return;
+        };
+        let mut mutated = false;
+        match edit {
+            InlineTreeEdit::CreateRootGroup { .. } => {
+                if services::create_group(&self.runtime.services, col_id, name, Vec::new()).is_ok()
+                {
+                    mutated = true;
+                }
+            }
+            InlineTreeEdit::CreateSubGroup {
+                parent_id,
+                parent_path,
+                ..
+            } => {
+                if services::create_group(&self.runtime.services, col_id, name, parent_path).is_ok()
+                {
+                    self.expanded_ids.insert(parent_id);
+                    mutated = true;
+                }
+            }
+            InlineTreeEdit::RenameGroup { entry_id, .. } => {
+                if services::rename_group(&self.runtime.services, col_id, entry_id, name).is_ok() {
+                    mutated = true;
+                }
+            }
+        }
+        if mutated {
+            self.reload_collections(cx);
+            if let Some(cb) = self.callbacks.on_collections_mutated.clone() {
+                cb(win, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_callbacks(&mut self, callbacks: ShellCallbacks) {
@@ -811,6 +959,7 @@ impl CollectivesShellView {
         self.active_save_status = store.document.save_status();
         self.active_read_only = store.document.is_read_only;
         self.tabs.replace_all(store.navigation.tabs.export_tabs());
+        self.reveal_active_tab();
         self.broken_ids = store
             .collections
             .broken_entries
@@ -921,6 +1070,7 @@ impl CollectivesShellView {
         self.editor_mode = mode;
         self.active_save_status = save_status;
         self.active_read_only = read_only;
+        self.reveal_active_tab();
         if let Some(content) = markdown_content_for_outline {
             self.outline_headings = extract_outline_headings(content);
         } else if self.open_file_kind != Some(DocumentFileKind::Markdown) {
@@ -949,7 +1099,10 @@ impl CollectivesShellView {
         banner: Option<FolderRefReadinessBanner>,
         cx: &mut Context<Self>,
     ) {
-        self.folder_ref_readiness.insert(path, readiness);
+        self.folder_ref_readiness.insert(path.clone(), readiness);
+        self.active_folder_ref_retry_target = banner
+            .as_ref()
+            .map(|_| (self.selected_entry_id.clone().unwrap_or_default(), path));
         self.active_folder_ref_banner = banner;
         cx.notify();
     }
@@ -1251,7 +1404,13 @@ impl CollectivesShellView {
         cx.notify();
     }
 
-    fn schedule_hover_timer(&mut self, reveal: bool, cx: &mut Context<Self>) {
+    fn schedule_hover_timer(
+        &mut self,
+        reveal: bool,
+        viewport_h: f32,
+        gap: f32,
+        cx: &mut Context<Self>,
+    ) {
         let generation = if reveal {
             self.hover_reveal.reveal_generation
         } else {
@@ -1266,14 +1425,14 @@ impl CollectivesShellView {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |view, cx| {
                 let changed = if reveal {
-                    view.hover_reveal.complete_reveal(generation, 900.0)
+                    view.hover_reveal.complete_reveal(generation, viewport_h)
                 } else {
                     view.hover_reveal.complete_hide(
                         generation,
-                        900.0,
-                        view.sidebar_width + 12.0,
-                        40.0,
-                        900.0,
+                        viewport_h,
+                        view.sidebar_width + gap,
+                        40.0 + gap,
+                        (viewport_h - gap).max(40.0),
                     )
                 };
                 if changed {
@@ -1310,7 +1469,7 @@ impl CollectivesShellView {
             40.0 + gap,
             vh - gap,
         ) {
-            self.schedule_hover_timer(reveal, cx);
+            self.schedule_hover_timer(reveal, vh, gap, cx);
         }
     }
 
@@ -1334,9 +1493,7 @@ impl CollectivesShellView {
                 return;
             }
             if self.inline_edit.is_some() {
-                self.inline_edit = None;
-                self.hover_reveal.sidebar_input_focused = false;
-                cx.notify();
+                self.cancel_inline_edit(cx);
                 return;
             }
             if !self.sidebar_open && self.hover_reveal.peeking {
@@ -1344,6 +1501,23 @@ impl CollectivesShellView {
                 cx.notify();
                 return;
             }
+        }
+
+        // Never intercept keyboard events while a modal or inline input is open, or while
+        // a descendant view (like `EditorView` or a table cell input) owns keyboard focus.
+        if self.hover_reveal.modal_open || self.inline_edit.is_some() {
+            return;
+        }
+        let tree_or_shell_focused = self
+            .tree_focus_handle
+            .as_ref()
+            .is_some_and(|fh| fh.is_focused(window))
+            || self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window));
+        if !tree_or_shell_focused {
+            return;
         }
 
         if self.sidebar_open || self.hover_reveal.peeking {
@@ -1423,13 +1597,15 @@ impl CollectivesShellView {
                     },
                     TreeKeyAction::RenameRow(row) => {
                         if let TreeRowKind::Group { entry_id, name, .. } = row.kind {
-                            self.inline_edit = Some(InlineTreeEdit::RenameGroup {
-                                entry_id,
-                                draft: name,
-                                error: None,
-                            });
-                            self.hover_reveal.sidebar_input_focused = true;
-                            cx.notify();
+                            self.start_inline_edit(
+                                InlineTreeEdit::RenameGroup {
+                                    entry_id,
+                                    draft: name,
+                                    error: None,
+                                },
+                                window,
+                                cx,
+                            );
                         }
                     }
                     TreeKeyAction::DeleteRow(row) => {
@@ -1437,20 +1613,28 @@ impl CollectivesShellView {
                             match row.kind {
                                 TreeRowKind::File { entry_id, .. }
                                 | TreeRowKind::FolderRef { entry_id, .. } => {
-                                    let _ = services::remove_entry(
-                                        &self.runtime.services,
-                                        col_id,
-                                        entry_id,
-                                    );
-                                    self.reload_collections(cx);
+                                    if let Some(cb) = self.callbacks.on_remove_entry.clone() {
+                                        cb(entry_id, window, cx);
+                                    } else {
+                                        let _ = services::remove_entry(
+                                            &self.runtime.services,
+                                            col_id,
+                                            entry_id,
+                                        );
+                                        self.reload_collections(cx);
+                                    }
                                 }
-                                TreeRowKind::Group { entry_id, .. } => {
-                                    let _ = services::delete_group_and_promote(
-                                        &self.runtime.services,
-                                        col_id,
-                                        entry_id,
-                                    );
-                                    self.reload_collections(cx);
+                                TreeRowKind::Group { entry_id, name, .. } => {
+                                    if let Some(cb) = self.callbacks.on_delete_group.clone() {
+                                        cb(entry_id, name, window, cx);
+                                    } else {
+                                        let _ = services::delete_group_and_promote(
+                                            &self.runtime.services,
+                                            col_id,
+                                            entry_id,
+                                        );
+                                        self.reload_collections(cx);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1550,6 +1734,10 @@ impl CollectivesShellView {
                 let v = make_view();
                 Rc::new(move |entry_id, win, cx| {
                     let _ = v.update(cx, |this, cx| {
+                        this.focused_row_id = Some(format!("entry:{entry_id}"));
+                        if let Some(fh) = &this.tree_focus_handle {
+                            win.focus(fh, cx);
+                        }
                         let path = this.find_entry_path_by_id(&entry_id);
                         this.hover_reveal.sidebar_keyboard_nav = false;
                         if let (Some(p), Some(cb)) =
@@ -1572,8 +1760,13 @@ impl CollectivesShellView {
             },
             on_select_folder_ref_child: {
                 let v = make_view();
-                Rc::new(move |_fr_id, _root, path, win, cx| {
+                Rc::new(move |fr_id, _root, path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
+                        let norm = path.replace('\\', "/");
+                        this.focused_row_id = Some(format!("folderref:{fr_id}:{norm}"));
+                        if let Some(fh) = &this.tree_focus_handle {
+                            win.focus(fh, cx);
+                        }
                         this.hover_reveal.sidebar_keyboard_nav = false;
                         if let Some(cb) = this.callbacks.on_open_file_path.clone() {
                             cb(path.clone(), path, win, cx);
@@ -1610,14 +1803,15 @@ impl CollectivesShellView {
             },
             on_toggle_group: {
                 let v = make_view();
-                Rc::new(move |entry_id, _win, cx| {
+                Rc::new(move |entry_id, win, cx| {
                     let _ = v.update(cx, |this, cx| {
+                        this.focused_row_id = Some(format!("entry:{entry_id}"));
+                        if let Some(fh) = &this.tree_focus_handle {
+                            win.focus(fh, cx);
+                        }
                         if !this.expanded_ids.insert(entry_id.clone()) {
                             this.expanded_ids.remove(&entry_id);
                         }
-                        this.selected_entry_id = Some(entry_id);
-                        this.open_file_path = None;
-                        this.open_file_kind = None;
                         cx.notify();
                     });
                 })
@@ -1626,6 +1820,10 @@ impl CollectivesShellView {
                 let v = make_view();
                 Rc::new(move |entry_id, path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
+                        this.focused_row_id = Some(format!("entry:{entry_id}"));
+                        if let Some(fh) = &this.tree_focus_handle {
+                            win.focus(fh, cx);
+                        }
                         if let Some(cb) = this.callbacks.on_toggle_folder_ref.clone() {
                             cb(entry_id, path, win, cx);
                         } else {
@@ -1734,30 +1932,34 @@ impl CollectivesShellView {
             },
             on_new_subgroup: {
                 let v = make_view();
-                Rc::new(move |parent_id, parent_path, _win, cx| {
+                Rc::new(move |parent_id, parent_path, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.inline_edit = Some(InlineTreeEdit::CreateSubGroup {
-                            parent_id,
-                            parent_path,
-                            draft: String::new(),
-                            error: None,
-                        });
-                        this.hover_reveal.sidebar_input_focused = true;
-                        cx.notify();
+                        this.start_inline_edit(
+                            InlineTreeEdit::CreateSubGroup {
+                                parent_id,
+                                parent_path,
+                                draft: String::new(),
+                                error: None,
+                            },
+                            win,
+                            cx,
+                        );
                     });
                 })
             },
             on_start_rename_group: {
                 let v = make_view();
-                Rc::new(move |entry_id, name, _win, cx| {
+                Rc::new(move |entry_id, name, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.inline_edit = Some(InlineTreeEdit::RenameGroup {
-                            entry_id,
-                            draft: name,
-                            error: None,
-                        });
-                        this.hover_reveal.sidebar_input_focused = true;
-                        cx.notify();
+                        this.start_inline_edit(
+                            InlineTreeEdit::RenameGroup {
+                                entry_id,
+                                draft: name,
+                                error: None,
+                            },
+                            win,
+                            cx,
+                        );
                     });
                 })
             },
@@ -1799,67 +2001,7 @@ impl CollectivesShellView {
                 let v = make_view();
                 Rc::new(move |_ev, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        let Some(edit) = this.inline_edit.take() else {
-                            return;
-                        };
-                        this.hover_reveal.sidebar_input_focused = false;
-                        let Some(col_id) = this.active_collection_id.clone() else {
-                            return;
-                        };
-                        let mut mutated = false;
-                        match edit {
-                            InlineTreeEdit::CreateRootGroup { draft, .. } => {
-                                let name = draft.trim().to_string();
-                                if !name.is_empty() {
-                                    let _ = services::create_group(
-                                        &this.runtime.services,
-                                        col_id,
-                                        name,
-                                        Vec::new(),
-                                    );
-                                    mutated = true;
-                                }
-                            }
-                            InlineTreeEdit::CreateSubGroup {
-                                parent_id,
-                                parent_path,
-                                draft,
-                                ..
-                            } => {
-                                let name = draft.trim().to_string();
-                                if !name.is_empty() {
-                                    let _ = services::create_group(
-                                        &this.runtime.services,
-                                        col_id,
-                                        name,
-                                        parent_path,
-                                    );
-                                    this.expanded_ids.insert(parent_id);
-                                    mutated = true;
-                                }
-                            }
-                            InlineTreeEdit::RenameGroup {
-                                entry_id, draft, ..
-                            } => {
-                                let name = draft.trim().to_string();
-                                if !name.is_empty() {
-                                    let _ = services::rename_group(
-                                        &this.runtime.services,
-                                        col_id,
-                                        entry_id,
-                                        name,
-                                    );
-                                    mutated = true;
-                                }
-                            }
-                        }
-                        if mutated {
-                            this.reload_collections(cx);
-                            if let Some(cb) = this.callbacks.on_collections_mutated.clone() {
-                                cb(win, cx);
-                            }
-                        }
-                        cx.notify();
+                        this.commit_inline_edit(win, cx);
                     });
                 })
             },
@@ -1867,9 +2009,7 @@ impl CollectivesShellView {
                 let v = make_view();
                 Rc::new(move |_ev, _win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.inline_edit = None;
-                        this.hover_reveal.sidebar_input_focused = false;
-                        cx.notify();
+                        this.cancel_inline_edit(cx);
                     });
                 })
             },
@@ -2170,6 +2310,8 @@ impl CollectivesShellView {
             show_move_reminder: self.show_move_reminder,
             action_error: self.sidebar_error.as_ref(),
             inline_edit: self.inline_edit.as_ref(),
+            inline_edit_input: self.inline_edit_input.as_ref(),
+            tree_focus_handle: self.tree_focus_handle.as_ref(),
             tree_rows,
             tree_scroll_handle: &self.tree_scroll_handle,
             on_new_note: {
@@ -2233,14 +2375,16 @@ impl CollectivesShellView {
             },
             on_create_group: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
+                Rc::new(move |_ev, win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.inline_edit = Some(InlineTreeEdit::CreateRootGroup {
-                            draft: String::new(),
-                            error: None,
-                        });
-                        this.hover_reveal.sidebar_input_focused = true;
-                        cx.notify();
+                        this.start_inline_edit(
+                            InlineTreeEdit::CreateRootGroup {
+                                draft: String::new(),
+                                error: None,
+                            },
+                            win,
+                            cx,
+                        );
                     });
                 })
             },
@@ -2725,9 +2869,14 @@ impl Render for CollectivesShellView {
             main_island = main_island.child(render_folder_ref_readiness_notice(
                 banner,
                 palette,
-                Rc::new(move |_ev, _win, cx| {
+                Rc::new(move |_ev, win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         this.active_folder_ref_banner = None;
+                        if let Some((fr_id, path)) = this.active_folder_ref_retry_target.take()
+                            && let Some(cb) = this.callbacks.on_retry_folder_ref_child.clone()
+                        {
+                            cb(fr_id, path, win, cx);
+                        }
                         cx.notify();
                     });
                 }),
@@ -2750,32 +2899,11 @@ impl Render for CollectivesShellView {
             .flex()
             .items_stretch();
 
+        let mut floating_sidebar: Option<AnyElement> = None;
         if self.sidebar_open {
             workspace_row = workspace_row.child(sidebar_element);
-        } else {
-            // Left-edge 14px hover trigger + floating peeking sidebar overlay
-            if self.hover_reveal.enabled() {
-                workspace_row = workspace_row.child(
-                    div()
-                        .id("sidebar-hover-edge")
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(HOVER_EDGE_WIDTH)),
-                );
-            }
-            if self.hover_reveal.peeking {
-                workspace_row = workspace_row.child(
-                    div()
-                        .id("sidebar-hover-overlay")
-                        .absolute()
-                        .left(px(gap))
-                        .top(px(gap))
-                        .bottom(px(gap))
-                        .child(sidebar_element),
-                );
-            }
+        } else if self.hover_reveal.peeking {
+            floating_sidebar = Some(sidebar_element);
         }
 
         workspace_row = workspace_row.child(main_island);
@@ -2794,6 +2922,33 @@ impl Render for CollectivesShellView {
                 );
             } else {
                 workspace_row = workspace_row.child(ref_panel);
+            }
+        }
+
+        // Render collapsed hover-reveal edge trigger and peeking sidebar overlay AFTER `main_island`
+        // so the peeking sidebar paints and hit-tests ABOVE the editor / HTML preview surface.
+        if !self.sidebar_open {
+            if self.hover_reveal.enabled() {
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("sidebar-hover-edge")
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(HOVER_EDGE_WIDTH)),
+                );
+            }
+            if let Some(peeking_sidebar) = floating_sidebar {
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("sidebar-hover-overlay")
+                        .absolute()
+                        .left(px(gap))
+                        .top(px(gap))
+                        .bottom(px(gap))
+                        .child(peeking_sidebar),
+                );
             }
         }
 
