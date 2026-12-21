@@ -3,8 +3,8 @@
 
 use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
 use gpui_kit::{
-    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
+    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
 };
 use std::rc::Rc;
 use tauri_app_lib::collection::model::Collection;
@@ -78,6 +78,9 @@ pub fn render_collection_picker_trigger(
         .hover(move |s| {
             s.bg(rgb(palette.accent_pill_hover_bg))
                 .border_color(rgb(palette.accent_pill_border))
+        })
+        .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+            cx.stop_propagation();
         })
         .on_click(move |ev, win, cx| {
             cx.stop_propagation();
@@ -243,6 +246,9 @@ pub fn render_collection_picker_popover(
         .flex()
         .flex_col()
         .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_ev, _win, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .px(px(10.0))

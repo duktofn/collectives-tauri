@@ -34,10 +34,11 @@ use crate::types::{
     SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
 };
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Decorations, FocusHandle, Focusable, FontWeight,
+    AnyElement, ClickEvent, Context, Decorations, Div, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb,
+    MouseUpEvent, ParentElement, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1874,51 +1875,21 @@ impl CollectivesShellView {
             },
         }
     }
-}
-
-impl Render for CollectivesShellView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = ShellPalette::from_tokens(&self.theme_tokens);
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let gap = island_gap_for_viewport(viewport_w);
-        let is_maximized = window.is_maximized();
-        let is_client_deco = matches!(window.window_decorations(), Decorations::Client { .. });
-        let frame_radius = if is_maximized || !is_client_deco {
-            0.0
-        } else {
-            8.0
-        };
-
-        let active_col_id = self.active_collection_id.clone();
-        let active_col_name = self.active_collection().map(|c| c.name.clone());
-        let displayed_tabs = self
-            .tabs
-            .display_tabs(active_col_id.as_deref(), self.open_file_path.as_deref());
-        let is_markdown = self.open_file_kind == Some(DocumentFileKind::Markdown);
-        let is_render_mode = self.open_file_path.is_some()
-            && ((is_markdown && self.editor_mode != EditorMode::EditSource)
-                || is_html_preview_mode(
-                    self.open_file_kind,
-                    self.open_file_path.as_deref(),
-                    self.editor_mode,
-                ));
-        let can_format = self.open_file_kind == Some(DocumentFileKind::TextSource)
-            && !self.active_read_only
-            && !is_html_preview_mode(
-                self.open_file_kind,
-                self.open_file_path.as_deref(),
-                self.editor_mode,
-            )
-            && self
-                .open_file_path
-                .as_deref()
-                .is_some_and(can_format_document_path);
-
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_shell_topbar(
+        &self,
+        palette: ShellPalette,
+        viewport_w: f32,
+        is_maximized: bool,
+        is_render_mode: bool,
+        can_format: bool,
+        is_markdown: bool,
+        displayed_tabs: &[TabItem],
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let view = cx.entity().downgrade();
-        let focus = self.focus_handle(cx);
-
-        // Topbar
-        let topbar = render_topbar(TopbarRenderProps {
+        render_topbar(TopbarRenderProps {
             palette,
             sidebar_width: self.sidebar_width,
             sidebar_open: self.sidebar_open,
@@ -1931,7 +1902,7 @@ impl Render for CollectivesShellView {
             active_path: self.open_file_path.as_deref(),
             active_save_status: self.active_save_status,
             active_read_only: self.active_read_only,
-            tabs: &displayed_tabs,
+            tabs: displayed_tabs,
             tab_width: self.theme_tokens.tab_width,
             tab_scroll_handle: &self.tab_scroll_handle,
             viewport_width: viewport_w,
@@ -2024,9 +1995,18 @@ impl Render for CollectivesShellView {
                     }
                 })
             },
-        });
+        })
+    }
 
-        // Sidebar
+    #[inline(never)]
+    fn build_shell_sidebar(
+        &self,
+        palette: ShellPalette,
+        active_col_id: Option<&str>,
+        active_col_name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
         let tree_rows = self.flatten_active_tree();
         let tree_callbacks = self.build_tree_callbacks(cx);
         let picker_callbacks = CollectionPickerCallbacks {
@@ -2176,14 +2156,14 @@ impl Render for CollectivesShellView {
             },
         };
 
-        let sidebar_element = render_sidebar(SidebarRenderProps {
+        render_sidebar(SidebarRenderProps {
             palette,
             width: self.sidebar_width,
             is_pinned: self.sidebar_open,
             is_resizing: self.sidebar_resizing,
             has_active_collection: self.active_collection().is_some(),
-            active_collection_name: active_col_name.as_deref(),
-            active_collection_id: active_col_id.as_deref(),
+            active_collection_name: active_col_name,
+            active_collection_id: active_col_id,
             collections: &self.collections,
             collection_picker_open: self.collection_picker_open,
             recovery_draft_count: self.recovery_draft_count,
@@ -2290,7 +2270,7 @@ impl Render for CollectivesShellView {
                 })
             },
             on_resize_mouse_down: {
-                let v = view.clone();
+                let v = view;
                 Rc::new(move |ev: &MouseDownEvent, _win, cx| {
                     let _ = v.update(cx, |this, cx| {
                         this.sidebar_resizing = true;
@@ -2302,10 +2282,19 @@ impl Render for CollectivesShellView {
             },
             tree_callbacks,
             picker_callbacks,
-        });
+        })
+    }
 
-        // Main workspace body surface
-        let workspace_body: AnyElement = if self.active_collection().is_none() {
+    #[inline(never)]
+    fn build_shell_workspace_body(
+        &self,
+        palette: ShellPalette,
+        active_col_name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        if self.active_collection().is_none() {
             if self.startup_progress.blocking_shell {
                 render_startup_splash(&self.startup_progress, palette)
             } else {
@@ -2366,7 +2355,7 @@ impl Render for CollectivesShellView {
                     })
                 },
                 {
-                    let v = view.clone();
+                    let v = view;
                     Rc::new(move |note: OverviewNoteRow, win, cx| {
                         let _ = v.update(cx, |this, cx| {
                             this.set_active_document(
@@ -2388,7 +2377,7 @@ impl Render for CollectivesShellView {
         } else {
             let notes = self.collection_overview_notes();
             render_workspace_home(
-                active_col_name.as_deref().unwrap_or("Your notes"),
+                active_col_name.unwrap_or("Your notes"),
                 &notes,
                 palette,
                 {
@@ -2408,7 +2397,7 @@ impl Render for CollectivesShellView {
                     })
                 },
                 {
-                    let v = view.clone();
+                    let v = view;
                     Rc::new(move |note: OverviewNoteRow, win, cx| {
                         let _ = v.update(cx, |this, cx| {
                             this.set_active_document(
@@ -2427,7 +2416,295 @@ impl Render for CollectivesShellView {
                     })
                 },
             )
+        }
+    }
+
+    #[inline(never)]
+    fn build_shell_reference_panel(
+        &self,
+        overlay: bool,
+        palette: ShellPalette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        render_reference_panel(
+            self.reference_tab,
+            &self.outline_headings,
+            &self.backlinks,
+            self.backlinks_loading,
+            self.backlinks_error.as_deref(),
+            overlay,
+            palette,
+            {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.reference_panel_open = false;
+                        cx.notify();
+                    });
+                })
+            },
+            {
+                let v = view.clone();
+                Rc::new(move |tab, _win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.reference_tab = tab;
+                        if tab == ReferencePanelTab::Backlinks {
+                            this.refresh_backlinks(cx);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            {
+                let cb = self.callbacks.on_jump_heading.clone();
+                Rc::new(move |heading, win, cx| {
+                    if let Some(f) = &cb {
+                        f(heading, win, cx);
+                    }
+                })
+            },
+            {
+                let v = view.clone();
+                Rc::new(move |_ev, _win, cx| {
+                    let _ = v.update(cx, |this, cx| this.refresh_backlinks(cx));
+                })
+            },
+            {
+                let v = view;
+                Rc::new(move |item: BacklinkItem, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_open_backlink.clone() {
+                            cb(item, win, cx);
+                        } else {
+                            this.set_active_document(
+                                Some(item.entry_id.clone()),
+                                Some(item.path.clone()),
+                                this.editor_mode,
+                                SaveStatusKind::Saved,
+                                false,
+                                None,
+                                cx,
+                            );
+                            if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                cb(item.entry_id, item.path, win, cx);
+                            }
+                        }
+                    });
+                })
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn attach_shell_actions(el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_action(cx.listener(|this, _: &ToggleSidebar, win, cx| {
+            this.toggle_sidebar(cx);
+            if let Some(cb) = this.callbacks.on_toggle_sidebar.clone() {
+                cb(this.sidebar_open, win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ToggleReferencePanel, _win, cx| {
+            this.toggle_reference_panel(cx);
+        }))
+        .on_action(cx.listener(|this, _: &CloseActiveTab, win, cx| {
+            if let Some(active) = this.open_file_path.clone() {
+                let tab = TabItem {
+                    entry_id: this
+                        .selected_entry_id
+                        .clone()
+                        .unwrap_or_else(|| active.clone()),
+                    label: tab_label_for_path(&active),
+                    path: active,
+                };
+                this.close_tab(tab, win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &NewNote, win, cx| {
+            if let Some(cb) = &this.callbacks.on_new_note {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &QuickOpen, win, cx| {
+            if let Some(cb) = &this.callbacks.on_quick_open {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ContentSearch, win, cx| {
+            if let Some(cb) = &this.callbacks.on_content_search {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
+            if let Some(cb) = &this.callbacks.on_open_settings {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &OpenQuickNotes, win, cx| {
+            if let Some(cb) = &this.callbacks.on_open_quick_notes {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &RefreshRender, win, cx| {
+            if let Some(cb) = &this.callbacks.on_refresh_render {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &FormatDocument, win, cx| {
+            if let Some(cb) = &this.callbacks.on_format_document {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &NavigateBack, win, cx| {
+            if let Some(cb) = &this.callbacks.on_navigate_back {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &NavigateForward, win, cx| {
+            if let Some(cb) = &this.callbacks.on_navigate_forward {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &SaveDocument, win, cx| {
+            if let Some(cb) = &this.callbacks.on_save_document {
+                cb(win, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &Quit, win, cx| {
+            if let Some(cb) = &this.callbacks.on_request_close_window {
+                cb(win, cx);
+            } else {
+                win.remove_window();
+            }
+        }))
+    }
+
+    #[inline(never)]
+    fn build_shell_notice(
+        notice: &NoticeBanner,
+        palette: ShellPalette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let border_color = match notice.severity {
+            NoticeSeverity::Error => palette.danger,
+            NoticeSeverity::Warning => palette.warning,
+            NoticeSeverity::Info => palette.border,
         };
+        let v = cx.entity().downgrade();
+        div()
+            .id("app-notice")
+            .absolute()
+            .top(px(54.0))
+            .right(px(16.0))
+            .w(px(380.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(border_color))
+            .bg(rgb(palette.bg_modal))
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .child(ui_icon(UiIcon::Warning, 16.0, border_color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child(SharedString::from(notice.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(SharedString::from(notice.message.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .id("app-notice-dismiss")
+                    .cursor_pointer()
+                    .on_click(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.notice = None;
+                            if let Some(cb) = this.callbacks.on_dismiss_notice.clone() {
+                                cb(win, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(ui_icon(UiIcon::Close, 14.0, palette.text_secondary)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for CollectivesShellView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ShellPalette::from_tokens(&self.theme_tokens);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let gap = island_gap_for_viewport(viewport_w);
+        let is_maximized = window.is_maximized();
+        let is_client_deco = matches!(window.window_decorations(), Decorations::Client { .. });
+        let frame_radius = if is_maximized || !is_client_deco {
+            0.0
+        } else {
+            8.0
+        };
+
+        let active_col_id = self.active_collection_id.clone();
+        let active_col_name = self.active_collection().map(|c| c.name.clone());
+        let displayed_tabs = self
+            .tabs
+            .display_tabs(active_col_id.as_deref(), self.open_file_path.as_deref());
+        let is_markdown = self.open_file_kind == Some(DocumentFileKind::Markdown);
+        let is_render_mode = self.open_file_path.is_some()
+            && ((is_markdown && self.editor_mode != EditorMode::EditSource)
+                || is_html_preview_mode(
+                    self.open_file_kind,
+                    self.open_file_path.as_deref(),
+                    self.editor_mode,
+                ));
+        let can_format = self.open_file_kind == Some(DocumentFileKind::TextSource)
+            && !self.active_read_only
+            && !is_html_preview_mode(
+                self.open_file_kind,
+                self.open_file_path.as_deref(),
+                self.editor_mode,
+            )
+            && self
+                .open_file_path
+                .as_deref()
+                .is_some_and(can_format_document_path);
+
+        let view = cx.entity().downgrade();
+        let focus = self.focus_handle(cx);
+
+        let topbar = self.build_shell_topbar(
+            palette,
+            viewport_w,
+            is_maximized,
+            is_render_mode,
+            can_format,
+            is_markdown,
+            &displayed_tabs,
+            cx,
+        );
+        let sidebar_element = self.build_shell_sidebar(
+            palette,
+            active_col_id.as_deref(),
+            active_col_name.as_deref(),
+            cx,
+        );
+        let workspace_body =
+            self.build_shell_workspace_body(palette, active_col_name.as_deref(), window, cx);
 
         // Main island wrapper with optional FolderRef readiness notice
         let mut main_island = div()
@@ -2455,8 +2732,11 @@ impl Render for CollectivesShellView {
                     });
                 }),
             ));
+            main_island =
+                main_island.child(div().flex_1().min_h_0().w_full().child(workspace_body));
+        } else {
+            main_island = main_island.child(workspace_body);
         }
-        main_island = main_island.child(div().flex_1().min_h_0().w_full().child(workspace_body));
 
         // Island row: [Left Sidebar (when docked)] + [Main Island] + [Right Reference Panel]
         let mut workspace_row = div()
@@ -2502,73 +2782,7 @@ impl Render for CollectivesShellView {
 
         if self.reference_panel_open && is_markdown {
             let overlay = viewport_w <= 680.0;
-            let ref_panel = render_reference_panel(
-                self.reference_tab,
-                &self.outline_headings,
-                &self.backlinks,
-                self.backlinks_loading,
-                self.backlinks_error.as_deref(),
-                overlay,
-                palette,
-                {
-                    let v = view.clone();
-                    Rc::new(move |_ev, _win, cx| {
-                        let _ = v.update(cx, |this, cx| {
-                            this.reference_panel_open = false;
-                            cx.notify();
-                        });
-                    })
-                },
-                {
-                    let v = view.clone();
-                    Rc::new(move |tab, _win, cx| {
-                        let _ = v.update(cx, |this, cx| {
-                            this.reference_tab = tab;
-                            if tab == ReferencePanelTab::Backlinks {
-                                this.refresh_backlinks(cx);
-                            }
-                            cx.notify();
-                        });
-                    })
-                },
-                {
-                    let cb = self.callbacks.on_jump_heading.clone();
-                    Rc::new(move |heading, win, cx| {
-                        if let Some(f) = &cb {
-                            f(heading, win, cx);
-                        }
-                    })
-                },
-                {
-                    let v = view.clone();
-                    Rc::new(move |_ev, _win, cx| {
-                        let _ = v.update(cx, |this, cx| this.refresh_backlinks(cx));
-                    })
-                },
-                {
-                    let v = view.clone();
-                    Rc::new(move |item: BacklinkItem, win, cx| {
-                        let _ = v.update(cx, |this, cx| {
-                            if let Some(cb) = this.callbacks.on_open_backlink.clone() {
-                                cb(item, win, cx);
-                            } else {
-                                this.set_active_document(
-                                    Some(item.entry_id.clone()),
-                                    Some(item.path.clone()),
-                                    this.editor_mode,
-                                    SaveStatusKind::Saved,
-                                    false,
-                                    None,
-                                    cx,
-                                );
-                                if let Some(cb) = this.callbacks.on_open_file_path.clone() {
-                                    cb(item.entry_id, item.path, win, cx);
-                                }
-                            }
-                        });
-                    })
-                },
-            );
+            let ref_panel = self.build_shell_reference_panel(overlay, palette, cx);
             if overlay {
                 workspace_row = workspace_row.child(
                     div()
@@ -2601,7 +2815,7 @@ impl Render for CollectivesShellView {
         }
 
         // Global notice toast layer (top-right offset 54px under custom 40px topbar)
-        let mut root = div()
+        let root = div()
             .id("app-window-frame")
             .relative()
             .size_full()
@@ -2612,86 +2826,8 @@ impl Render for CollectivesShellView {
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(palette.bg_primary))
-            .track_focus(&focus)
-            .on_action(cx.listener(|this, _: &ToggleSidebar, win, cx| {
-                this.toggle_sidebar(cx);
-                if let Some(cb) = this.callbacks.on_toggle_sidebar.clone() {
-                    cb(this.sidebar_open, win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleReferencePanel, _win, cx| {
-                this.toggle_reference_panel(cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseActiveTab, win, cx| {
-                if let Some(active) = this.open_file_path.clone() {
-                    let tab = TabItem {
-                        entry_id: this
-                            .selected_entry_id
-                            .clone()
-                            .unwrap_or_else(|| active.clone()),
-                        label: tab_label_for_path(&active),
-                        path: active,
-                    };
-                    this.close_tab(tab, win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NewNote, win, cx| {
-                if let Some(cb) = &this.callbacks.on_new_note {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &QuickOpen, win, cx| {
-                if let Some(cb) = &this.callbacks.on_quick_open {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ContentSearch, win, cx| {
-                if let Some(cb) = &this.callbacks.on_content_search {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
-                if let Some(cb) = &this.callbacks.on_open_settings {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenQuickNotes, win, cx| {
-                if let Some(cb) = &this.callbacks.on_open_quick_notes {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &RefreshRender, win, cx| {
-                if let Some(cb) = &this.callbacks.on_refresh_render {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &FormatDocument, win, cx| {
-                if let Some(cb) = &this.callbacks.on_format_document {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NavigateBack, win, cx| {
-                if let Some(cb) = &this.callbacks.on_navigate_back {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NavigateForward, win, cx| {
-                if let Some(cb) = &this.callbacks.on_navigate_forward {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &SaveDocument, win, cx| {
-                if let Some(cb) = &this.callbacks.on_save_document {
-                    cb(win, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Quit, win, cx| {
-                if let Some(cb) = &this.callbacks.on_request_close_window {
-                    cb(win, cx);
-                } else {
-                    win.remove_window();
-                }
-            }))
+            .track_focus(&focus);
+        let mut root = Self::attach_shell_actions(root, cx)
             .on_mouse_move(cx.listener(Self::handle_pointer_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2721,68 +2857,10 @@ impl Render for CollectivesShellView {
             .child(workspace_row);
 
         if let Some(notice) = &self.notice {
-            let border_color = match notice.severity {
-                NoticeSeverity::Error => palette.danger,
-                NoticeSeverity::Warning => palette.warning,
-                NoticeSeverity::Info => palette.border,
-            };
-            let v = view.clone();
-            root = root.child(
-                div()
-                    .id("app-notice")
-                    .absolute()
-                    .top(px(54.0))
-                    .right(px(16.0))
-                    .w(px(380.0))
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(rgb(border_color))
-                    .bg(rgb(palette.bg_modal))
-                    .flex()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(ui_icon(UiIcon::Warning, 16.0, border_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text_primary))
-                                    .child(SharedString::from(notice.title.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(palette.text_secondary))
-                                    .child(SharedString::from(notice.message.clone())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("app-notice-dismiss")
-                            .cursor_pointer()
-                            .on_click(move |_ev, win, cx| {
-                                let _ = v.update(cx, |this, cx| {
-                                    this.notice = None;
-                                    if let Some(cb) = this.callbacks.on_dismiss_notice.clone() {
-                                        cb(win, cx);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .child(ui_icon(UiIcon::Close, 14.0, palette.text_secondary)),
-                    ),
-            );
+            root = root.child(Self::build_shell_notice(notice, palette, cx));
         }
 
-        root
+        root.into_any_element()
     }
 }
 

@@ -61,10 +61,10 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -515,6 +515,9 @@ impl EditorView {
     }
 
     pub fn set_theme_tokens(&mut self, tokens: ThemeTokens, cx: &mut Context<Self>) {
+        if self.theme_tokens == tokens {
+            return;
+        }
         self.theme_tokens = tokens;
         self.update_active_block_decorations(cx);
         cx.notify();
@@ -525,6 +528,9 @@ impl EditorView {
         templates: Vec<CustomTemplateEntry>,
         cx: &mut Context<Self>,
     ) {
+        if self.custom_templates == templates {
+            return;
+        }
         self.custom_templates = templates;
         self.refresh_slash_menu(cx);
         cx.notify();
@@ -2008,6 +2014,179 @@ impl EditorView {
             }
         }
     }
+    #[inline(never)]
+    fn attach_formatting_actions(el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_wrap(text, sel, "**", "**", false),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_wrap(text, sel, "*", "*", true),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_wrap(text, sel, "`", "`", true),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_wrap(text, sel, "~~", "~~", false),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| Some(insert_markdown_link(text, sel)),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading0, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 0),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading1, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 1),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading2, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 2),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading3, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 3),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading4, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 4),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading5, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 5),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &SetHeading6, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_heading_level(text, sel, 6),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleBulletList, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Unordered),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleOrderedList, window, cx| {
+            this.apply_markdown_formatting(
+                |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Ordered),
+                window,
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTaskList, window, cx| {
+            this.apply_markdown_formatting(toggle_task_list, window, cx);
+        }))
+    }
+
+    #[inline(never)]
+    fn attach_command_actions(el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_action(cx.listener(|this, _: &InsertCodeBlock, window, cx| {
+            this.apply_text_transform(|text, sel| Some(toggle_code_block(text, sel)), window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertTable, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::Table, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChart, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChartBar, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChartLine, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartLine, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChartArea, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartArea, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChartPie, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartPie, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &InsertChartDoughnut, window, cx| {
+            this.insert_builtin_template(BuiltinSlashCommand::ChartDoughnut, window, cx);
+        }))
+        .on_action(
+            cx.listener(|this, _: &SaveSelectionAsTemplate, _window, cx| {
+                let sel = this.current_selection(cx);
+                if !this.read_only && sel.start < sel.end && sel.end <= this.source.len() {
+                    cx.emit(EditorViewEvent::SaveSelectionAsTemplateRequested {
+                        content: this.source[sel].to_string(),
+                    });
+                }
+            }),
+        )
+        .on_action(cx.listener(|this, _: &ContentSearch, _window, cx| {
+            let sel = this.current_selection(cx);
+            let query = if sel.start < sel.end && sel.end <= this.source.len() {
+                this.source[sel]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            };
+            cx.emit(EditorViewEvent::SearchInNotesRequested { query });
+        }))
+        .on_action(cx.listener(|_this, _: &SaveDocument, _window, cx| {
+            cx.emit(EditorViewEvent::SaveRequested);
+        }))
+        .on_action(cx.listener(|this, _: &RefreshRender, _window, cx| {
+            this.refresh_render(cx);
+        }))
+        .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
+            if let Err(err) = this.format_document(window, cx) {
+                cx.emit(EditorViewEvent::Notice { message: err });
+            }
+        }))
+        .on_action(cx.listener(|this, _: &CycleEditorMode, window, cx| {
+            let modes =
+                available_modes_for(this.file_kind, this.file_path.as_deref(), this.read_only);
+            if let Some(pos) = modes.iter().position(|m| m.mode == this.mode) {
+                let next = modes[(pos + 1) % modes.len()].mode;
+                this.set_mode(next, window, cx);
+            }
+        }))
+    }
 }
 
 impl Render for EditorView {
@@ -2037,185 +2216,18 @@ impl Render for EditorView {
             && self.file_kind == DocumentFileKind::Markdown
             && self.mode != EditorMode::EditSource;
 
-        div()
+        let root = div()
             .id("collectives-editor-root")
             .key_context("Editor")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .bg(cx.theme().background)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_wrap(text, sel, "**", "**", false),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_wrap(text, sel, "*", "*", true),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleInlineCode, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_wrap(text, sel, "`", "`", true),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleStrikethrough, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_wrap(text, sel, "~~", "~~", false),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &InsertLink, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| Some(insert_markdown_link(text, sel)),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading0, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 0),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading1, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 1),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading2, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 2),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading3, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 3),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading4, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 4),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading5, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 5),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &SetHeading6, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_heading_level(text, sel, 6),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleBulletList, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Unordered),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleOrderedList, window, cx| {
-                this.apply_markdown_formatting(
-                    |text, sel| toggle_line_prefix(text, sel, LinePrefixKind::Ordered),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &ToggleTaskList, window, cx| {
-                this.apply_markdown_formatting(toggle_task_list, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertCodeBlock, window, cx| {
-                this.apply_text_transform(
-                    |text, sel| Some(toggle_code_block(text, sel)),
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &InsertTable, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::Table, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChart, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChartBar, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartBar, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChartLine, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartLine, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChartArea, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartArea, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChartPie, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartPie, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertChartDoughnut, window, cx| {
-                this.insert_builtin_template(BuiltinSlashCommand::ChartDoughnut, window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &SaveSelectionAsTemplate, _window, cx| {
-                    let sel = this.current_selection(cx);
-                    if !this.read_only && sel.start < sel.end && sel.end <= this.source.len() {
-                        cx.emit(EditorViewEvent::SaveSelectionAsTemplateRequested {
-                            content: this.source[sel].to_string(),
-                        });
-                    }
-                }),
-            )
-            .on_action(cx.listener(|this, _: &ContentSearch, _window, cx| {
-                let sel = this.current_selection(cx);
-                let query = if sel.start < sel.end && sel.end <= this.source.len() {
-                    this.source[sel]
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    String::new()
-                };
-                cx.emit(EditorViewEvent::SearchInNotesRequested { query });
-            }))
-            .on_action(cx.listener(|_this, _: &SaveDocument, _window, cx| {
-                cx.emit(EditorViewEvent::SaveRequested);
-            }))
-            .on_action(cx.listener(|this, _: &RefreshRender, _window, cx| {
-                this.refresh_render(cx);
-            }))
-            .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
-                if let Err(err) = this.format_document(window, cx) {
-                    cx.emit(EditorViewEvent::Notice { message: err });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CycleEditorMode, window, cx| {
-                let modes =
-                    available_modes_for(this.file_kind, this.file_path.as_deref(), this.read_only);
-                if let Some(pos) = modes.iter().position(|m| m.mode == this.mode) {
-                    let next = modes[(pos + 1) % modes.len()].mode;
-                    this.set_mode(next, window, cx);
-                }
-            }))
-            .child(main_surface)
+            .on_key_down(cx.listener(Self::handle_key_down));
+        let root = Self::attach_formatting_actions(root, cx);
+        let root = Self::attach_command_actions(root, cx);
+
+        root.child(main_surface)
             .children(show_scrollbar.then(|| {
                 div()
                     .absolute()
@@ -2228,6 +2240,7 @@ impl Render for EditorView {
             .child(self.render_mode_switcher(cx))
             .children(self.render_slash_popup(cx))
             .children(self.render_wikilink_preview_popover(cx))
+            .into_any_element()
     }
 }
 
@@ -2304,5 +2317,30 @@ mod tests {
             Some("main.rs"),
             EditorMode::EditSource
         ));
+    }
+
+    #[test]
+    fn segments_orbital_mission_showcase_with_code_blocks_table_and_five_charts() {
+        let showcase_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/samples/orbital-mission-showcase.md");
+        let source = std::fs::read_to_string(&showcase_path)
+            .expect("orbital-mission-showcase.md sample must exist");
+        let blocks = parse_markdown_blocks(&source);
+        let tables = blocks
+            .iter()
+            .filter(|b| matches!(b.kind, MarkdownBlockKind::Table(_)))
+            .count();
+        let charts = blocks
+            .iter()
+            .filter(|b| matches!(b.kind, MarkdownBlockKind::Chart { .. }))
+            .count();
+        let code_blocks = blocks
+            .iter()
+            .filter(|b| matches!(b.kind, MarkdownBlockKind::FencedCode { .. }))
+            .count();
+        assert_eq!(tables, 1);
+        assert_eq!(charts, 5);
+        assert_eq!(code_blocks, 6);
+        assert!(extract_outline_headings(&source).len() >= 10);
     }
 }

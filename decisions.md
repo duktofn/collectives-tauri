@@ -36,6 +36,7 @@
 
 | DEC-025 | Always open Quick Notes in a native companion | Accepted | Dedicated singleton window with safe close, custom drag bar and persisted pin/position preferences. | 2026-10-27 |
 | DEC-026 | Rewrite frontend in Rust GPUI with Tauri-decoupled Windows/Linux backend | Accepted | Use `gpui-kit` 0.10 (`gpui-pre` 0.3.12, Rust 1.99 compatible) in `crates/collectives-gpui` over in-process `AppServices` + `EventSink` supporting Windows and Linux without WebView dependencies. | 2026-12-20 |
+| DEC-027 | Match Linux 8 MiB main-thread stack on Windows MSVC and defer GPUI child-to-root callbacks | Accepted | Reserve 8 MiB stack via `build.rs` (`/STACK:8388608`) on Windows MSVC and dispatch child view callbacks/events through `Window::defer` to prevent debug stack overflow and GPUI entity double-lease panics. | 2026-12-21 |
 
 ## DEC-001 — Reveal active inline Markdown syntax in Write mode
 Date: 2026-10-18 · Status: Accepted · Related: `RenderPlugin`, TASK-001
@@ -392,3 +393,18 @@ Date: 2026-12-20 · Status: Accepted · Related: `docs/gpui-frontend-spec.md`, `
 **Reason** — Calling `AppServices` in-process eliminates WebView IPC latency and JSON serialization while preserving every existing data-safety invariant (`DEC-001`..`DEC-025`). Feature-gating `tauri` guarantees Linux builds only need standard Rust + Wayland/X11 libraries, and `gpui-kit` provides verified GPUI 0.3 primitives and headless test support on Rust 1.99.0.
 
 **Consequences** — `rust-toolchain.toml` advances to `1.99.0` on branch `GPUI` for Rust 2024 edition support in GPUI 0.3. WebView `localStorage` keys move to atomic JSON files under `<app_data_dir>/ui-state/`. Existing backend tests continue running against `tauri_app_lib`.
+
+## DEC-027 — Match Linux 8 MiB main-thread stack on Windows MSVC and defer GPUI child-to-root callbacks
+Date: 2026-12-21 · Status: Accepted · Related: `crates/collectives-gpui/build.rs`, `crates/collectives-gpui/src/app.rs`, `crates/collectives-gpui/src/shell/app_shell.rs`, `docs/gpui-known-issues.md`, TASK-152
+
+**Problem** — On Windows MSVC debug builds, opening a real Markdown document with syntax-highlighted fenced code blocks overflowed the default 1 MiB main-thread stack during synchronous `open_window` -> `Window::draw` -> `gpui_base::TextView` -> `syntect`/`fancy_regex`/`regex_automata` lazy grammar compilation (~995 KiB measured across 472 native frames). Additionally, synchronous `ShellCallbacks` and `EditorViewEvent` handlers triggered from inside `CollectivesShellView` / `EditorView` `cx.listener(...)` closures re-entered `CollectivesApp::sync_all_views` -> `entity.update(...)`, panicking with GPUI's entity double-lease guard (`cannot update ... while it is already being updated`).
+
+**Options**
+- A — Increase `opt-level` for all dependencies in dev builds and keep synchronous child-to-parent entity updates. Slower debug builds, brittle against GPUI entity re-entrancy whenever any callback syncs views.
+- B — Reserve an 8 MiB main-thread stack on Windows MSVC (`cargo:rustc-link-arg-bins=/STACK:8388608` in `crates/collectives-gpui/build.rs`, no-op on Linux/macOS), split large `render` methods with `#[inline(never)]` helpers, and defer all child view callbacks (`ShellCallbacks`) and `EditorViewEvent` subscriptions via `Window::defer`.
+
+**Decision** — Use B. Match Linux's 8 MiB default stack size on Windows MSVC binaries, keep GPUI `render` stack frames compact via `#[inline(never)]` helpers, and schedule cross-entity root synchronization from child view callbacks/events through `Window::defer`.
+
+**Reason** — Native Win32 stack walking (`StackWalk64`) proved the overflow was deep non-recursive layout + `syntect`/`fancy_regex` regex compilation in unoptimized debug builds (~1.0 MiB), not infinite recursion; matching Linux's 8 MiB stack eliminates the OS discrepancy without penalizing dev compile times, while `Window::defer` enforces a clean single-lease boundary between child views and `CollectivesApp`.
+
+**Consequences** — Windows MSVC binaries reserve 8 MiB main-thread stack (`SizeOfStackReserve=8388608`); Linux builds are unaffected. All new child-to-coordinator GPUI callbacks that may update sibling or source entities must dispatch through `Window::defer` rather than re-entering `entity.update(...)` synchronously inside a listener.

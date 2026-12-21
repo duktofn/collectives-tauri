@@ -501,15 +501,29 @@ impl AppStore {
             }
         }
 
-        self.collections.load_collections(&self.runtime.services)?;
+        if let Err(error) = self.collections.load_collections(&self.runtime.services) {
+            self.set_notice(
+                "Could not load collections",
+                error.clone(),
+                NoticeSeverity::Error,
+            );
+            self.release_shell_and_schedule_waves();
+            return Err(error);
+        }
 
         let saved_collection_id = self.persisted_ui.last_active_collection_id.clone();
         let saved_entry_id = self.persisted_ui.last_selected_entry_id.clone();
 
-        if let Some(collection_id) = saved_collection_id
-            && self.collections.get_collection(&collection_id).is_some()
-        {
-            self.collections.open_collection(
+        let matched_saved_collection = saved_collection_id
+            .as_deref()
+            .filter(|id| self.collections.get_collection(id).is_some())
+            .map(str::to_string);
+        let restored_saved = matched_saved_collection.is_some();
+        let target_collection_id = matched_saved_collection
+            .or_else(|| pick_fallback_collection_id(&self.collections.collections));
+
+        if let Some(collection_id) = target_collection_id {
+            match self.collections.open_collection(
                 &self.runtime.services,
                 &self.runtime.watch_state,
                 &self.runtime.identity_cache,
@@ -517,17 +531,42 @@ impl AppStore {
                 &collection_id,
                 &self.expanded_nodes,
                 true,
-            )?;
-            self.document
-                .set_recovery_collection_id(Some(&collection_id));
+            ) {
+                Ok(_) => {
+                    self.persisted_ui.last_active_collection_id = Some(collection_id.clone());
+                    if !restored_saved {
+                        self.persisted_ui.last_selected_entry_id = None;
+                    }
+                    self.document
+                        .set_recovery_collection_id(Some(&collection_id));
 
-            if let Some(entry_id) = saved_entry_id {
-                self.startup
-                    .set_stage(StartupStage::OpeningNote, "Opening last note...", 65, true);
-                self.restore_last_selected_entry(&collection_id, &entry_id);
+                    if restored_saved && let Some(entry_id) = saved_entry_id {
+                        self.startup.set_stage(
+                            StartupStage::OpeningNote,
+                            "Opening last note...",
+                            65,
+                            true,
+                        );
+                        self.restore_last_selected_entry(&collection_id, &entry_id);
+                    }
+                }
+                Err(error) => {
+                    self.set_notice(
+                        "Could not open collection",
+                        error.clone(),
+                        NoticeSeverity::Error,
+                    );
+                    self.release_shell_and_schedule_waves();
+                    return Err(error);
+                }
             }
         }
 
+        self.release_shell_and_schedule_waves();
+        Ok(())
+    }
+
+    fn release_shell_and_schedule_waves(&mut self) {
         self.startup.release_shell("Hydrating workspace...");
         self.startup
             .schedule_wave(StartupWave::Wave1EventsAndFonts, WAVE1_DELAY_MS);
@@ -535,7 +574,6 @@ impl AppStore {
             .schedule_wave(StartupWave::Wave2WatchAndIdentity, WAVE2_DELAY_MS);
         self.startup
             .schedule_wave(StartupWave::Wave3ValidationAndRecovery, WAVE3_DELAY_MS);
-        Ok(())
     }
 
     fn restore_last_selected_entry(&mut self, collection_id: &str, entry_id: &str) {
@@ -1213,6 +1251,20 @@ impl AppStore {
     }
 }
 
+fn pick_fallback_collection_id(
+    collections: &[tauri_app_lib::application::domain::Collection],
+) -> Option<String> {
+    collections
+        .iter()
+        .max_by(|a, b| {
+            (!a.entries.is_empty())
+                .cmp(&!b.entries.is_empty())
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .map(|c| c.id.clone())
+}
+
 fn find_ancestor_group_ids(entries: &[Entry], target_id: &str) -> Option<Vec<String>> {
     for entry in entries {
         match entry {
@@ -1524,5 +1576,80 @@ mod tests {
                 .and_then(|s| s.theme.as_deref()),
             Some("light")
         );
+    }
+
+    #[test]
+    fn app_store_startup_falls_back_to_existing_collection_when_last_active_missing_or_null() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(temp.path());
+        let notes_dir = temp.path().join("notes");
+        fs::create_dir_all(&notes_dir).unwrap();
+        let note_path = notes_dir.join("Existing.md");
+        fs::write(&note_path, "# Existing").unwrap();
+
+        let populated_id = {
+            let runtime = BackendRuntime::initialize(paths.clone()).unwrap();
+            let mut store = AppStore::new(runtime);
+            let empty_col = store
+                .collections
+                .create_collection(&store.runtime.services, "EmptyCol")
+                .unwrap();
+            let populated = store
+                .collections
+                .create_collection(&store.runtime.services, "PopulatedCol")
+                .unwrap();
+            store.open_collection(&populated.id).unwrap();
+            store
+                .collections
+                .add_files(
+                    &store.runtime.services,
+                    &store.runtime.watch_state,
+                    &store.runtime.identity_cache,
+                    &[path_to_string(&note_path)],
+                    None,
+                    &store.expanded_nodes,
+                )
+                .unwrap();
+
+            // Simulate upgrading from WebView where ui-state.json has lastActiveCollectionId: null
+            // even though SQLite already contains collections.
+            let mut ui = store.runtime.ui_state_store.load_ui_state();
+            ui.last_active_collection_id = None;
+            ui.last_selected_entry_id = Some("stale-entry".into());
+            store.runtime.ui_state_store.save_ui_state(&ui).unwrap();
+            let _ = empty_col;
+            populated.id
+        };
+
+        // Case 1: lastActiveCollectionId == null -> falls back to non-empty existing collection.
+        let runtime_null = BackendRuntime::initialize(paths.clone()).unwrap();
+        let mut store_null = AppStore::new(runtime_null);
+        store_null.run_startup_critical_path().unwrap();
+        assert!(!store_null.startup.progress.blocking_shell);
+        assert_eq!(
+            store_null.collections.active_collection_id.as_deref(),
+            Some(populated_id.as_str())
+        );
+        assert!(store_null.selected_entry_id.is_none());
+
+        // Case 2: lastActiveCollectionId points to a deleted/missing collection -> falls back too.
+        let mut ui = store_null.runtime.ui_state_store.load_ui_state();
+        ui.last_active_collection_id = Some("deleted-collection-id".into());
+        ui.last_selected_entry_id = Some("deleted-entry-id".into());
+        store_null
+            .runtime
+            .ui_state_store
+            .save_ui_state(&ui)
+            .unwrap();
+
+        let runtime_missing = BackendRuntime::initialize(paths).unwrap();
+        let mut store_missing = AppStore::new(runtime_missing);
+        store_missing.run_startup_critical_path().unwrap();
+        assert!(!store_missing.startup.progress.blocking_shell);
+        assert_eq!(
+            store_missing.collections.active_collection_id.as_deref(),
+            Some(populated_id.as_str())
+        );
+        assert!(store_missing.selected_entry_id.is_none());
     }
 }

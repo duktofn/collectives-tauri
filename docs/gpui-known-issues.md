@@ -2,11 +2,24 @@
 
 **Recorded:** 2026-12-21
 **Branch:** `GPUI`
-**Status:** Open — handed off to conversation `5840c3f9-c8ac-4cf9-a488-195576650493` (*Phân Công Task Subagent Neon Và Helium*) via `TASK-152`..`TASK-155` in `task.md`.
+**Status:** Issue 1 RESOLVED in `TASK-152` (2026-12-21). Remaining stabilization/verification items tracked in `TASK-153`..`TASK-155`.
 
 ---
 
-## Issue 1 — Hiển thị khung skeleton, không bấm được và tự thoát do Stack Overflow (`TASK-152`)
+## Issue 1 — Hiển thị khung skeleton, không bấm được và tự thoát do Stack Overflow (`TASK-152` — RESOLVED 2026-12-21)
+
+### Kết luận điều tra & Khắc phục (2026-12-21)
+- **Nguyên nhân gốc rễ Stack Overflow (`0xC00000FD`)**: Đã thu stack trace native 472 frame bằng Win32 Debug API + `dbghelp.dll` (`StackWalk64`) khi mở `orbital-mission-showcase.md` trong collection thật `heheh`. Không phải đệ quy vô hạn; tổng stack đạt **1,019,088 B (~995.2 KiB)** vượt quá giới hạn mặc định 1 MiB của Windows MSVC trong lần `open_window` -> `Window::draw` đồng bộ đầu tiên (`gpui` layout 398 KiB + `gpui_base` Markdown AST 140 KiB + `syntect` lazy grammar compile qua `fancy_regex` 288 KiB và `regex_automata` 137 KiB).
+  - **Đã sửa**: Thêm `crates/collectives-gpui/build.rs` cấu hình `/STACK:8388608` (8 MiB, tương đương Linux) riêng cho `windows + msvc` (`DEC-027`), đồng thời tách các hàm `render` lớn bằng `#[inline(never)]` (`app_shell.rs`, `editor/view.rs`, `app.rs`) và cache `synced_wikilink_statuses`.
+- **Nguyên nhân skeleton / không mở collection sẵn có**: `AppStore::run_startup_critical_path` bỏ qua việc mở collection khi `lastActiveCollectionId` là `None`, và thoát sớm trước `release_shell_and_schedule_waves()` nếu có lỗi load/open.
+  - **Đã sửa**: Thêm `pick_fallback_collection_id` tự chọn collection hiện có (ưu tiên có entry, mới cập nhật nhất) và luôn nhả `blocking_shell` kể cả khi load lỗi.
+- **Nguyên nhân crash khi click tương tác**: `ShellCallbacks` và `EditorViewEvent` gọi `sync_all_views` -> `entity.update(...)` đồng bộ ngay trong `cx.listener(...)` gây panic double-lease của GPUI; đồng thời `app-window-frame` `on_mouse_down` nuốt click vào `CollectionPicker`.
+  - **Đã sửa**: Defer toàn bộ 36 `ShellCallbacks` và `EditorViewEvent` qua `Window::defer` (`DEC-027`); chặn propagation trên `sidebar-collection-trigger` và `sidebar-collection-dropdown`.
+- **Lỗi phụ phát hiện khi tái hiện trên `orbital-mission-showcase.md`**: Regex code fence (`FENCE_OPEN_RE`/`FENCE_CLOSE_RE`) thiếu `\r?$` khiến file CRLF Windows không đóng code block đầu tiên và nuốt cả 5 chart YAML phía sau. Đã sửa trong `editor/markdown.rs` và `editor/commands.rs`.
+- **Lưu ý khi copy `%APPDATA%` ra thư mục tạm để test**: Cần xóa cả `.collections\.collectives-transactions` và `.collections\.collectives-metadata` trong **bản copy tạm** (tuyệt đối không chạm `%APPDATA%` thật) vì cả hai nhúng đường dẫn tuyệt đối.
+- **Kiểm chứng**: Windows `rustc 1.99.0` MSVC — `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace` (271/271 pass), PE `SizeOfStackReserve=8388608`, và 4 kịch bản live smoke-test (empty `%APPDATA%`, bản sao `%APPDATA%` thật với `lastActiveCollectionId: null` + click Win32, `orbital-mission-showcase.md`, `orbital-mission-dashboard.html`) đều chạy ổn định không crash.
+
+---
 
 ### 1. Triệu chứng người dùng gặp
 - Khi mở `cargo run -p collectives-gpui` (`target\debug\collectives-gpui.exe`) trên máy người dùng (với dữ liệu `%APPDATA%\com.collection.note` thật):

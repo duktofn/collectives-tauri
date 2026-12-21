@@ -25,15 +25,15 @@ use std::sync::{Arc, LazyLock};
 static ATX_HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(#{1,6})(?:[ \t]+(.*)|[ \t]*)$").unwrap());
 static FENCE_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$").unwrap());
 static FENCE_CLOSE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})[ \t]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})[ \t]*\r?$").unwrap());
 static EMPTY_FORMATTING_HR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\*(?:[\t ]*\*){3,}|_(?:[\t ]*_){3,})[\t ]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:\*(?:[\t ]*\*){3,}|_(?:[\t ]*_){3,})[\t ]*\r?$").unwrap());
 static DRAFT_CLOSER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\t ]+(\*\*\*|\*\*|___|__|~~|\*|_)").unwrap());
 static HR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ {0,3}(?:([-*_])[ \t]*){3,}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^ {0,3}(?:([-*_])[ \t]*){3,}\r?$").unwrap());
 
 /// High-level segmented Markdown block used by `EditorMode::EditRender` (real-time live render).
 #[derive(Debug, Clone, PartialEq, Eq)]

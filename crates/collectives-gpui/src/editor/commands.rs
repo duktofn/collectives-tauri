@@ -49,9 +49,9 @@ static BLOCKQUOTE_PREFIX_RE: LazyLock<Regex> =
 static HEADING_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#{1,6}(?:[ \t]+|$)").unwrap());
 static FENCE_OPEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([ \t]{0,3})(`{3,}|~{3,})([^\r\n]*)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([ \t]{0,3})(`{3,}|~{3,})([^\r\n]*)\r?$").unwrap());
 static FENCE_CLOSE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*\r?$").unwrap());
 
 /// Return `(line_start, line_end)` byte bounds (excluding `\n`) for the line containing `pos`.
 pub fn line_bounds_at(text: &str, pos: usize) -> (usize, usize) {

@@ -926,6 +926,7 @@ pub struct CollectivesApp {
     pending_chart_edit: Option<PendingChartEdit>,
     synced_session_key: String,
     synced_content: String,
+    synced_wikilink_statuses: Option<HashMap<String, WikiLinkStatus>>,
     _editor_sub: Subscription,
     _background_tasks: Vec<Task<()>>,
 }
@@ -954,18 +955,30 @@ impl CollectivesApp {
         // Run critical startup path (settings + collections + last active collection + last note).
         {
             let mut ctrl = controller.borrow_mut();
-            let _ = ctrl.run_startup_critical_path();
+            if let Err(err) = ctrl.run_startup_critical_path()
+                && ctrl.store.notice.is_none()
+            {
+                ctrl.store
+                    .set_notice("Startup issue", err, NoticeSeverity::Error);
+            }
             apply_theme_to_gpui(&ctrl.theme_tokens, cx);
         }
 
         let shell = cx.new(|cx| CollectivesShellView::new_with_cx(runtime.clone(), cx));
         let editor = cx.new(|cx| EditorView::new(window, cx));
 
+        let app_weak_ed = cx.entity().downgrade();
         let editor_sub = cx.subscribe_in(
             &editor,
             window,
-            |this, _editor, event: &EditorViewEvent, window, cx| {
-                this.handle_editor_event(event.clone(), window, cx);
+            move |_this, _editor, event: &EditorViewEvent, window, cx| {
+                let event = event.clone();
+                let weak = app_weak_ed.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.handle_editor_event(event, window, cx);
+                    });
+                });
             },
         );
 
@@ -979,6 +992,7 @@ impl CollectivesApp {
             pending_chart_edit: None,
             synced_session_key: String::new(),
             synced_content: String::new(),
+            synced_wikilink_statuses: None,
             _editor_sub: editor_sub,
             _background_tasks: Vec::new(),
         };
@@ -1143,253 +1157,323 @@ impl CollectivesApp {
         let app_weak = cx.entity().downgrade();
         let make = || app_weak.clone();
 
+        // All shell action callbacks can fire while `CollectivesShellView` is leased
+        // (via `v.update(...)` or `cx.listener(...)`). Deferring through `win.defer`
+        // runs `CollectivesApp` immediately after the shell lease releases, preventing
+        // GPUI double-lease panics when `sync_shell_from_store` updates `self.shell`.
         let callbacks = ShellCallbacks {
             on_new_note: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_new_note_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_new_note_modal(win, cx));
+                    });
                 }))
             },
             on_quick_open: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_quick_open_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_quick_open_modal(win, cx));
+                    });
                 }))
             },
             on_content_search: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_content_search_modal(None, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_content_search_modal(None, win, cx);
+                        });
                     });
                 }))
             },
             on_open_settings: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_settings_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_settings_modal(win, cx));
+                    });
                 }))
             },
             on_open_quick_notes: {
                 let w = make();
-                Some(Rc::new(move |_win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_quick_notes_companion(cx));
+                Some(Rc::new(move |win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_quick_notes_companion(cx));
+                    });
                 }))
             },
             on_new_collection: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_new_collection_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_new_collection_modal(win, cx));
+                    });
                 }))
             },
             on_import_folder: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.start_import_folder_flow(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.start_import_folder_flow(win, cx));
+                    });
                 }))
             },
             on_import_zip: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.start_import_zip_flow(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.start_import_zip_flow(win, cx));
+                    });
                 }))
             },
             on_export_zip: {
                 let w = make();
                 Some(Rc::new(move |collection_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.start_export_zip_flow(&collection_id, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.start_export_zip_flow(&collection_id, win, cx);
+                        });
                     });
                 }))
             },
             on_delete_collection: {
                 let w = make();
                 Some(Rc::new(move |collection_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_delete_collection_modal(collection_id, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_delete_collection_modal(collection_id, win, cx);
+                        });
                     });
                 }))
             },
             on_rename_collection: {
                 let w = make();
                 Some(Rc::new(move |collection_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_rename_collection_modal(collection_id, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_rename_collection_modal(collection_id, win, cx);
+                        });
                     });
                 }))
             },
             on_relink_collection: {
                 let w = make();
                 Some(Rc::new(move |collection_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.relink_missing_collection(&collection_id, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.relink_missing_collection(&collection_id, win, cx);
+                        });
                     });
                 }))
             },
             on_switch_collection: {
                 let w = make();
                 Some(Rc::new(move |collection_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let res = this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .open_collection(&collection_id);
-                        match res {
-                            Ok(true) => this.sync_all_views(win, cx),
-                            Ok(false) => {
-                                this.controller.borrow_mut().store.set_notice(
-                                    "Unsaved changes",
-                                    "Resolve or save the open note before switching collections.",
-                                    NoticeSeverity::Warning,
-                                );
-                                this.sync_shell_from_store(cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let res = this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .open_collection(&collection_id);
+                            match res {
+                                Ok(true) => this.sync_all_views(win, cx),
+                                Ok(false) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Unsaved changes",
+                                        "Resolve or save the open note before switching collections.",
+                                        NoticeSeverity::Warning,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
+                                Err(err) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Could not open collection",
+                                        err,
+                                        NoticeSeverity::Error,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
                             }
-                            Err(err) => {
-                                this.controller.borrow_mut().store.set_notice(
-                                    "Could not open collection",
-                                    err,
-                                    NoticeSeverity::Error,
-                                );
-                                this.sync_shell_from_store(cx);
-                            }
-                        }
+                        });
                     });
                 }))
             },
             on_open_file_path: {
                 let w = make();
                 Some(Rc::new(move |entry_id, _path, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let res = this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .select_entry(Some(entry_id));
-                        match res {
-                            Ok(true) => this.sync_all_views(win, cx),
-                            Ok(false) => this.sync_shell_from_store(cx),
-                            Err(err) => {
-                                this.controller.borrow_mut().store.set_notice(
-                                    "Could not open file",
-                                    err,
-                                    NoticeSeverity::Error,
-                                );
-                                this.sync_shell_from_store(cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let res = this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .select_entry(Some(entry_id));
+                            match res {
+                                Ok(true) => this.sync_all_views(win, cx),
+                                Ok(false) => this.sync_shell_from_store(cx),
+                                Err(err) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Could not open file",
+                                        err,
+                                        NoticeSeverity::Error,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
                             }
-                        }
+                        });
                     });
                 }))
             },
             on_close_tab: {
                 let w = make();
                 Some(Rc::new(move |tab: TabItem, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let res = this.controller.borrow_mut().store.close_tab(&tab.path);
-                        match res {
-                            Ok(_) => this.sync_all_views(win, cx),
-                            Err(err) => {
-                                this.controller.borrow_mut().store.set_notice(
-                                    "Could not close tab",
-                                    err,
-                                    NoticeSeverity::Error,
-                                );
-                                this.sync_shell_from_store(cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let res = this.controller.borrow_mut().store.close_tab(&tab.path);
+                            match res {
+                                Ok(_) => this.sync_all_views(win, cx),
+                                Err(err) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Could not close tab",
+                                        err,
+                                        NoticeSeverity::Error,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
                             }
-                        }
+                        });
                     });
                 }))
             },
             on_navigate_back: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .navigate_history(HistoryDirection::Back)
-                            .unwrap_or(false)
-                        {
-                            this.sync_all_views(win, cx);
-                        }
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .navigate_history(HistoryDirection::Back)
+                                .unwrap_or(false)
+                            {
+                                this.sync_all_views(win, cx);
+                            }
+                        });
                     });
                 }))
             },
             on_navigate_forward: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .navigate_history(HistoryDirection::Forward)
-                            .unwrap_or(false)
-                        {
-                            this.sync_all_views(win, cx);
-                        }
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .navigate_history(HistoryDirection::Forward)
+                                .unwrap_or(false)
+                            {
+                                this.sync_all_views(win, cx);
+                            }
+                        });
                     });
                 }))
             },
             on_save_document: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if let Err(err) = this.controller.borrow_mut().save_active_document() {
-                            this.controller.borrow_mut().store.set_notice(
-                                "Save failed",
-                                err,
-                                NoticeSeverity::Error,
-                            );
-                        }
-                        this.sync_all_views(win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if let Err(err) = this.controller.borrow_mut().save_active_document() {
+                                this.controller.borrow_mut().store.set_notice(
+                                    "Save failed",
+                                    err,
+                                    NoticeSeverity::Error,
+                                );
+                            }
+                            this.sync_all_views(win, cx);
+                        });
                     });
                 }))
             },
             on_request_close_window: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let can_close = w
-                        .update(cx, |this, cx| this.handle_window_should_close(win, cx))
-                        .unwrap_or(true);
-                    if can_close {
-                        win.remove_window();
-                    }
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let can_close = w
+                            .update(cx, |this, cx| this.handle_window_should_close(win, cx))
+                            .unwrap_or(true);
+                        if can_close {
+                            win.remove_window();
+                        }
+                    });
                 }))
             },
             on_refresh_render: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.editor.update(cx, |ed, cx| ed.refresh_render(cx));
-                        let _ = this.controller.borrow_mut().store.poll_backend_events();
-                        this.sync_all_views(win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.editor.update(cx, |ed, cx| ed.refresh_render(cx));
+                            let _ = this.controller.borrow_mut().store.poll_backend_events();
+                            this.sync_all_views(win, cx);
+                        });
                     });
                 }))
             },
             on_format_document: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let res = this.editor.update(cx, |ed, cx| ed.format_document(win, cx));
-                        if let Err(err) = res {
-                            this.controller.borrow_mut().store.set_notice(
-                                "Format failed",
-                                err,
-                                NoticeSeverity::Error,
-                            );
-                            this.sync_shell_from_store(cx);
-                        }
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let res = this.editor.update(cx, |ed, cx| ed.format_document(win, cx));
+                            if let Err(err) = res {
+                                this.controller.borrow_mut().store.set_notice(
+                                    "Format failed",
+                                    err,
+                                    NoticeSeverity::Error,
+                                );
+                                this.sync_shell_from_store(cx);
+                            }
+                        });
                     });
                 }))
             },
             on_jump_heading: {
                 let w = make();
                 Some(Rc::new(move |heading: OutlineHeading, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.editor.update(cx, |ed, cx| {
-                            ed.navigate_to_position(heading.line, 0, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.editor.update(cx, |ed, cx| {
+                                ed.navigate_to_position(heading.line, 0, win, cx);
+                            });
                         });
                     });
                 }))
@@ -1397,127 +1481,169 @@ impl CollectivesApp {
             on_open_backlink: {
                 let w = make();
                 Some(Rc::new(move |item: BacklinkItem, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        if this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .select_entry(Some(item.entry_id))
-                            .unwrap_or(false)
-                        {
-                            this.sync_all_views(win, cx);
-                            this.editor.update(cx, |ed, cx| {
-                                ed.navigate_to_position(item.line, 0, win, cx);
-                            });
-                        }
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            if this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .select_entry(Some(item.entry_id))
+                                .unwrap_or(false)
+                            {
+                                this.sync_all_views(win, cx);
+                                this.editor.update(cx, |ed, cx| {
+                                    ed.navigate_to_position(item.line, 0, win, cx);
+                                });
+                            }
+                        });
                     });
                 }))
             },
             on_review_recovery: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_recovery_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.open_recovery_modal(win, cx));
+                    });
                 }))
             },
             on_review_move_prompt: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.open_move_relink_prompt_modal(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ =
+                            w.update(cx, |this, cx| this.open_move_relink_prompt_modal(win, cx));
+                    });
                 }))
             },
             on_add_files: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.handle_add_files_via_rfd(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.handle_add_files_via_rfd(win, cx));
+                    });
                 }))
             },
             on_add_folder: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| this.handle_add_folder_via_rfd(win, cx));
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| this.handle_add_folder_via_rfd(win, cx));
+                    });
                 }))
             },
             on_move_entry: {
                 let w = make();
                 Some(Rc::new(move |entry_id, label, is_group, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_move_entry_modal(entry_id, label, is_group, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_move_entry_modal(entry_id, label, is_group, win, cx);
+                        });
                     });
                 }))
             },
             on_remove_entry: {
                 let w = make();
                 Some(Rc::new(move |entry_id, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_remove_entry_modal(entry_id, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_remove_entry_modal(entry_id, win, cx);
+                        });
                     });
                 }))
             },
             on_delete_group: {
                 let w = make();
                 Some(Rc::new(move |group_id, group_name, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.open_delete_group_modal(group_id, group_name, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_delete_group_modal(group_id, group_name, win, cx);
+                        });
                     });
                 }))
             },
             on_relink_entry: {
                 let w = make();
                 Some(Rc::new(move |entry_id, is_dir, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.handle_relink_entry_via_rfd(&entry_id, is_dir, win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.handle_relink_entry_via_rfd(&entry_id, is_dir, win, cx);
+                        });
                     });
                 }))
             },
             on_toggle_folder_ref: {
                 let w = make();
                 Some(Rc::new(move |entry_id, _path, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.controller.borrow_mut().store.toggle_expand(&entry_id);
-                        this.sync_shell_from_store(cx);
-                        let _ = win;
+                    let w = w.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.controller.borrow_mut().store.toggle_expand(&entry_id);
+                            this.sync_shell_from_store(cx);
+                        });
                     });
                 }))
             },
             on_retry_folder_ref_child: {
                 let w = make();
                 Some(Rc::new(move |_fr_id, child_path, win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let _ = this
-                            .controller
-                            .borrow_mut()
-                            .store
-                            .select_entry(Some(child_path));
-                        this.sync_all_views(win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let _ = this
+                                .controller
+                                .borrow_mut()
+                                .store
+                                .select_entry(Some(child_path));
+                            this.sync_all_views(win, cx);
+                        });
                     });
                 }))
             },
             on_collections_mutated: {
                 let w = make();
                 Some(Rc::new(move |win, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        let mut ctrl = this.controller.borrow_mut();
-                        let services = ctrl.store.runtime.services.clone();
-                        let _ = ctrl.store.collections.load_collections(&services);
-                        ctrl.store.navigation.invalidate_link_cache();
-                        drop(ctrl);
-                        this.sync_all_views(win, cx);
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let mut ctrl = this.controller.borrow_mut();
+                            let services = ctrl.store.runtime.services.clone();
+                            let _ = ctrl.store.collections.load_collections(&services);
+                            ctrl.store.navigation.invalidate_link_cache();
+                            drop(ctrl);
+                            this.sync_all_views(win, cx);
+                        });
                     });
                 }))
             },
             on_toggle_sidebar: {
                 let w = make();
-                Some(Rc::new(move |open, _win, cx| {
-                    let _ = w.update(cx, |this, _cx| {
-                        this.controller.borrow_mut().store.is_sidebar_open = open;
+                Some(Rc::new(move |open, win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let _ = w.update(cx, |this, _cx| {
+                            this.controller.borrow_mut().store.is_sidebar_open = open;
+                        });
                     });
                 }))
             },
             on_dismiss_notice: {
                 let w = make();
-                Some(Rc::new(move |_win, cx| {
-                    let _ = w.update(cx, |this, _cx| {
-                        this.controller.borrow_mut().store.clear_notice();
+                Some(Rc::new(move |win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let _ = w.update(cx, |this, _cx| {
+                            this.controller.borrow_mut().store.clear_notice();
+                        });
                     });
                 }))
             },
@@ -1543,6 +1669,10 @@ impl CollectivesApp {
         let is_saving = ctrl.store.document.is_saving;
         let show_conflict_banner = conflict_kind.is_some() || doc_error.is_some();
         drop(ctrl);
+
+        if save_notice.is_none() && !show_conflict_banner {
+            return self.editor.clone().into_any_element();
+        }
 
         let mut container = div().size_full().flex().flex_col().min_h_0();
 
@@ -1712,20 +1842,28 @@ impl CollectivesApp {
         };
 
         let needs_reopen = self.synced_session_key != session_key || self.synced_content != content;
+        let wikilinks_changed = self.synced_wikilink_statuses.as_ref() != Some(&link_map);
         self.synced_session_key = session_key.clone();
         self.synced_content = content.clone();
-
-        let resolver: Arc<dyn Fn(&str) -> WikiLinkStatus + Send + Sync> = Arc::new(move |name| {
-            link_map
-                .get(&name.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(WikiLinkStatus::Missing)
-        });
+        let next_resolver = if wikilinks_changed {
+            self.synced_wikilink_statuses = Some(link_map.clone());
+            Some(Arc::new(move |name: &str| {
+                link_map
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(WikiLinkStatus::Missing)
+            })
+                as Arc<dyn Fn(&str) -> WikiLinkStatus + Send + Sync>)
+        } else {
+            None
+        };
 
         self.editor.update(cx, |ed, cx| {
             ed.set_theme_tokens(tokens, cx);
             ed.set_custom_templates(templates, cx);
-            ed.set_wikilink_status_resolver(resolver, cx);
+            if let Some(resolver) = next_resolver {
+                ed.set_wikilink_status_resolver(resolver, cx);
+            }
             if needs_reopen {
                 ed.open_document(session_key, path, file_kind, content, read_only, window, cx);
                 if ed.mode() != mode {
