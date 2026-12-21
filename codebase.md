@@ -1,46 +1,31 @@
 # Codebase Context
-Last Updated: 2026-12-20
-Last Reviewed Commit: 893b2c8
+Last Updated: 2026-12-21
+Last Reviewed Commit: 2509cf5
 
-The editor and settings sections describe the current SolidJS/CodeMirror frontend alongside the in-progress Rust GPUI rewrite on branch `GPUI` (`docs/gpui-frontend-spec.md`, `crates/collectives-gpui`). Source code takes precedence.
+The repository on branch `GPUI` implements the native Rust GPUI desktop frontend (`crates/collectives-gpui`) over a Tauri-decoupled cross-platform Rust backend (`src-tauri`, supporting both Windows and Linux). Source code takes precedence.
 
 # Project Overview
-Collectives is a local-first Markdown/text knowledge-management desktop app. Collections contain file entries, lazy external folder references, and virtual groups. On branch `GPUI`, the Rust backend (`tauri_app_lib` in `src-tauri/`) is decoupled from Tauri/WebView dependencies via cross-platform `AppPaths` (Windows `%APPDATA%\com.collection.note`, Linux `$XDG_DATA_HOME/com.collection.note` or `~/.local/share/com.collection.note`) and a pure-Rust `EventSink` (`ChannelEventSink`), and `crates/collectives-gpui/` implements the native GPU-accelerated GPUI desktop frontend for Windows and Linux (`DEC-026`). The legacy SolidJS frontend remains in `src/` as behavioral reference alongside `docs/gpui-frontend-spec.md`.
+Collectives is a local-first Markdown/text knowledge-management desktop app. Collections contain file entries, lazy external folder references, and virtual groups. On branch `GPUI`, `tauri_app_lib` (`src-tauri/`) is decoupled from Tauri/WebView dependencies via cross-platform `AppPaths` (Windows `%APPDATA%\com.collection.note`, Linux `$XDG_DATA_HOME/com.collection.note` or `~/.local/share/com.collection.note`) and a pure-Rust `EventSink` (`ChannelEventSink`), and `crates/collectives-gpui/` implements the native GPU-accelerated GPUI desktop frontend for Windows and Linux (`DEC-026`). Wave 2 (`TASK-146`..`TASK-149`) implemented all 7 GPUI domain subsystems (`state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, `quick_notes`) with 102 passing unit tests, and `TASK-151` Step 1 purged 374 superseded WebView/Playwright/Vite files (`2509cf5`). End-to-end root window wiring (`TASK-150`) and final `src/assets/` relocation (`TASK-151` Step 2) remain next.
 
 # Tech Stack
-- App version: 0.4.0 (`Cargo.toml`, `package.json`).
+- App version: 0.4.0 (`Cargo.toml`).
 - Rust workspace (`Cargo.toml`, `rust-toolchain.toml` pinned to `1.99.0`):
   - `crates/collectives-gpui`: `gpui-kit` 0.10.0 (`gpui-pre` 0.3.12, `gpui-component` 0.10.0, `gpui-base` 0.10.0, `syntect`, Wayland + X11 on Linux, DirectX 11 + DirectWrite on Windows), `rfd` 0.15, `open` 5, `pulldown-cmark` 0.12, `serde_yaml` 0.9.
   - `src-tauri` (`tauri_app_lib`): pure-Rust default build (`rusqlite` bundled SQLite WAL, `notify`, `blake3`, `zip`, `file-id`, `serde`, `tokio`, `uuid`); Tauri v2 (`tauri`, `tauri-plugin-*`, `tauri-build`) is gated behind optional feature `tauri-runtime`.
-- Legacy reference WebView stack (`src/`): SolidJS ^1.9.3, TypeScript ~5.6.2, CodeMirror 6, Chart.js ^4.5.1, highlight.js ^11.11.1, Vitest ^4.1.9, Playwright 1.62.1.
 
 # Project Structure
-- `src/App.tsx`: application composition, modal/rendering state and workflow wiring. `workflows/AppLifecycleWorkflow.ts` and `workflows/startupScheduler.ts` own Obsidian-style progressive startup (capped at 1000 ms), global/close subscriptions and the lease/save close barrier; `lib/startupThemeCache.ts` caches theme variables in localStorage for instant first-paint hydration in `src/index.tsx` and `index.html`; `workflows/NavigationWorkflow.ts` owns the selection queue and search/history navigation.
-- `src/components/`: shell (`WindowFrame` hosts `[Left Sidebar, Refresh]`, editor-aligned scrollable equal-fixed-width open-file tabs (`--tab-width`, configurable 100–280 px in Settings → Behavior) via `EditorToolbar.tsx` + `features/editor/editorTabs.ts`, and `[Format?, Quick Notes, Outline, Settings]` before window controls; `AppShell` coordinates hover-reveal sidebar retraction across both editor and HTML iframe previews), streamlined sidebar (single-row New note/Quick Open/Search top bar, sticky Files add/group bar, and upward-opening `CollectionPicker` in the footer) and file tree, common dialogs/menus, unobstructed editor canvas (`EditorSurface.tsx` + `lib/editorRefresh.ts`), and theme settings UI.
-- `src/stores/`: Solid store singletons (`collections`, `editor`, `ui`).
-- `src/features/`: application APIs and infrastructure IPC adapters for archive, collections, editor, filesystem, links, and settings.
-- `src/workflows/`: composition boundaries and operation leases for archive/settings/navigation flows.
-- `src/platform/`: Tauri dialog, window-lifecycle, and asset gateways.
-- `src/shared/ipc/`: typed IPC client, errors, generated command/event types.
-- `src/lib/cm-extensions/`: CodeMirror Markdown rendering, source presentation, input rules, tables/charts, links, selection, layout, and history integration.
-- `src/lib/wikilink/`: parsing, resolution, and document/fragment navigation.
-- `src/lib/themeEngine.ts`, `src/styles/`: theme variables, custom fonts, tokens, and application styles.
-- `src/visual-fixtures/`, `e2e/`: editor/shell browser fixtures and regression specs.
 - `docs/gpui-frontend-spec.md`, `docs/gpui-spec/01..04.md`: exhaustive 4-part behavioral specification of the frontend, IPC surface, and Windows/Linux GPUI rewrite blueprint (`TASK-144`).
-- `Cargo.toml`, `crates/collectives-gpui/`: native GPUI desktop frontend crate (`assets.rs` embedding `logo.svg`/`seti.woff`/`vscode-seti.json`, `platform.rs` atomic `UiStateStore` + `rfd` + `open`, `actions.rs`, `types.rs`, and `state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, `quick_notes` modules; `TASK-145`).
+- `Cargo.toml`, `crates/collectives-gpui/src/`:
+  - `main.rs`, `lib.rs`, `assets.rs` (`CollectivesAssets` embedding `logo.svg`, `seti.woff`, `vscode-seti.json` + Lucide icons), `platform.rs` (atomic `UiStateStore` + `rfd` + `open`), `actions.rs`, `types.rs` (`TASK-145`).
+  - `state/`: `AppStore`, `<1000ms` `StartupScheduler`, `OperationLeaseRegistry`, `CollectionsState` (SQLite v2 delta/watcher reconciliation, `FolderRefReadiness`, ZIP archive flows), `DocumentSession` (BLAKE3 `WritePrecondition`, serialized save queue, conflict/recovery), `NavigationState` (`EditorTabsState`, 50-entry history, WikiLink cache, Outline/Backlinks), `QuickNotesWorkspace` (200ms WAL/CAS + 32-entry `RecoveryJournal`) (`TASK-146`).
+  - `editor/`: `EditorView` built on `gpui-component` (`TextView::markdown`, `TextView::html`, `BarChart`/`LineChart`/`AreaChart`/`PieChart`, `Table` + `Input`, `Editor`/`EditorState`), real-time `EditRender` Write mode (live block rendering + active block inline `DEC-001` syntax reveal & `DEC-002` whitespace draft projection), `syntect` + 15 custom stream grammars across 94 extensions, typing QoL shortcuts, slash/custom-template menu, WikiLink routing/previews (`TASK-147`).
+  - `shell/` & `sidebar/`: `WindowFrame` (custom 40px topbar, fixed-width scrollable tabs `100–280px`), `AppShell` (`14px` hover-reveal left sidebar `65ms`/`200ms`, `260px` Outline/Backlinks island), `workspace_home`, `icons` (`vscode-seti.json` 12px resolver + 33 Lucide `UiIcon`s), `SidebarView` (`180–480px`), virtualized `uniform_list` `FileTree` (10k entries, single-child `FolderRef` selection), upward `CollectionPicker` (`TASK-148`).
+  - `theme/`, `dialogs/`, `quick_notes/`: `ThemeEngine` (21 built-in themes + WCAG 4.5:1 contrast + `apply_theme_to_gpui` + custom JSON/fonts), `SettingsView` & revision-CAS `TemplateManagerView`, `ModalLayerView` + `Announcer` + all 8 dialogs (`QuickOpenDialog`, `ContentSearchDialog`, `NoteLinkCandidatesDialog`, `RecoveryDialog`, `ZipConflictDialog`, `MoveEntryDialog`, `MoveRelinkPromptDialog`, `ChartEditorDialog`), and singleton `QuickNotesCompanionView` (`TASK-149`).
+- `src/assets/`: temporary home of `logo.svg`, `seti.woff`, and `vscode-seti.json` included at compile time by `crates/collectives-gpui/src/assets.rs` (scheduled for relocation into `crates/collectives-gpui/assets/` alongside removal of the few remaining root WebView shell files in `TASK-150`/`TASK-151` Step 2).
 - `src-tauri/src/platform_paths.rs`, `src-tauri/src/event_sink.rs`: cross-platform `AppPaths` and pure-Rust `BackendEvent` / `EventSink` (`ChannelEventSink`, plus optional `TauriEventSink` under `tauri-runtime`).
 - `src-tauri/src/application/`: application services and domain re-exports (`AppServices::from_paths` for native GPUI; `from_app` under `tauri-runtime`).
 - `src-tauri/src/ipc/`: thin Tauri commands, DTO conversions, generated handler registration (compiled under `#[cfg(feature = "tauri-runtime")]`).
-- `src-tauri/src/repositories/`: repository ports, adapters, safe document persistence.
-- `src-tauri/src/metadata/`: SQLite schema, migration, revisioned repository, legacy conversion.
-- `src-tauri/src/collection/`: collection model, JSON compatibility persistence, archives/import journals.
-- `src-tauri/src/fs_layer/`: filesystem watching and file-identity tracking.
-- `src-tauri/src/settings.rs`, `font_manager.rs`, `theme_io.rs`: persisted appearance/font settings.
-- `contracts/`, `scripts/`: IPC/file-capability manifests, generators, quality checks, release builder.
-- `.githooks/pre-push`, `scripts/git/`: versioned typecheck/lint guard, local installer and real Git push fixture checks (`npm run test:hooks`). `prepare` configures local hooks after dependency installation.
-- `docs/rebuild/`: prior implementation/evidence reports; inspect source before treating reports as current behavior.
-
-`shared/fileTypePresentation.ts` maps file extensions to labels and the bundled VS Code Seti theme definitions and font. `components/common/FileTypeIcon.tsx` renders VS Code Seti glyphs with upstream dark/light associations at 12 px consistently in tree files, FolderRef file children, Quick Open, the overview and editor header; it preserves existing filenames, opening policy, folder icons and broken-reference warnings.
+- `src-tauri/src/repositories/`, `metadata/`, `collection/`, `fs_layer/`, `settings.rs`, `font_manager.rs`, `theme_io.rs`: SQLite WAL repositories, conditional BLAKE3 document persistence, archive transactions, filesystem watcher, and appearance/font persistence.
 
 # Architecture
 Frontend dependency direction:

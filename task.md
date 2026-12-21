@@ -167,190 +167,104 @@
 | TASK-143 | [Equal configurable tab width in Settings and expanded programming language syntax highlighting](tasks/archive/TASK-143.md) | Done | 2026-12-20 |
 | TASK-144 | [Exhaustive frontend specification for GPUI rewrite](tasks/archive/TASK-144.md) | Done | 2026-12-20 |
 | TASK-145 | [Decouple backend from Tauri for Windows and Linux and scaffold collectives-gpui workspace](tasks/archive/TASK-145.md) | Done | 2026-12-20 |
-| TASK-146 | Implement GPUI core state, workflows, DocumentSession, Watcher v2, and QuickNotes session | On-Going | 2026-12-21 |
-| TASK-147 | Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine | On-Going | 2026-12-21 |
-| TASK-148 | Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons | On-Going | 2026-12-21 |
-| TASK-149 | Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window | On-Going | 2026-12-21 |
-| TASK-150 | Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests | Not Started | 2026-12-21 |
+| TASK-146 | [Implement GPUI core state, workflows, DocumentSession, Watcher v2, and QuickNotes session](tasks/archive/TASK-146.md) | Done | 2026-12-21 |
+| TASK-147 | [Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine](tasks/archive/TASK-147.md) | Done | 2026-12-21 |
+| TASK-148 | [Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons](tasks/archive/TASK-148.md) | Done | 2026-12-21 |
+| TASK-149 | [Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window](tasks/archive/TASK-149.md) | Done | 2026-12-21 |
+| TASK-150 | Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests | Paused | 2026-12-21 |
+| TASK-151 | Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks | Paused | 2026-12-21 |
 
 ## Active
 
-## TASK-146 — Implement GPUI core state, workflows, DocumentSession, Watcher v2, and QuickNotes session
-
-**State:** On-Going
-**Current Step:** Step 1 — Build full `crates/collectives-gpui/src/state/` controllers over `BackendRuntime` and `UiStateStore`
-
-### Description
-Implement the complete in-process GPUI application state and workflow layer in `crates/collectives-gpui/src/state/` per `docs/gpui-spec/01-state-workflows-ipc.md`: `<1000ms` progressive startup waves, `OperationLeaseRegistry` safe-close barrier, `CollectionsState` (SQLite v2 revisioned mutations, cursor/epoch feed reconciliation, `FolderRef` `[0,25,75,175]ms` readiness retry, `FileIdentityCache` move detection, archive ZIP workflows), `DocumentSessionState` (BLAKE3 `WritePrecondition`, serialized autosave queue, receipt warnings/`saveNotice`, own-write vs external conflict & recovery drafts), `NavigationState` (serialized selection queue, 50-entry history, per-collection tabs, WikiLink resolution), and `QuickNotesWorkspace` (200ms CAS debounce + 32-entry `RecoveryJournal` replay).
-
-### Scope
-- `crates/collectives-gpui/src/state/`
-
-### Related
-- `docs/gpui-spec/01-state-workflows-ipc.md`, `decisions.md → DEC-014..DEC-026`, `TASK-145`
-
-### Requirements
-- [ ] All state machines, leases, startup waves, and recovery flows in `01-state-workflows-ipc.md` implemented and unit-tested against `AppServices::from_paths` and `ChannelEventSink`
-
-### Steps
-- [ ] Step 1 — Build full `crates/collectives-gpui/src/state/` controllers over `BackendRuntime` and `UiStateStore` → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `893b2c8`
-- Uncommitted files: none
-- Next action: Run in parallel with TASK-147, TASK-148, TASK-149 using `Gemini Neon (High)` (reuse subagent `c4bec821-3c2e-4de4-8caf-be3204594fd0` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`). Note: workspace uses `gpui-kit = "0.10.0"`.
-- Blockers: Paused at user request to preserve quota.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
-
-## TASK-147 — Implement GPUI rich Markdown, code, GFM table, YAML chart, and HTML editor engine
-
-**State:** On-Going
-**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/editor/` modes, live Markdown reveal, shortcuts, syntax highlighting, tables, charts, slash menu, and WikiLinks
-
-### Description
-Implement the complete GPUI editor subsystem in `crates/collectives-gpui/src/editor/` per `docs/gpui-spec/02-editor-engine.md`: Write/Read/Source modes + standalone HTML Read preview (never rendering HTML inside Markdown), `DEC-001`/`DEC-002` active inline Markdown reveal & trailing-whitespace draft projection, full keyboard shortcut & delimiter-pairing matrix + Smart URL Paste, 94-extension + 17-custom-grammar syntax highlighting & copy-code button, interactive GFM tables (`1–4` col fit, `5+` scroll, hover `+`/`−`), YAML/JSON `chart` blocks (`bar`/`line`/`area`/`pie`/`doughnut`), slash/custom-template autocomplete, and WikiLink decorations/hover preview.
-
-### Scope
-- `crates/collectives-gpui/src/editor/`
-
-### Related
-- `docs/gpui-spec/02-editor-engine.md`, `decisions.md → DEC-001, DEC-002, DEC-018..DEC-022, DEC-026`, `TASK-145`
-
-### Requirements
-- [ ] All editor modes, formatting/input rules, tables, charts, HTML preview, slash/templates, and WikiLinks from `02-editor-engine.md` implemented and tested in `crates/collectives-gpui/src/editor/`
-
-### Steps
-- [ ] Step 1 — Implement `crates/collectives-gpui/src/editor/` subsystems and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `893b2c8`
-- Uncommitted files: none
-- Next action: Run in parallel with TASK-146, TASK-148, TASK-149 using `Gemini Neon (High)` (reuse subagent `3a5cdea6-254a-46ad-8467-32779091814f` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`). Inspect `gpui-kit-0.10.0` / `gpui-component-0.10.0` in Cargo registry cache.
-- Blockers: Paused at user request to preserve quota.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
-
-## TASK-148 — Implement GPUI WindowFrame, topbar tabs, hover-reveal sidebar, FileTree, and Seti icons
-
-**State:** On-Going
-**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/shell/` and `src/sidebar/` from spec `03-shell-sidebar-navigation.md`
-
-### Description
-Implement the GPUI shell, custom 40px `WindowFrame`, fixed-width horizontally scrollable open-file tabs (`tab_width` 100–280px), island `AppShell` with `14px` hover-reveal left sidebar (`65ms`/`200ms`) and right Outline/Backlinks island, `StartupSplash`/`EmptyWorkspace`/`WorkspaceHome`/`ActivityStatus`, resizable Left Sidebar with sticky `FILES` bar (including exclusive missing `.md` creation), recursive `FileTree` (`File`/`Group`/`FolderRef` single-selection highlight, inline rename, context menus), upward footer `CollectionPicker`, and 12px Seti + Lucide icon resolvers per `docs/gpui-spec/03-shell-sidebar-navigation.md`.
-
-### Scope
-- `crates/collectives-gpui/src/shell/`
-- `crates/collectives-gpui/src/sidebar/`
-
-### Related
-- `docs/gpui-spec/03-shell-sidebar-navigation.md`, `decisions.md → DEC-026`, `TASK-145`
-
-### Requirements
-- [ ] Complete shell, topbar tabs, hover-reveal sidebar, FileTree, CollectionPicker, overview, Outline/Backlinks, menus, and 12px Seti icons implemented and tested
-
-### Steps
-- [ ] Step 1 — Implement `crates/collectives-gpui/src/shell/` and `src/sidebar/` views and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `893b2c8`
-- Uncommitted files: none
-- Next action: Run in parallel with TASK-146, TASK-147, TASK-149 using `Gemini Helium (High)` (spec-driven task; reuse subagent `cece73d3-79e8-41f4-a5ac-dcd80adbc7bc` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`).
-- Blockers: Paused at user request to preserve quota.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
-
-## TASK-149 — Implement GPUI ThemeEngine, Settings/Templates, modal dialogs, and QuickNotes companion window
-
-**State:** On-Going
-**Current Step:** Step 1 — Implement `crates/collectives-gpui/src/theme/`, `src/dialogs/`, and `src/quick_notes/` from spec `04-dialogs-settings-theme-quicknotes.md`
-
-### Description
-Implement the GPUI Theme Engine (21 built-in themes + WCAG 4.5:1 contrast generator + custom JSON import/export + typography/custom fonts), Settings modal (`Appearance`, `Behavior` with `Tab width` slider, `Templates` with revision-CAS `TemplateManager`), `ModalLayer` + all 8 modal dialogs (`QuickOpenDialog`, `ContentSearchDialog`, `NoteLinkCandidates`, `RecoveryDialog`, `ZipConflictDialog`, `ChartEditorDialog`, `MoveTargetRadioGroup`, relink dialog), live announcer/notices, and singleton native `QuickNotesCompanion` window (`1/4 × 1/2` work-area geometry, clamped persisted position, `Always on top` pin, inline title edit, toggleable library, safe-close barrier) per `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`.
-
-### Scope
-- `crates/collectives-gpui/src/theme/`
-- `crates/collectives-gpui/src/dialogs/`
-- `crates/collectives-gpui/src/quick_notes/`
-
-### Related
-- `docs/gpui-spec/04-dialogs-settings-theme-quicknotes.md`, `decisions.md → DEC-021, DEC-025, DEC-026`, `TASK-145`
-
-### Requirements
-- [ ] Theme engine, Settings/TemplateManager, all modal dialogs, live announcer, and singleton `QuickNotesCompanion` window implemented and tested
-
-### Steps
-- [ ] Step 1 — Implement `crates/collectives-gpui/src/theme/`, `src/dialogs/`, and `src/quick_notes/` views and unit tests → verify: `cargo test -p collectives-gpui` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `893b2c8`
-- Uncommitted files: none
-- Next action: Run in parallel with TASK-146, TASK-147, TASK-148 using `Gemini Helium (High)` (spec-driven task; reuse subagent `ad1e353b-1785-4f93-9f47-7ddae20c777b` if resuming in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`).
-- Blockers: Paused at user request to preserve quota.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
-
 ## TASK-150 — Wire end-to-end collectives-gpui application, run Windows/Linux cross-platform checks and UI tests
 
-**State:** Not Started
-**Current Step:** Step 1 — Integrate all Wave 2 GPUI subsystems (`state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, `quick_notes`) into `main.rs`/`lib.rs` and verify full test suite
+**State:** Paused
+**Current Step:** Step 1 — Connect `AppStore`, `CollectivesShellView`, `EditorView`, `ModalLayerView`/`SettingsView`, and `QuickNotesCompanionView` in `crates/collectives-gpui/src/main.rs` & `app.rs`
 
 ### Description
-Connect `state`, `editor`, `shell`, `sidebar`, `theme`, `dialogs`, and `quick_notes` end-to-end inside `crates/collectives-gpui`, add comprehensive integration and GPUI tests, verify zero warnings across `cargo fmt`, `cargo clippy`, `cargo test`, and `cargo build` on Windows (`rustc 1.99.0`) plus Linux cross-platform cfg hygiene, and update `codebase.md` and `CHANGELOG.md`.
+Connect all completed Wave 2 GPUI subsystems (`state` `b64efa6`, `editor` `c3048ad`, `shell`+`sidebar` `ea1ef1e`, `theme`+`dialogs`+`quick_notes` `29d8ae4`) end-to-end inside `crates/collectives-gpui`, wire global keyboard `actions!`, background `ChannelEventSink` polling + `<1000ms` progressive startup timer waves + autosave debounce + native `rfd` dialogs + `QuickNotesCompanion` window launcher, add end-to-end integration/UI tests, verify `cargo fmt`, `cargo clippy`, `cargo test`, and `cargo build` on Windows (`rustc 1.99.0`) plus Linux cross-platform cfg hygiene, and update `codebase.md` and `CHANGELOG.md`.
 
 ### Scope
-- `crates/collectives-gpui/`
+- `crates/collectives-gpui/src/` (`main.rs`, `lib.rs`, `app.rs`, `assets.rs`)
+- `crates/collectives-gpui/assets/` (relocated `logo.svg`, `seti.woff`, `vscode-seti.json`)
 - `codebase.md`
 - `CHANGELOG.md`
 
 ### Related
-- `docs/gpui-frontend-spec.md`, `TASK-146..TASK-149`, `decisions.md → DEC-026`
+- `docs/gpui-frontend-spec.md`, `TASK-146..TASK-149`, `TASK-151`, `decisions.md → DEC-026`
 
 ### Requirements
-- [ ] All user workflows in `docs/gpui-frontend-spec.md` wired end-to-end in `collectives-gpui`
+- [ ] All user workflows in `docs/gpui-frontend-spec.md` (`ShellCallbacks`, `EditorViewEvent`s, `SettingsCallbacks`, `TemplateCallbacks`, `ModalLayerView` dialogs, `QuickNotesCallbacks`, global shortcuts, progressive startup, and safe-close barrier) wired end-to-end in `crates/collectives-gpui`
+- [ ] `logo.svg`, `seti.woff`, and `vscode-seti.json` relocated into `crates/collectives-gpui/assets/` and `crates/collectives-gpui/src/assets.rs` updated accordingly so `src/` can be completely deleted by `TASK-151` Step 2
 - [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass cleanly
 
 ### Steps
-- [ ] Step 1 — Wire all Wave 2 modules end-to-end in `crates/collectives-gpui` and add integration/UI tests → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-- [ ] Step 2 — Perform native Windows smoke verification and update `codebase.md` and `CHANGELOG.md` → verify: binary launches cleanly and documentation reflects final GPUI architecture
+- [ ] Step 1 — Create `crates/collectives-gpui/src/app.rs` & wire `main.rs` connecting `AppStore` (`state/`), `CollectivesShellView` (`shell/`+`sidebar/`), `EditorView` (`editor/`), `SettingsView`/`ModalLayerView` (`theme/`+`dialogs/`), and `open_or_focus_quick_notes_window` (`quick_notes/`), plus relocate `src/assets/*` into `crates/collectives-gpui/assets/` → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass
+- [ ] Step 2 — Perform native Windows smoke launch verification and update `codebase.md` and `CHANGELOG.md` → verify: `collectives-gpui` binary launches cleanly and docs reflect final GPUI architecture
 
 ### Handoff
 - Branch: `GPUI`
-- Base commit: `893b2c8`
+- Base commit: `2509cf5`
 - Uncommitted files: none
-- Next action: Execute after parallel Wave 2 (`TASK-146`..`TASK-149`) completes, reusing `Core State & Workflows Architect` (`Gemini Neon (High)`).
-- Blockers: Waiting on `TASK-146`..`TASK-149` (Paused to preserve user quota).
+- Next action: Create `crates/collectives-gpui/src/app.rs` (using `Gemini Neon (High)` — reuse subagent `c4bec821-3c2e-4de4-8caf-be3204594fd0` if continuing in conversation `6c0de36f-a793-40e2-90fa-f6e5ed995143`) wiring `ShellCallbacks` (`shell/app_shell.rs`) + `render_editor_slot` -> `Entity<EditorView>` (`editor/view.rs`) + `ModalLayerView` (`dialogs/modal_layer.rs`) + `SettingsView` (`theme/settings_view.rs`) + `open_or_focus_quick_notes_window` (`quick_notes/companion.rs`) to `AppStore` (`state/app_state.rs`), and move `src/assets/{logo.svg, file-types/*}` into `crates/collectives-gpui/assets/`.
+- Blockers: Paused after completing Wave 2 (`TASK-146`..`TASK-149`) per user instruction to avoid context overflow.
 
 ### Verification
 Not verified.
 
 ### Log
-- 2026-12-20 — Defined after TASK-145 (`893b2c8`) and set Paused at user request.
+- 2026-12-20 — Defined after TASK-145 (`893b2c8`).
+- 2026-12-21 — All 4 Wave 2 prerequisite tasks (`TASK-146` `b64efa6`, `TASK-147` `c3048ad`, `TASK-148` `ea1ef1e`, `TASK-149` `29d8ae4`) verified (102/102 GPUI unit tests + 161/161 backend tests, 0 clippy warnings); paused before Wave 3 integration at user request.
+
+## TASK-151 — Clean up unused legacy WebView, test-harness, artifact, and superseded files across GPUI tasks
+
+**State:** Paused
+**Current Step:** Step 2 — Final post-TASK-150 sweep deleting remaining `src/`, Node/WebView files, and updating git hooks & release script to Cargo
+
+### Description
+Use `Gemini Helium (High)` janitor subagents to purge unused build artifacts, obsolete Playwright/Vitest harnesses, old WebView configs, and superseded `src/` modules after each GPUI task completes.
+
+### Scope
+- Remaining legacy WebView/Node files (`src/App.tsx`, `src/App.css`, `src/index.tsx`, `src/vite-env.d.ts`, `src/platform/`, `src/lib/releaseGuards.ts`, `src/assets/` after relocation, `package.json`, `package-lock.json`, `node_modules/`, `scripts/feature42/`, `scripts/ipc/`, `test-fixtures/`, `.githooks/pre-push`, `scripts/git/`, `scripts/build-release.mjs`)
+
+### Related
+- `TASK-146..TASK-150`, `decisions.md → DEC-026`
+
+### Requirements
+- [x] Sweep 1 & Wave 2 sweeps remove obsolete build outputs (`~23 GiB` freed), Playwright/Vitest harnesses, historical rebuild dumps, Vite/TS configs, and all Wave 2 superseded `src/` modules (`374` tracked files / `47,178` lines deleted in `2509cf5`)
+- [ ] Step 2 removes remaining `src/` files once `src/assets/` is relocated in `TASK-150`, updates `.githooks/pre-push` and `scripts/build-release.mjs` for pure Cargo/GPUI builds, and deletes `node_modules/` & obsolete Node scripts
+
+### Steps
+- [x] Step 1 — Sweep 1 & Wave 2 removal of unused artifacts, old target dir, Playwright/Vitest harnesses, WebView configs, and Wave 2 superseded `src/` directories → verify: committed in `2509cf5`, `cargo check -p collectives-gpui` passes
+- [ ] Step 2 — Final post-`TASK-150` sweep deleting remaining `src/`, `node_modules/`, and obsolete JS scripts + updating git hooks/release tooling → verify: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass on a clean pure-Rust tree
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `2509cf5`
+- Uncommitted files: none
+- Next action: Immediately after `TASK-150` Step 1 relocates `src/assets/*` into `crates/collectives-gpui/assets/`, run `Gemini Helium (High)` janitor subagents (`63a88248-6dfe-4bf4-b160-7fc7188706ce` / `0008ff8a-0601-4657-b02e-dcde4ad0c0f8`) to delete the remaining `src/` directory, `node_modules/`, `package-lock.json`, `test-fixtures/`, `scripts/feature42/`, `scripts/ipc/`, and update `.githooks/pre-push` + `scripts/build-release.mjs` to run Cargo fmt/clippy/release builds.
+- Blockers: Waiting on `TASK-150` Step 1 asset relocation; paused at user request.
+
+### Verification
+Step 1 verified on Windows: ~23.0 GiB of untracked artifacts/`src-tauri/target` deleted and 374 tracked WebView/test files (47,178 lines) deleted in `2509cf5`; `cargo check -p collectives-gpui` passed in 9.28s. Step 2 pending `TASK-150`.
+
+### Log
+- 2026-12-21 — Created; Step 1 & Wave 2 post-task sweeps executed via 2 `Gemini Helium (High)` janitor subagents and committed in `2509cf5`. Paused for `TASK-150`.
 
 ## Pending review
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-151 (Step 1 & Wave 2 cleanup checkpoint): `2509cf5` (2026-12-21), purged ~23.0 GiB of obsolete build/screenshot artifacts and deleted 374 tracked legacy WebView/Playwright/Vitest/Vite/SolidJS/CodeMirror files (47,178 lines) superseded by completed Wave 2 GPUI tasks (`TASK-146`..`TASK-149`).
+
+- TASK-147: `c3048ad` (2026-12-21), implemented `crates/collectives-gpui/src/editor/` (10,509 lines) using `gpui-component` built-ins (`TextView::markdown`, `TextView::html`, `BarChart`/`LineChart`/`AreaChart`/`PieChart`, `Table`, `Editor`/`EditorState`), real-time `EditRender` Write mode with `DEC-001` inline delimiter reveal and `DEC-002` whitespace draft projection, 94-extension `syntect` + 15 custom stream highlighters, typing QoL shortcuts, slash/custom-template menu, and WikiLink routing/previews; Windows `rustc 1.99.0` 35/35 `editor::` unit tests (102/102 total GPUI tests) + fmt/clippy passed with zero warnings.
+
+- TASK-148: `ea1ef1e` (2026-12-21), implemented `crates/collectives-gpui/src/shell/` and `src/sidebar/` (7,321 lines) including custom 40px `WindowFrame`, fixed-width scrollable tabs (`100–280px`), island `AppShell` with `14px` hover-reveal sidebar (`65ms`/`200ms`) and `260px` Outline/Backlinks island, virtualized `uniform_list` `FileTree` (10k entries, single-child `FolderRef` selection), upward `CollectionPicker`, and 12px `vscode-seti.json` + 33 Lucide icon resolvers; Windows `rustc 1.99.0` 19/19 `shell::` & `sidebar::` unit tests + fmt/clippy passed with zero warnings.
+
+- TASK-149: `29d8ae4` (2026-12-21), implemented `crates/collectives-gpui/src/theme/`, `src/dialogs/`, and `src/quick_notes/` (10,320 lines) including `ThemeEngine` (21 built-in themes + WCAG contrast + `gpui-kit` sync), `SettingsView` & revision-CAS `TemplateManagerView`, `ModalLayerView` + `Announcer` + all 8 dialogs (`ChartEditorDialog` live chart preview), and singleton `QuickNotesCompanionView`; Windows `rustc 1.99.0` 23/23 unit tests + fmt/clippy passed with zero warnings.
+
+- TASK-146: `b64efa6` (2026-12-21), implemented `crates/collectives-gpui/src/state/` (6,724 lines) including `AppStore`, `<1000ms` `StartupScheduler`, `OperationLeaseRegistry`, `CollectionsState` (SQLite v2 delta/watcher reconciliation, `FolderRefReadiness`, ZIP archive flows), `DocumentSession` (BLAKE3 `WritePrecondition`, serialized save queue, conflict/recovery), `NavigationState`, and `QuickNotesWorkspace`; Windows `rustc 1.99.0` 20/20 unit tests + fmt/clippy passed with zero warnings.
 
 - TASK-145: `893b2c8` (2026-12-20), decoupled `tauri_app_lib` from mandatory Tauri/WebView dependencies via optional `tauri-runtime` feature, cross-platform Windows/Linux `AppPaths` (`%APPDATA%` / `$XDG_DATA_HOME`) and pure-Rust `ChannelEventSink`, and scaffolded root Cargo workspace + `crates/collectives-gpui` (`gpui-kit` 0.10.0, embedded assets, atomic `UiStateStore`, `rfd`/`open`, actions/types); Windows `rustc 1.99.0` 161 backend tests + 6 GPUI foundation tests + fmt/clippy passed with zero warnings.
 
