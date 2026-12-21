@@ -14,7 +14,7 @@ try {
   }
   const command = existsSync(npmCli) ? process.execPath : 'npm';
   const prefix = existsSync(npmCli) ? [npmCli] : [];
-  for (const check of ['typecheck', 'lint']) {
+  for (const check of ['fmt:check', 'lint']) {
     const result = spawnSync(command, [...prefix, 'run', check], {
       cwd: root,
       stdio: 'inherit',
