@@ -209,8 +209,12 @@ impl ModalLayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape" && ModalStack::should_close_on_escape(self.pending) {
-            (self.on_close)(window, cx);
+        if event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            if ModalStack::should_close_on_escape(self.pending) {
+                let on_close = self.on_close.clone();
+                window.defer(cx, move |window, cx| on_close(window, cx));
+            }
         }
     }
 }
@@ -241,7 +245,8 @@ impl Render for ModalLayerView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if !this.pointer_started_inside && !this.pending {
-                        (this.on_close)(window, cx);
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
                     }
                     this.pointer_started_inside = false;
                 }),
@@ -250,6 +255,10 @@ impl Render for ModalLayerView {
                 div()
                     .w_full()
                     .max_w(px(self.max_width))
+                    .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                        // Capture phase ensures pointer starts inside even if a child Input/Button stops propagation.
+                        this.pointer_started_inside = true;
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -415,6 +424,7 @@ pub struct SimpleDialogView {
     pub pending: bool,
     pub destructive: bool,
     input: Entity<InputState>,
+    focus_handle: FocusHandle,
     on_confirm: Rc<dyn Fn(Option<String>, &mut Window, &mut App)>,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
     _sub: Subscription,
@@ -450,8 +460,11 @@ impl SimpleDialogView {
                 this.confirm(window, cx);
             }
         });
+        let focus_handle = cx.focus_handle();
         if mode == SimpleDialogMode::Input {
             input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            focus_handle.focus(window, cx);
         }
 
         Self {
@@ -464,6 +477,7 @@ impl SimpleDialogView {
             pending: false,
             destructive: false,
             input,
+            focus_handle,
             on_confirm: Rc::new(on_confirm),
             on_close: Rc::new(on_close),
             _sub: sub,
@@ -512,7 +526,8 @@ impl SimpleDialogView {
             SimpleDialogMode::Input => Some(self.input.read(cx).value().trim().to_string()),
             SimpleDialogMode::Confirm => None,
         };
-        (self.on_confirm)(val, window, cx);
+        let on_confirm = self.on_confirm.clone();
+        window.defer(cx, move |window, cx| on_confirm(val, window, cx));
     }
 }
 
@@ -530,14 +545,19 @@ impl Render for SimpleDialogView {
             .border_color(theme.border)
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.pending {
-                    return;
-                }
                 if event.keystroke.key == "escape" {
-                    (this.on_close)(window, cx);
+                    cx.stop_propagation();
+                    if !this.pending {
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
+                    }
                 } else if event.keystroke.key == "enter" && this.mode == SimpleDialogMode::Confirm {
-                    this.confirm(window, cx);
+                    cx.stop_propagation();
+                    if !this.pending {
+                        this.confirm(window, cx);
+                    }
                 }
             }))
             .child(
@@ -562,7 +582,8 @@ impl Render for SimpleDialogView {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_close)(window, cx);
+                                    let on_close = this.on_close.clone();
+                                    window.defer(cx, move |window, cx| on_close(window, cx));
                                 }
                             })),
                     ),
@@ -611,7 +632,8 @@ impl Render for SimpleDialogView {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_close)(window, cx);
+                                    let on_close = this.on_close.clone();
+                                    window.defer(cx, move |window, cx| on_close(window, cx));
                                 }
                             })),
                     )

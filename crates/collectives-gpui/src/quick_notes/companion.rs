@@ -268,9 +268,15 @@ impl QuickNotesCompanionView {
                 {
                     active.content = text;
                     active.dirty = true;
-                    active.status = QuickNoteSaveStatus::Journaled;
-                    active.error = None;
-                    this.schedule_autosave(cx);
+                    // Never clear Conflict/Missing status on edit — user must explicitly review (DEC-021).
+                    if !matches!(
+                        active.status,
+                        QuickNoteSaveStatus::Conflict | QuickNoteSaveStatus::Missing
+                    ) {
+                        active.status = QuickNoteSaveStatus::Journaled;
+                        active.error = None;
+                        this.schedule_autosave(cx);
+                    }
                     cx.notify();
                 }
             }
@@ -280,8 +286,8 @@ impl QuickNotesCompanionView {
             &title_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                InputEvent::Blur => this.commit_rename(window, cx),
+                InputEvent::PressEnter { .. } => this.commit_rename(true, window, cx),
+                InputEvent::Blur => this.commit_rename(false, window, cx),
                 _ => {}
             },
         );
@@ -417,7 +423,7 @@ impl QuickNotesCompanionView {
         cx.notify();
     }
 
-    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn commit_rename(&mut self, refocus_editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.renaming {
             return;
         }
@@ -427,6 +433,7 @@ impl QuickNotesCompanionView {
         if let Some(active) = &mut self.active {
             let id = active.id.clone();
             let rev = active.revision;
+            let prev_title = active.title.clone();
             active.title = next_title.clone();
             if let Some(cb) = self.callbacks.on_rename.clone() {
                 match cb(&id, rev, next_title) {
@@ -435,6 +442,7 @@ impl QuickNotesCompanionView {
                         self.active = Some(updated);
                     }
                     Err(err) => {
+                        active.title = prev_title;
                         active.error = Some(err);
                     }
                 }
@@ -443,7 +451,9 @@ impl QuickNotesCompanionView {
                 self.upsert_summary(&cloned);
             }
         }
-        self.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        if refocus_editor {
+            self.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -461,9 +471,10 @@ impl QuickNotesCompanionView {
         cx.notify();
     }
 
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Safe-close barrier shared by the custom close button, Escape, and OS close events (`DEC-021`/`DEC-025`).
+    pub fn allow_os_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy || self.confirm_modal.is_some() {
-            return;
+            return false;
         }
         let bounds = window.bounds();
         if let Some(save_pos) = &self.callbacks.on_save_position {
@@ -472,12 +483,26 @@ impl QuickNotesCompanionView {
                 y: f64::from(bounds.origin.y),
             });
         }
-        if self.flush_active(cx) {
+        self.window_error = None;
+        loop {
+            if !self.flush_active(cx) {
+                self.window_error = Some("Save needs attention. Your note is kept open.".into());
+                cx.notify();
+                return false;
+            }
+            if !self.active.as_ref().is_some_and(|a| a.dirty || a.saving) {
+                break;
+            }
+        }
+        if cx.has_global::<QuickNotesWindowHandle>() {
             cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = None);
+        }
+        true
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_os_close(window, cx) {
             window.remove_window();
-        } else {
-            self.window_error = Some("Save needs attention. Your note is kept open.".into());
-            cx.notify();
         }
     }
 
@@ -520,11 +545,15 @@ impl Render for QuickNotesCompanionView {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
-                if event.keystroke.modifiers.control && key == "s" {
+                if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                    && key == "s"
+                {
+                    cx.stop_propagation();
                     this.flush_active(cx);
                     return;
                 }
                 if key == "escape" {
+                    cx.stop_propagation();
                     if this.renaming {
                         this.renaming = false;
                         this.editor_state.update(cx, |s, cx| s.focus(window, cx));
@@ -534,6 +563,7 @@ impl Render for QuickNotesCompanionView {
                         cx.notify();
                     } else if this.library_open {
                         this.library_open = false;
+                        this.editor_state.update(cx, |s, cx| s.focus(window, cx));
                         cx.notify();
                     } else {
                         this.request_close(window, cx);
@@ -672,7 +702,9 @@ impl Render for QuickNotesCompanionView {
                                     .px_3()
                                     .py_1()
                                     .child(if self.renaming {
-                                        Input::new(&self.title_input).into_any_element()
+                                        Input::new(&self.title_input)
+                                            .disabled(blocked)
+                                            .into_any_element()
                                     } else {
                                         div()
                                             .id("qn-title-btn")
@@ -982,6 +1014,15 @@ impl Render for QuickNotesCompanionView {
                             .disabled(blocked || self.active.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.active.is_some() {
+                                    // Per spec §4.2: flush pending edits before presenting delete confirmation.
+                                    if !this.flush_active(cx) {
+                                        this.window_error = Some(
+                                            "Save needs attention before deleting this note."
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.confirm_modal = Some(ConfirmModal::DeleteActive);
                                     cx.notify();
                                 }
@@ -1003,6 +1044,7 @@ impl Render for QuickNotesCompanionView {
                     .child(
                         Checkbox::new("qn-topmost")
                             .checked(self.always_on_top)
+                            .disabled(blocked)
                             .label("Always on top")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.toggle_always_on_top(*checked, cx);
@@ -1040,6 +1082,7 @@ impl Render for QuickNotesCompanionView {
                         .items_center()
                         .justify_center()
                         .bg(theme.overlay)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
                                 .w_full()
@@ -1216,7 +1259,7 @@ pub fn open_or_focus_quick_notes_window(
         ..Default::default()
     };
 
-    let (handle, _view) = gpui_kit::open_window(options, cx, |window, cx| {
+    let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| {
             QuickNotesCompanionView::new(
                 initial_notes,
@@ -1229,6 +1272,14 @@ pub fn open_or_focus_quick_notes_window(
             )
         })
     })?;
+    let view_weak = view.downgrade();
+    let _ = handle.update(cx, |_, window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            view_weak
+                .update(cx, |this, cx| this.allow_os_close(window, cx))
+                .unwrap_or(true)
+        });
+    });
     cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = Some(handle));
     Ok(handle)
 }

@@ -229,7 +229,10 @@ impl QuickOpenDialog {
         self.error = None;
         cx.notify();
         match (self.on_open)(candidate) {
-            Ok(true) => (self.on_close)(window, cx),
+            Ok(true) => {
+                let on_close = self.on_close.clone();
+                window.defer(cx, move |window, cx| on_close(window, cx));
+            }
             Ok(false) => {
                 self.error = Some(
                     "The current draft could not be saved, so this note stayed closed.".into(),
@@ -276,22 +279,35 @@ impl Render for QuickOpenDialog {
             .border_color(theme.border)
             .shadow_lg()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
                 if this.opening {
+                    if matches!(key, "escape" | "enter" | "up" | "down") {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
-                match event.keystroke.key.as_str() {
+                match key {
                     "down" => {
+                        cx.stop_propagation();
                         if !this.results.is_empty() {
                             this.active_index = (this.active_index + 1).min(this.results.len() - 1);
                             cx.notify();
                         }
                     }
                     "up" => {
+                        cx.stop_propagation();
                         this.active_index = this.active_index.saturating_sub(1);
                         cx.notify();
                     }
-                    "enter" => this.select_active(this.active_index, window, cx),
-                    "escape" => (this.on_close)(window, cx),
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.select_active(this.active_index, window, cx);
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
+                    }
                     _ => {}
                 }
             }))
@@ -344,7 +360,9 @@ impl Render for QuickOpenDialog {
                                     .disabled(self.opening)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if !this.opening {
-                                            (this.on_close)(window, cx);
+                                            let on_close = this.on_close.clone();
+                                            window
+                                                .defer(cx, move |window, cx| on_close(window, cx));
                                         }
                                     })),
                             ),
@@ -404,7 +422,7 @@ impl Render for QuickOpenDialog {
                             .hover(|s| s.bg(theme.list_hover))
                             .cursor_pointer()
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.active_index != ix {
+                                if !this.opening && this.active_index != ix {
                                     this.active_index = ix;
                                     cx.notify();
                                 }
@@ -626,7 +644,7 @@ impl ContentSearchDialog {
     }
 
     fn change_page(&mut self, next_offset: usize, cx: &mut Context<Self>) {
-        if self.query.trim().is_empty() {
+        if self.opening || self.loading || self.query.trim().is_empty() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -652,7 +670,10 @@ impl ContentSearchDialog {
         self.error = None;
         cx.notify();
         match (self.on_open)(item) {
-            Ok(true) => (self.on_close)(window, cx),
+            Ok(true) => {
+                let on_close = self.on_close.clone();
+                window.defer(cx, move |window, cx| on_close(window, cx));
+            }
             Ok(false) => {
                 self.error = Some(
                     "The current draft could not be saved, so this result stayed closed.".into(),
@@ -694,23 +715,36 @@ impl Render for ContentSearchDialog {
             .border_color(theme.border)
             .shadow_lg()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
                 if this.opening {
+                    if matches!(key, "escape" | "enter" | "up" | "down") {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 let count = this.page.as_ref().map(|p| p.results.len()).unwrap_or(0);
-                match event.keystroke.key.as_str() {
+                match key {
                     "down" => {
+                        cx.stop_propagation();
                         if count > 0 {
                             this.active_index = (this.active_index + 1).min(count - 1);
                             cx.notify();
                         }
                     }
                     "up" => {
+                        cx.stop_propagation();
                         this.active_index = this.active_index.saturating_sub(1);
                         cx.notify();
                     }
-                    "enter" => this.select_active(this.active_index, window, cx),
-                    "escape" => (this.on_close)(window, cx),
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.select_active(this.active_index, window, cx);
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
+                    }
                     _ => {}
                 }
             }))
@@ -761,7 +795,9 @@ impl Render for ContentSearchDialog {
                                     .disabled(self.opening)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if !this.opening {
-                                            (this.on_close)(window, cx);
+                                            let on_close = this.on_close.clone();
+                                            window
+                                                .defer(cx, move |window, cx| on_close(window, cx));
                                         }
                                     })),
                             ),
@@ -807,7 +843,7 @@ impl Render for ContentSearchDialog {
                             .hover(|s| s.bg(theme.list_hover))
                             .cursor_pointer()
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.active_index != ix {
+                                if !this.opening && this.active_index != ix {
                                     this.active_index = ix;
                                     cx.notify();
                                 }

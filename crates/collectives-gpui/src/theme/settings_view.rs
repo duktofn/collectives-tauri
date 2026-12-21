@@ -15,23 +15,23 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, px,
 };
 use tauri_app_lib::settings::{CustomFont, CustomTheme, Settings, ThemePalette};
 use tauri_app_lib::theme_io::ImportedThemeFont;
 
 use super::engine::{
     DEFAULT_BODY_FONTS, DEFAULT_DARK_ACCENT, DEFAULT_FONT_SCALE, DEFAULT_LIGHT_ACCENT,
-    DEFAULT_LINE_HEIGHT, DEFAULT_MONO_FONTS, DEFAULT_NOTE_WIDTH, DEFAULT_SIZE_H1, DEFAULT_SIZE_H2,
-    DEFAULT_SIZE_H3, DEFAULT_SIZE_H4, DEFAULT_TAB_WIDTH, MAX_NOTE_WIDTH, MAX_TAB_WIDTH,
-    MIN_FONT_SCALE, MIN_LINE_HEIGHT, MIN_NOTE_WIDTH, MIN_TAB_WIDTH, STEP_FONT_SCALE,
-    STEP_LINE_HEIGHT, STEP_NOTE_WIDTH, STEP_TAB_WIDTH, apply_palette, builtin_themes,
-    capture_theme, clamp_note_width, clamp_tab_width, default_code_colors,
-    default_interface_colors, effective_is_dark, find_duplicate_themes, hsla_from_css,
-    normalize_accent_color, reset_settings_preserving_library, stable_settings_key,
-    step_setting_value, use_default_theme, validate_settings,
+    DEFAULT_LINE_HEIGHT, DEFAULT_MONO_FONTS, DEFAULT_SIZE_H1, DEFAULT_SIZE_H2, DEFAULT_SIZE_H3,
+    DEFAULT_SIZE_H4, MAX_NOTE_WIDTH, MAX_TAB_WIDTH, MIN_FONT_SCALE, MIN_LINE_HEIGHT,
+    MIN_NOTE_WIDTH, MIN_TAB_WIDTH, STEP_FONT_SCALE, STEP_LINE_HEIGHT, STEP_NOTE_WIDTH,
+    STEP_TAB_WIDTH, apply_palette, builtin_themes, capture_theme, clamp_note_width,
+    clamp_tab_width, default_code_colors, default_interface_colors, effective_is_dark,
+    find_duplicate_themes, hsla_from_css, normalize_accent_color,
+    reset_settings_preserving_library, stable_settings_key, step_setting_value, use_default_theme,
+    validate_settings,
 };
 
 /// Top-level Settings categories. Intentionally excludes Shortcuts per `TASK-004`.
@@ -462,7 +462,14 @@ impl TemplateManagerView {
                 | TemplateOpOutcome::Replaced(_)
                 | TemplateOpOutcome::Deleted { .. }
         );
+        let is_stale = matches!(outcome, TemplateOpOutcome::Stale);
         self.state.apply_outcome(outcome);
+        if is_stale && let Some(list_fn) = self.callbacks.on_list.clone() {
+            // Per spec §2.4: refresh library on stale revision while keeping user's draft intact.
+            if let Ok(items) = list_fn() {
+                self.state.templates = items;
+            }
+        }
         let name_val = self.state.name.clone();
         let content_val = self.state.content.clone();
         self.name_input
@@ -475,7 +482,7 @@ impl TemplateManagerView {
             && self.state.selection_mode
             && let Some(cb) = self.on_close_after_selection.clone()
         {
-            cb(window, cx);
+            window.defer(cx, move |window, cx| cb(window, cx));
         }
         cx.notify();
     }
@@ -695,7 +702,11 @@ impl Render for TemplateManagerView {
                                 .disabled(locked)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let Some(tpl) = this.state.selected().cloned() else { return; };
-                                    let Some(cb) = this.callbacks.on_update.clone() else { return; };
+                                    let Some(cb) = this.callbacks.on_update.clone() else {
+                                        this.state.error = Some("Template persistence handler is not connected.".into());
+                                        cx.notify();
+                                        return;
+                                    };
                                     this.set_pending(true, cx);
                                     match cb(tpl.id, tpl.revision, this.state.content.clone()) {
                                         Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
@@ -711,7 +722,11 @@ impl Render for TemplateManagerView {
                                 .disabled(locked || name_empty)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let Some(tpl) = this.state.selected().cloned() else { return; };
-                                    let Some(cb) = this.callbacks.on_rename.clone() else { return; };
+                                    let Some(cb) = this.callbacks.on_rename.clone() else {
+                                        this.state.error = Some("Template persistence handler is not connected.".into());
+                                        cx.notify();
+                                        return;
+                                    };
                                     this.set_pending(true, cx);
                                     match cb(tpl.id, tpl.revision, this.state.name.clone()) {
                                         Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
@@ -868,6 +883,7 @@ pub struct SettingsView {
     h3_input: Entity<InputState>,
     h4_input: Entity<InputState>,
     templates_view: Entity<TemplateManagerView>,
+    focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -900,16 +916,40 @@ impl SettingsView {
             initial.font_body.as_deref(),
             "System default",
         );
-        let body_font_select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(body_opts), None, window, cx));
+        let body_ix = initial
+            .font_body
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|cur| body_opts.iter().position(|o| o.value == cur))
+            .unwrap_or(0);
+        let body_font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(body_opts),
+                Some(gpui_kit::component::IndexPath::default().row(body_ix)),
+                window,
+                cx,
+            )
+        });
         let mono_opts = build_font_options(
             DEFAULT_MONO_FONTS,
             &initial,
             initial.font_mono.as_deref(),
             "System monospace",
         );
-        let mono_font_select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(mono_opts), None, window, cx));
+        let mono_ix = initial
+            .font_mono
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|cur| mono_opts.iter().position(|o| o.value == cur))
+            .unwrap_or(0);
+        let mono_font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(mono_opts),
+                Some(gpui_kit::component::IndexPath::default().row(mono_ix)),
+                window,
+                cx,
+            )
+        });
         let layout_opts = vec![
             SimpleOption {
                 value: "centered".into(),
@@ -1066,11 +1106,15 @@ impl SettingsView {
         ));
         subs.push(
             cx.subscribe(&line_height_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(v) = parse_size_input(&input.read(cx).value())
-                {
-                    this.draft.line_height = Some(v);
-                    cx.notify();
+                if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.line_height = None;
+                        cx.notify();
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.line_height = Some(v);
+                        cx.notify();
+                    }
                 }
             }),
         );
@@ -1097,11 +1141,15 @@ impl SettingsView {
         ));
         subs.push(
             cx.subscribe(&font_scale_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(v) = parse_size_input(&input.read(cx).value())
-                {
-                    this.draft.font_scale = v;
-                    cx.notify();
+                if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.font_scale = DEFAULT_FONT_SCALE;
+                        cx.notify();
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.font_scale = v;
+                        cx.notify();
+                    }
                 }
             }),
         );
@@ -1163,6 +1211,9 @@ impl SettingsView {
             }),
         );
 
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
         Self {
             active_tab: SettingsTab::Appearance,
             appearance_section: AppearanceSection::Theme,
@@ -1199,6 +1250,7 @@ impl SettingsView {
             h3_input,
             h4_input,
             templates_view,
+            focus_handle,
             _subs: subs,
         }
     }
@@ -1246,11 +1298,147 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn active_theme_label(&self) -> String {
+        if let Some(id) = self.draft.active_theme_id.as_deref() {
+            if let Some(builtin) = builtin_themes().into_iter().find(|t| t.id == id) {
+                return builtin.name;
+            }
+            if let Some(custom) = self.custom_themes().into_iter().find(|t| t.id == id) {
+                return custom.name;
+            }
+        }
+        "Current colors".to_string()
+    }
+
+    fn refresh_theme_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = build_theme_options(&self.draft);
+        let selected_ix = self
+            .draft
+            .active_theme_id
+            .as_deref()
+            .and_then(|id| items.iter().position(|t| t.id == id))
+            .map(|row| gpui_kit::component::IndexPath::default().row(row));
+        self.theme_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_index(selected_ix, window, cx);
+        });
+    }
+
+    fn refresh_font_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body_opts = build_font_options(
+            DEFAULT_BODY_FONTS,
+            &self.draft,
+            self.draft.font_body.as_deref(),
+            "System default",
+        );
+        let body_ix = self
+            .draft
+            .font_body
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|cur| body_opts.iter().position(|o| o.value == cur))
+            .unwrap_or(0);
+        self.body_font_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(body_opts), window, cx);
+            s.set_selected_index(
+                Some(gpui_kit::component::IndexPath::default().row(body_ix)),
+                window,
+                cx,
+            );
+        });
+        let mono_opts = build_font_options(
+            DEFAULT_MONO_FONTS,
+            &self.draft,
+            self.draft.font_mono.as_deref(),
+            "System monospace",
+        );
+        let mono_ix = self
+            .draft
+            .font_mono
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|cur| mono_opts.iter().position(|o| o.value == cur))
+            .unwrap_or(0);
+        self.mono_font_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(mono_opts), window, cx);
+            s.set_selected_index(
+                Some(gpui_kit::component::IndexPath::default().row(mono_ix)),
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn sync_controls_from_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_theme_select(window, cx);
+        self.refresh_font_selects(window, cx);
+        let layout_row = if self.draft.note_layout.as_deref() == Some("wide") {
+            1
+        } else {
+            0
+        };
+        self.layout_select.update(cx, |s, cx| {
+            s.set_selected_index(
+                Some(gpui_kit::component::IndexPath::default().row(layout_row)),
+                window,
+                cx,
+            );
+        });
+        let nw = clamp_note_width(self.draft.note_width);
+        let tw = clamp_tab_width(self.draft.tab_width);
+        let lh = self.draft.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
+        let fs = if self.draft.font_scale.is_finite() && self.draft.font_scale > 0.0 {
+            self.draft.font_scale
+        } else {
+            DEFAULT_FONT_SCALE
+        };
+        let accent = self.draft.color_accent.clone().unwrap_or_default();
+        let h1 = self
+            .draft
+            .size_h1
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        let h2 = self
+            .draft
+            .size_h2
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        let h3 = self
+            .draft
+            .size_h3
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        let h4 = self
+            .draft
+            .size_h4
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        self.note_width_slider
+            .update(cx, |s, cx| s.set_value(nw, window, cx));
+        self.tab_width_slider
+            .update(cx, |s, cx| s.set_value(tw, window, cx));
+        self.line_height_input
+            .update(cx, |s, cx| s.set_value(format!("{lh}"), window, cx));
+        self.font_scale_input
+            .update(cx, |s, cx| s.set_value(format!("{fs}"), window, cx));
+        self.accent_input
+            .update(cx, |s, cx| s.set_value(accent, window, cx));
+        self.h1_input
+            .update(cx, |s, cx| s.set_value(h1, window, cx));
+        self.h2_input
+            .update(cx, |s, cx| s.set_value(h2, window, cx));
+        self.h3_input
+            .update(cx, |s, cx| s.set_value(h3, window, cx));
+        self.h4_input
+            .update(cx, |s, cx| s.set_value(h4, window, cx));
+    }
+
     fn save_custom_theme(
         &mut self,
         palette: ThemePalette,
         new_name: &str,
         replace_id: Option<&str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(err) = self.validation_error() {
@@ -1277,6 +1465,7 @@ impl SettingsView {
         };
         self.draft.active_theme_id = Some(saved.id);
         self.draft.custom_themes = Some(custom);
+        self.refresh_theme_select(window, cx);
         self.theme_message = Some(if replace_id.is_some() {
             "Theme replaced.".into()
         } else {
@@ -1286,7 +1475,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn handle_apply(&mut self, cx: &mut Context<Self>) {
+    fn handle_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_apply() {
             return;
         }
@@ -1304,6 +1493,7 @@ impl SettingsView {
                     self.draft = saved;
                     self.pending_font_sources.clear();
                     self.pending_theme_fonts.clear();
+                    self.sync_controls_from_draft(window, cx);
                 }
                 Err(err) => {
                     self.apply_error = Some(format!("Could not apply settings: {err}"));
@@ -1434,6 +1624,17 @@ impl Render for SettingsView {
             .rounded(px(10.0))
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if !this.is_locked()
+                        && let Some(cb) = this.callbacks.on_close.clone()
+                    {
+                        window.defer(cx, move |window, cx| cb(window, cx));
+                    }
+                }
+            }))
             // Header
             .child(
                 div()
@@ -1458,9 +1659,9 @@ impl Render for SettingsView {
                             .disabled(locked)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.is_locked()
-                                    && let Some(cb) = &this.callbacks.on_close
+                                    && let Some(cb) = this.callbacks.on_close.clone()
                                 {
-                                    cb(window, cx);
+                                    window.defer(cx, move |window, cx| cb(window, cx));
                                 }
                             })),
                     ),
@@ -1588,13 +1789,7 @@ impl Render for SettingsView {
                                                                         preview.interface.text.as_deref().unwrap_or("#e6e3dd"),
                                                                         theme.foreground,
                                                                     ))
-                                                                    .child(
-                                                                        self.draft
-                                                                            .active_theme_id
-                                                                            .as_deref()
-                                                                            .unwrap_or("Current colors")
-                                                                            .to_string(),
-                                                                    ),
+                                                                    .child(self.active_theme_label()),
                                                             )
                                                             .child(
                                                                 div()
@@ -1759,7 +1954,7 @@ impl Render for SettingsView {
                                                                     .small()
                                                                     .label("Save new")
                                                                     .disabled(locked || validation_err.is_some())
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                                         let name = this.theme_name_input.read(cx).value().trim().to_string();
                                                                         if name.is_empty() {
                                                                             this.theme_message = Some("Enter a theme name.".into());
@@ -1782,7 +1977,7 @@ impl Render for SettingsView {
                                                                             });
                                                                             cx.notify();
                                                                         } else {
-                                                                            this.save_custom_theme(pal, &name, None, cx);
+                                                                            this.save_custom_theme(pal, &name, None, window, cx);
                                                                         }
                                                                     })),
                                                             )
@@ -1826,13 +2021,13 @@ impl Render for SettingsView {
                                                                 .flex()
                                                                 .gap_2()
                                                                 .justify_end()
-                                                                .child(Button::new("tr-cancel").outline().small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                                                .child(Button::new("tr-cancel").outline().small().label("Cancel").disabled(locked).on_click(cx.listener(|this, _, _, cx| {
                                                                     this.theme_modal = None;
                                                                     cx.notify();
                                                                 })))
-                                                                .child(Button::new("tr-confirm").primary().small().label("Replace").on_click(cx.listener(move |this, _, _, cx| {
+                                                                .child(Button::new("tr-confirm").primary().small().label("Replace").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
                                                                     let pal = capture_theme(&this.draft, effective_is_dark(&this.draft, this.system_is_dark));
-                                                                    this.save_custom_theme(pal, "", Some(&target_id), cx);
+                                                                    this.save_custom_theme(pal, "", Some(&target_id), window, cx);
                                                                 }))),
                                                         ),
                                                     ThemeModalState::Duplicate { name, palette, matches, target_id } => {
@@ -1855,7 +2050,7 @@ impl Render for SettingsView {
                                                                     .flex_wrap()
                                                                     .gap_2()
                                                                     .justify_end()
-                                                                    .child(Button::new("td-cancel").outline().small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                                                    .child(Button::new("td-cancel").outline().small().label("Cancel").disabled(locked).on_click(cx.listener(|this, _, _, cx| {
                                                                         this.theme_modal = None;
                                                                         cx.notify();
                                                                     })))
@@ -1863,12 +2058,12 @@ impl Render for SettingsView {
                                                                         let pal = (*palette).clone();
                                                                         let tid = target_id.clone();
                                                                         let nm = name.clone();
-                                                                        row.child(Button::new("td-replace").outline().small().label("Replace existing").on_click(cx.listener(move |this, _, _, cx| {
-                                                                            this.save_custom_theme(pal.clone(), &nm, Some(&tid), cx);
+                                                                        row.child(Button::new("td-replace").outline().small().label("Replace existing").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
+                                                                            this.save_custom_theme(pal.clone(), &nm, Some(&tid), window, cx);
                                                                         })))
                                                                     })
-                                                                    .child(Button::new("td-save").primary().small().label("Save anyway").on_click(cx.listener(move |this, _, _, cx| {
-                                                                        this.save_custom_theme((*palette).clone(), &name, None, cx);
+                                                                    .child(Button::new("td-save").primary().small().label("Save anyway").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
+                                                                        this.save_custom_theme((*palette).clone(), &name, None, window, cx);
                                                                     }))),
                                                             )
                                                     }
@@ -1905,7 +2100,7 @@ impl Render for SettingsView {
                                                             .small()
                                                             .label("Import theme")
                                                             .disabled(locked)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                .on_click(cx.listener(|this, _, window, cx| {
                                                                 if let Some(cb) = this.callbacks.on_import_theme.clone() {
                                                                     this.is_long_op_pending = true;
                                                                     cx.notify();
@@ -1924,6 +2119,7 @@ impl Render for SettingsView {
                                                                             }
                                                                             this.draft = imported;
                                                                             this.draft.custom_themes = (!merged.is_empty()).then_some(merged);
+                                                                            this.sync_controls_from_draft(window, cx);
                                                                             this.theme_message = Some("Theme imported into draft. Click Apply to save.".into());
                                                                         }
                                                                         Ok(None) => {}
@@ -2008,7 +2204,7 @@ impl Render for SettingsView {
                                                                 .child(
                                                                     div().flex().items_center().justify_between().gap_2()
                                                                         .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(file_label))
-                                                                        .child(Button::new("font-browse").outline().small().label("Browse").on_click(cx.listener(|this, _, window, cx| {
+                                                                        .child(Button::new("font-browse").outline().small().label("Browse").disabled(locked).on_click(cx.listener(|this, _, window, cx| {
                                                                             if let Some(pick) = &this.callbacks.on_pick_font
                                                                                 && let Some(path) = pick()
                                                                             {
@@ -2021,7 +2217,39 @@ impl Render for SettingsView {
                                                                         }))),
                                                                 )
                                                                 .child(Input::new(&self.font_family_input).disabled(locked))
-                                                                .child(Button::new("font-import-confirm").primary().small().label("Import font").on_click(cx.listener(|this, _, window, cx| {
+                                                                .child(
+                                                                    div().flex().flex_wrap().gap_1()
+                                                                        .children([("300", "300 Light"), ("400", "400 Regular"), ("700", "700 Bold"), ("900", "900 Black")].into_iter().map(|(w, label)| {
+                                                                            let active = self.import_font_weight == w;
+                                                                            Button::new(SharedString::from(format!("font-w-{w}")))
+                                                                                .outline()
+                                                                                .xsmall()
+                                                                                .label(label)
+                                                                                .disabled(locked)
+                                                                                .when(active, |b| b.bg(theme.background))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.import_font_weight = w.into();
+                                                                                    cx.notify();
+                                                                                }))
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    div().flex().gap_1()
+                                                                        .children(["normal", "italic"].into_iter().map(|st| {
+                                                                            let active = self.import_font_style == st;
+                                                                            Button::new(SharedString::from(format!("font-st-{st}")))
+                                                                                .outline()
+                                                                                .xsmall()
+                                                                                .label(st)
+                                                                                .disabled(locked)
+                                                                                .when(active, |b| b.bg(theme.background))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.import_font_style = st.into();
+                                                                                    cx.notify();
+                                                                                }))
+                                                                        })),
+                                                                )
+                                                                .child(Button::new("font-import-confirm").primary().small().label("Import font").disabled(locked).on_click(cx.listener(|this, _, window, cx| {
                                                                     let Some(src) = this.import_font_path.clone() else {
                                                                         this.import_font_error = Some("Please select a font file".into());
                                                                         cx.notify();
@@ -2169,10 +2397,7 @@ impl Render for SettingsView {
                                 .disabled(locked)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.draft = reset_settings_preserving_library(&this.draft);
-                                    this.note_width_slider.update(cx, |s, cx| s.set_value(DEFAULT_NOTE_WIDTH, window, cx));
-                                    this.tab_width_slider.update(cx, |s, cx| s.set_value(DEFAULT_TAB_WIDTH, window, cx));
-                                    this.line_height_input.update(cx, |s, cx| s.set_value(format!("{DEFAULT_LINE_HEIGHT}"), window, cx));
-                                    this.font_scale_input.update(cx, |s, cx| s.set_value(format!("{DEFAULT_FONT_SCALE}"), window, cx));
+                                    this.sync_controls_from_draft(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -2229,9 +2454,9 @@ impl Render for SettingsView {
                                     .disabled(locked)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if !this.is_locked()
-                                            && let Some(cb) = &this.callbacks.on_close
+                                            && let Some(cb) = this.callbacks.on_close.clone()
                                         {
-                                            cb(window, cx);
+                                            window.defer(cx, move |window, cx| cb(window, cx));
                                         }
                                     })),
                             )
@@ -2240,8 +2465,8 @@ impl Render for SettingsView {
                                     .primary()
                                     .label(if self.is_applying { "Applying…" } else { "Apply" })
                                     .disabled(!can_apply)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.handle_apply(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.handle_apply(window, cx);
                                     })),
                             ),
                     ),

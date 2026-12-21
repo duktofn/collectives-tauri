@@ -10,9 +10,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, px,
 };
 use serde_yaml::Value;
 
@@ -492,6 +492,7 @@ pub struct ChartEditorDialog {
     kind_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
     title_input: Entity<InputState>,
     yaml_editor: Entity<TextareaState>,
+    focus_handle: FocusHandle,
     on_save: Rc<dyn Fn(String) -> bool>,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
     _subs: Vec<Subscription>,
@@ -584,6 +585,13 @@ impl ChartEditorDialog {
             }),
         );
 
+        let focus_handle = cx.focus_handle();
+        if tab == ChartEditorTab::Yaml {
+            yaml_editor.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            focus_handle.focus(window, cx);
+        }
+
         Self {
             initial_source: source.clone(),
             tab,
@@ -595,6 +603,7 @@ impl ChartEditorDialog {
             kind_select,
             title_input,
             yaml_editor,
+            focus_handle,
             on_save: Rc::new(on_save),
             on_close: Rc::new(on_close),
             _subs: subs,
@@ -652,7 +661,21 @@ impl ChartEditorDialog {
             ChartEditorTab::Visual => match chart_draft_from_yaml(&self.yaml_source) {
                 Ok(d) => {
                     let title = d.title.clone();
+                    let kind_ix = match d.kind {
+                        ChartKind::Bar => 0,
+                        ChartKind::Line => 1,
+                        ChartKind::Area => 2,
+                        ChartKind::Pie => 3,
+                        ChartKind::Doughnut => 4,
+                    };
                     self.draft = d;
+                    self.kind_select.update(cx, |s, cx| {
+                        s.set_selected_index(
+                            Some(gpui_kit::component::IndexPath::default().row(kind_ix)),
+                            window,
+                            cx,
+                        );
+                    });
                     self.title_input
                         .update(cx, |s, cx| s.set_value(title, window, cx));
                     self.tab = ChartEditorTab::Visual;
@@ -676,7 +699,8 @@ impl ChartEditorDialog {
                 if next_yaml != self.initial_source {
                     (self.on_save)(next_yaml);
                 }
-                (self.on_close)(window, cx);
+                let on_close = self.on_close.clone();
+                window.defer(cx, move |window, cx| on_close(window, cx));
             }
             Err(err) => {
                 self.error = Some(err);
@@ -834,9 +858,27 @@ impl Render for ChartEditorDialog {
             .border_color(theme.border)
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" {
+                    cx.stop_propagation();
                     this.save_and_close(window, cx);
+                    return;
+                }
+                // Only handle tab arrow keys when the dialog shell (not a text input) owns focus.
+                if this.focus_handle.is_focused(window) {
+                    match key {
+                        "left" | "home" if this.tab != ChartEditorTab::Visual => {
+                            cx.stop_propagation();
+                            this.switch_tab(ChartEditorTab::Visual, window, cx);
+                        }
+                        "right" | "end" if this.tab != ChartEditorTab::Yaml => {
+                            cx.stop_propagation();
+                            this.switch_tab(ChartEditorTab::Yaml, window, cx);
+                        }
+                        _ => {}
+                    }
                 }
             }))
             // Header

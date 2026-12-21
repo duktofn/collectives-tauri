@@ -8,9 +8,9 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectStat
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, px,
 };
 
 use crate::theme::SimpleOption;
@@ -33,6 +33,7 @@ pub struct NoteLinkCandidatesDialog {
     pub candidates: Vec<NoteLinkCandidateItem>,
     pub active_index: usize,
     pub pending: bool,
+    focus_handle: Option<FocusHandle>,
     on_select: Rc<dyn Fn(NoteLinkCandidateItem, &mut Window, &mut App)>,
     on_cancel: Rc<dyn Fn(&mut Window, &mut App)>,
 }
@@ -49,6 +50,7 @@ impl NoteLinkCandidatesDialog {
             candidates,
             active_index: 0,
             pending: false,
+            focus_handle: None,
             on_select: Rc::new(on_select),
             on_cancel: Rc::new(on_cancel),
         }
@@ -56,8 +58,17 @@ impl NoteLinkCandidatesDialog {
 }
 
 impl Render for NoteLinkCandidatesDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let focus_handle = match &self.focus_handle {
+            Some(fh) => fh.clone(),
+            None => {
+                let fh = cx.focus_handle();
+                fh.focus(window, cx);
+                self.focus_handle = Some(fh.clone());
+                fh
+            }
+        };
         div()
             .w_full()
             .max_w(px(520.0))
@@ -70,34 +81,49 @@ impl Render for NoteLinkCandidatesDialog {
             .border_1()
             .border_color(theme.border)
             .shadow_lg()
+            .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
                 if this.pending {
+                    if matches!(key, "escape" | "enter" | "up" | "down" | "home" | "end") {
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 let len = this.candidates.len();
-                match event.keystroke.key.as_str() {
+                match key {
                     "down" if len > 0 => {
+                        cx.stop_propagation();
                         this.active_index = (this.active_index + 1).min(len - 1);
                         cx.notify();
                     }
                     "up" => {
+                        cx.stop_propagation();
                         this.active_index = this.active_index.saturating_sub(1);
                         cx.notify();
                     }
                     "home" => {
+                        cx.stop_propagation();
                         this.active_index = 0;
                         cx.notify();
                     }
                     "end" if len > 0 => {
+                        cx.stop_propagation();
                         this.active_index = len - 1;
                         cx.notify();
                     }
                     "enter" => {
+                        cx.stop_propagation();
                         if let Some(c) = this.candidates.get(this.active_index).cloned() {
-                            (this.on_select)(c, window, cx);
+                            let on_select = this.on_select.clone();
+                            window.defer(cx, move |window, cx| on_select(c, window, cx));
                         }
                     }
-                    "escape" => (this.on_cancel)(window, cx),
+                    "escape" => {
+                        cx.stop_propagation();
+                        let on_cancel = this.on_cancel.clone();
+                        window.defer(cx, move |window, cx| on_cancel(window, cx));
+                    }
                     _ => {}
                 }
             }))
@@ -148,7 +174,11 @@ impl Render for NoteLinkCandidatesDialog {
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_select)(item.clone(), window, cx);
+                                    let on_select = this.on_select.clone();
+                                    let chosen = item.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        on_select(chosen, window, cx);
+                                    });
                                 }
                             }))
                             .flex()
@@ -185,7 +215,8 @@ impl Render for NoteLinkCandidatesDialog {
                         .disabled(self.pending)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if !this.pending {
-                                (this.on_cancel)(window, cx);
+                                let on_cancel = this.on_cancel.clone();
+                                window.defer(cx, move |window, cx| on_cancel(window, cx));
                             }
                         })),
                 ),
@@ -219,6 +250,7 @@ pub struct RecoveryDialog {
     pub pending: bool,
     pub error: Option<String>,
     picker: Entity<SelectState<SearchableVec<SimpleOption>>>,
+    focus_handle: FocusHandle,
     on_restore: Rc<dyn Fn(RecoveryDraftItem) -> Result<(), String>>,
     on_discard: Rc<dyn Fn(RecoveryDraftItem, &mut Window, &mut App)>,
     on_later: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -257,12 +289,15 @@ impl RecoveryDialog {
                 cx.notify();
             }
         });
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
         Self {
             drafts,
             active_id,
             pending: false,
             error: None,
             picker,
+            focus_handle,
             on_restore: Rc::new(on_restore),
             on_discard: Rc::new(on_discard),
             on_later: Rc::new(on_later),
@@ -294,9 +329,14 @@ impl Render for RecoveryDialog {
             .border_1()
             .border_color(theme.border)
             .shadow_lg()
+            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.pending {
-                    (this.on_later)(window, cx);
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if !this.pending {
+                        let on_later = this.on_later.clone();
+                        window.defer(cx, move |window, cx| on_later(window, cx));
+                    }
                 }
             }))
             .child(
@@ -321,7 +361,8 @@ impl Render for RecoveryDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_later)(window, cx);
+                                    let on_later = this.on_later.clone();
+                                    window.defer(cx, move |window, cx| on_later(window, cx));
                                 }
                             })),
                     ),
@@ -410,7 +451,8 @@ impl Render for RecoveryDialog {
                                 .disabled(self.pending)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if !this.pending {
-                                        (this.on_later)(window, cx);
+                                        let on_later = this.on_later.clone();
+                                        window.defer(cx, move |window, cx| on_later(window, cx));
                                     }
                                 })),
                         )
@@ -422,7 +464,11 @@ impl Render for RecoveryDialog {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if !this.pending {
                                         this.error = None;
-                                        (this.on_discard)(discard_item.clone(), window, cx);
+                                        let on_discard = this.on_discard.clone();
+                                        let item = discard_item.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            on_discard(item, window, cx);
+                                        });
                                     }
                                 })),
                         )
@@ -586,7 +632,16 @@ pub fn apply_bulk_zip_resolution(
     conflicts: &[ZipConflictItem],
     res: ZipResolution,
 ) -> HashMap<String, ZipResolution> {
-    let mut map = HashMap::new();
+    merge_bulk_zip_resolution(&HashMap::new(), conflicts, res)
+}
+
+/// Merge bulk resolution into existing choices, preserving selections on conflicts that disallow `res`.
+pub fn merge_bulk_zip_resolution(
+    existing: &HashMap<String, ZipResolution>,
+    conflicts: &[ZipConflictItem],
+    res: ZipResolution,
+) -> HashMap<String, ZipResolution> {
+    let mut map = existing.clone();
     for c in conflicts {
         if c.allowed_resolutions.contains(&res) {
             map.insert(c.conflict_id.clone(), res);
@@ -619,6 +674,7 @@ pub struct ZipConflictDialog {
     pub resolutions: HashMap<String, ZipResolution>,
     pub validation_error: Option<String>,
     pub pending: bool,
+    focus_handle: Option<FocusHandle>,
     on_confirm: Rc<dyn Fn(HashMap<String, ZipResolution>, &mut Window, &mut App)>,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
 }
@@ -634,6 +690,7 @@ impl ZipConflictDialog {
             resolutions: HashMap::new(), // No default selections — user must decide.
             validation_error: None,
             pending: false,
+            focus_handle: None,
             on_confirm: Rc::new(on_confirm),
             on_close: Rc::new(on_close),
         }
@@ -641,8 +698,17 @@ impl ZipConflictDialog {
 }
 
 impl Render for ZipConflictDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let focus_handle = match &self.focus_handle {
+            Some(fh) => fh.clone(),
+            None => {
+                let fh = cx.focus_handle();
+                fh.focus(window, cx);
+                self.focus_handle = Some(fh.clone());
+                fh
+            }
+        };
         div()
             .w_full()
             .max_w(px(650.0))
@@ -654,9 +720,14 @@ impl Render for ZipConflictDialog {
             .border_color(theme.border)
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.pending {
-                    (this.on_close)(window, cx);
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if !this.pending {
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
+                    }
                 }
             }))
             .child(
@@ -677,7 +748,8 @@ impl Render for ZipConflictDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_close)(window, cx);
+                                    let on_close = this.on_close.clone();
+                                    window.defer(cx, move |window, cx| on_close(window, cx));
                                 }
                             })),
                     ),
@@ -718,17 +790,17 @@ impl Render for ZipConflictDialog {
                                     .flex()
                                     .gap_2()
                                     .child(Button::new("zip-all-ow").outline().xsmall().label("Overwrite").disabled(self.pending).on_click(cx.listener(|this, _, _, cx| {
-                                        this.resolutions = apply_bulk_zip_resolution(&this.conflicts, ZipResolution::Overwrite);
+                                        this.resolutions = merge_bulk_zip_resolution(&this.resolutions, &this.conflicts, ZipResolution::Overwrite);
                                         this.validation_error = None;
                                         cx.notify();
                                     })))
                                     .child(Button::new("zip-all-rn").outline().xsmall().label("Rename (Auto Suffix)").disabled(self.pending).on_click(cx.listener(|this, _, _, cx| {
-                                        this.resolutions = apply_bulk_zip_resolution(&this.conflicts, ZipResolution::Rename);
+                                        this.resolutions = merge_bulk_zip_resolution(&this.resolutions, &this.conflicts, ZipResolution::Rename);
                                         this.validation_error = None;
                                         cx.notify();
                                     })))
                                     .child(Button::new("zip-all-sk").outline().xsmall().label("Skip").disabled(self.pending).on_click(cx.listener(|this, _, _, cx| {
-                                        this.resolutions = apply_bulk_zip_resolution(&this.conflicts, ZipResolution::Skip);
+                                        this.resolutions = merge_bulk_zip_resolution(&this.resolutions, &this.conflicts, ZipResolution::Skip);
                                         this.validation_error = None;
                                         cx.notify();
                                     }))),
@@ -811,7 +883,8 @@ impl Render for ZipConflictDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_close)(window, cx);
+                                    let on_close = this.on_close.clone();
+                                    window.defer(cx, move |window, cx| on_close(window, cx));
                                 }
                             })),
                     )
@@ -825,7 +898,13 @@ impl Render for ZipConflictDialog {
                                     return;
                                 }
                                 match validate_zip_resolutions(&this.conflicts, &this.resolutions) {
-                                    Ok(()) => (this.on_confirm)(this.resolutions.clone(), window, cx),
+                                    Ok(()) => {
+                                        let on_confirm = this.on_confirm.clone();
+                                        let res = this.resolutions.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            on_confirm(res, window, cx);
+                                        });
+                                    }
                                     Err(err) => {
                                         this.validation_error = Some(err);
                                         cx.notify();
@@ -852,6 +931,7 @@ pub struct MoveEntryDialog {
     pub options: Vec<MoveTargetOption>,
     pub selected_id: String,
     pub pending: bool,
+    focus_handle: Option<FocusHandle>,
     on_confirm: Rc<dyn Fn(String, &mut Window, &mut App)>,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
 }
@@ -871,15 +951,30 @@ impl MoveEntryDialog {
             options,
             selected_id: initial_id.into(),
             pending: false,
+            focus_handle: None,
             on_confirm: Rc::new(on_confirm),
             on_close: Rc::new(on_close),
         }
     }
+
+    fn has_valid_selection(&self) -> bool {
+        self.options.iter().any(|o| o.id == self.selected_id)
+    }
 }
 
 impl Render for MoveEntryDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let can_confirm = !self.pending && self.has_valid_selection();
+        let focus_handle = match &self.focus_handle {
+            Some(fh) => fh.clone(),
+            None => {
+                let fh = cx.focus_handle();
+                fh.focus(window, cx);
+                self.focus_handle = Some(fh.clone());
+                fh
+            }
+        };
         div()
             .w_full()
             .max_w(px(440.0))
@@ -889,14 +984,22 @@ impl Render for MoveEntryDialog {
             .border_color(theme.border)
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.pending {
-                    return;
-                }
-                if event.keystroke.key == "enter" {
-                    (this.on_confirm)(this.selected_id.clone(), window, cx);
-                } else if event.keystroke.key == "escape" {
-                    (this.on_close)(window, cx);
+                let key = event.keystroke.key.as_str();
+                if key == "enter" {
+                    cx.stop_propagation();
+                    if !this.pending && this.has_valid_selection() {
+                        let on_confirm = this.on_confirm.clone();
+                        let selected = this.selected_id.clone();
+                        window.defer(cx, move |window, cx| on_confirm(selected, window, cx));
+                    }
+                } else if key == "escape" {
+                    cx.stop_propagation();
+                    if !this.pending {
+                        let on_close = this.on_close.clone();
+                        window.defer(cx, move |window, cx| on_close(window, cx));
+                    }
                 }
             }))
             .child(
@@ -978,7 +1081,8 @@ impl Render for MoveEntryDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_close)(window, cx);
+                                    let on_close = this.on_close.clone();
+                                    window.defer(cx, move |window, cx| on_close(window, cx));
                                 }
                             })),
                     )
@@ -986,10 +1090,14 @@ impl Render for MoveEntryDialog {
                         Button::new("move-confirm")
                             .primary()
                             .label("Confirm")
-                            .disabled(self.pending)
+                            .disabled(!can_confirm)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.pending {
-                                    (this.on_confirm)(this.selected_id.clone(), window, cx);
+                                if !this.pending && this.has_valid_selection() {
+                                    let on_confirm = this.on_confirm.clone();
+                                    let selected = this.selected_id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        on_confirm(selected, window, cx);
+                                    });
                                 }
                             })),
                     ),
@@ -1002,6 +1110,7 @@ pub struct MoveRelinkPromptDialog {
     pub file_name: String,
     pub new_path: String,
     pub pending: bool,
+    focus_handle: Option<FocusHandle>,
     on_update: Rc<dyn Fn(&mut Window, &mut App)>,
     on_remove: Rc<dyn Fn(&mut Window, &mut App)>,
     on_later: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -1019,6 +1128,7 @@ impl MoveRelinkPromptDialog {
             file_name: file_name.into(),
             new_path: new_path.into(),
             pending: false,
+            focus_handle: None,
             on_update: Rc::new(on_update),
             on_remove: Rc::new(on_remove),
             on_later: Rc::new(on_later),
@@ -1027,8 +1137,17 @@ impl MoveRelinkPromptDialog {
 }
 
 impl Render for MoveRelinkPromptDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let focus_handle = match &self.focus_handle {
+            Some(fh) => fh.clone(),
+            None => {
+                let fh = cx.focus_handle();
+                fh.focus(window, cx);
+                self.focus_handle = Some(fh.clone());
+                fh
+            }
+        };
         div()
             .w_full()
             .max_w(px(460.0))
@@ -1038,9 +1157,14 @@ impl Render for MoveRelinkPromptDialog {
             .border_color(theme.border)
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.pending {
-                    (this.on_later)(window, cx);
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if !this.pending {
+                        let on_later = this.on_later.clone();
+                        window.defer(cx, move |window, cx| on_later(window, cx));
+                    }
                 }
             }))
             .child(
@@ -1090,7 +1214,8 @@ impl Render for MoveRelinkPromptDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_remove)(window, cx);
+                                    let on_remove = this.on_remove.clone();
+                                    window.defer(cx, move |window, cx| on_remove(window, cx));
                                 }
                             })),
                     ),
@@ -1112,7 +1237,8 @@ impl Render for MoveRelinkPromptDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_later)(window, cx);
+                                    let on_later = this.on_later.clone();
+                                    window.defer(cx, move |window, cx| on_later(window, cx));
                                 }
                             })),
                     )
@@ -1123,7 +1249,8 @@ impl Render for MoveRelinkPromptDialog {
                             .disabled(self.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if !this.pending {
-                                    (this.on_update)(window, cx);
+                                    let on_update = this.on_update.clone();
+                                    window.defer(cx, move |window, cx| on_update(window, cx));
                                 }
                             })),
                     ),

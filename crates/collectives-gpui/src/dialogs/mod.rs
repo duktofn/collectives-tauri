@@ -17,7 +17,8 @@ pub use conflict_dialogs::{
     MoveEntryDialog, MoveRelinkPromptDialog, MoveTargetOption, NoteLinkCandidateItem,
     NoteLinkCandidatesDialog, RECOVERY_PREVIEW_MAX_CHARS, RecoveryDialog, RecoveryDraftItem,
     ZipConflictDialog, ZipConflictItem, ZipResolution, apply_bulk_zip_resolution,
-    render_editor_conflict_banner, truncate_recovery_preview, validate_zip_resolutions,
+    merge_bulk_zip_resolution, render_editor_conflict_banner, truncate_recovery_preview,
+    validate_zip_resolutions,
 };
 pub use modal_layer::{
     APP_NOTICE_MAX_WIDTH, APP_NOTICE_TOP_OFFSET, AnnouncementPriority, AnnouncementRecord,
