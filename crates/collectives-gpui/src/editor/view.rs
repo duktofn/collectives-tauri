@@ -35,8 +35,8 @@ use crate::editor::highlight::{
 use crate::editor::html_preview::render_standalone_html_preview;
 use crate::editor::markdown::{
     MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks, build_live_markdown_decorations,
-    build_markdown_text_view, extract_outline_headings, normalize_draft_on_exit,
-    parse_markdown_blocks,
+    build_markdown_text_view_cached, dedent_list_item_for_render, extract_outline_headings,
+    normalize_draft_on_exit, parse_markdown_blocks,
 };
 use crate::editor::slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,
@@ -46,7 +46,7 @@ use crate::editor::slash_menu::{
 use crate::editor::table::{InteractiveTableWidget, TableWidgetEvent};
 use crate::editor::wikilink::{
     WIKILINK_URI_PREFIX, WikiLinkPreviewData, WikiLinkStatus, WikiLinkToken, decode_wikilink_href,
-    find_fragment_line,
+    find_fragment_line, preprocess_markdown_for_text_view,
 };
 use crate::types::{
     DocumentFileKind, EditorMode, OutlineHeading, ThemeTokens, WikiLinkFragment, is_html_file_path,
@@ -62,11 +62,14 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px, relative, transparent_black,
 };
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -248,6 +251,9 @@ pub struct EditorView {
     // Cached interactive block widgets (keyed by block start byte)
     table_widgets: HashMap<usize, Entity<InteractiveTableWidget>>,
     chart_widgets: HashMap<usize, Entity<ChartBlockView>>,
+    /// Preprocessed Markdown cache keyed by `(block_slice_hash, render_version)` so scroll/hover
+    /// frames never re-run WikiLink/block-ID preprocessing regexes on unchanged blocks.
+    block_markdown_cache: HashMap<u64, SharedString>,
     widget_subscriptions: Vec<Subscription>,
     source_editor_subscription: Subscription,
     _active_block_subscription: Subscription,
@@ -301,7 +307,6 @@ impl EditorView {
                 .line_number(false)
                 .placeholder("Type Markdown or '/' for commands…");
             state.set_highlighter_factory(collectives_highlighter_factory(), cx);
-            state.set_highlighter("markdown", cx);
             state
         });
 
@@ -394,6 +399,7 @@ impl EditorView {
             suppress_editor_sync: false,
             table_widgets: HashMap::new(),
             chart_widgets: HashMap::new(),
+            block_markdown_cache: HashMap::new(),
             widget_subscriptions: Vec::new(),
             source_editor_subscription: src_sub,
             _active_block_subscription: blk_sub,
@@ -442,6 +448,7 @@ impl EditorView {
         self.redo_stack.clear();
         self.table_widgets.clear();
         self.chart_widgets.clear();
+        self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         self.rebuild_derived_state();
 
@@ -543,6 +550,7 @@ impl EditorView {
     ) {
         self.wikilink_status_resolver = resolver;
         self.render_version = self.render_version.wrapping_add(1);
+        self.block_markdown_cache.clear();
         cx.notify();
     }
 
@@ -603,6 +611,7 @@ impl EditorView {
         self.rebuild_derived_state();
         self.table_widgets.clear();
         self.chart_widgets.clear();
+        self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         cx.notify();
     }
@@ -774,6 +783,10 @@ impl EditorView {
             .unwrap_or(block_text.len())
             .min(block_text.len());
         let block_start = block.range.start;
+        let is_code_like = matches!(
+            block.kind,
+            MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter
+        );
 
         self.active_block_index = Some(block_index);
         self.active_block_last_cursor = caret;
@@ -781,6 +794,9 @@ impl EditorView {
 
         self.suppress_editor_sync = true;
         self.active_block_editor.update(cx, |state, cx| {
+            // Use syntax highlighting only for fenced code / frontmatter blocks; prose, headings,
+            // lists, and blockquotes use our Obsidian-style Live Preview decoration engine.
+            state.set_highlighter(if is_code_like { "markdown" } else { "" }, cx);
             state.set_value(block_text, window, cx);
             state.set_selected_range(caret..caret, cx);
             state.focus(window, cx);
@@ -825,6 +841,11 @@ impl EditorView {
 
         let old_slice = &self.source[block.range.clone()];
         if old_slice != new_block_text {
+            let may_affect_outline = matches!(block.kind, MarkdownBlockKind::Heading { .. })
+                || old_slice.contains('#')
+                || new_block_text.contains('#')
+                || new_block_text.contains("===")
+                || new_block_text.contains("---");
             let mut next_source = String::with_capacity(
                 self.source.len() - (block.range.end - block.range.start) + new_block_text.len(),
             );
@@ -842,7 +863,9 @@ impl EditorView {
                 later.range.start = (later.range.start as isize + shift).max(0) as usize;
                 later.range.end = (later.range.end as isize + shift).max(0) as usize;
             }
-            self.outline_headings = extract_outline_headings(&self.source);
+            if may_affect_outline {
+                self.outline_headings = extract_outline_headings(&self.source);
+            }
             self.emit_content_changed(cx);
         } else {
             self.selection = (block.range.start + sel.start)..(block.range.start + sel.end);
@@ -1188,7 +1211,9 @@ impl EditorView {
     ) -> Entity<InteractiveTableWidget> {
         let key = table.from;
         if let Some(existing) = self.table_widgets.get(&key) {
-            existing.update(cx, |w, cx| w.sync_table(table.clone(), read_only, cx));
+            if !existing.read(cx).matches_table(table, read_only) {
+                existing.update(cx, |w, cx| w.sync_table(table.clone(), read_only, cx));
+            }
             return existing.clone();
         }
         let widget = cx.new(|_| InteractiveTableWidget::new(table.clone(), read_only));
@@ -1227,16 +1252,24 @@ impl EditorView {
         let key = block_range.start;
         let session_key = self.session_key.clone();
         if let Some(existing) = self.chart_widgets.get(&key) {
-            existing.update(cx, |w, cx| {
-                w.sync(
-                    session_key,
-                    block_range.clone(),
-                    yaml_range.clone(),
-                    yaml.to_string(),
-                    read_only,
-                    cx,
-                )
-            });
+            if !existing.read(cx).matches_state(
+                &session_key,
+                &block_range,
+                &yaml_range,
+                yaml,
+                read_only,
+            ) {
+                existing.update(cx, |w, cx| {
+                    w.sync(
+                        session_key,
+                        block_range.clone(),
+                        yaml_range.clone(),
+                        yaml.to_string(),
+                        read_only,
+                        cx,
+                    )
+                });
+            }
             return existing.clone();
         }
         let widget = cx.new(|_| {
@@ -1386,60 +1419,197 @@ impl EditorView {
         }
     }
 
+    fn cached_preprocessed_markdown(&mut self, render_slice: &str) -> SharedString {
+        let mut hasher = DefaultHasher::new();
+        self.render_version.hash(&mut hasher);
+        render_slice.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(cached) = self.block_markdown_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.block_markdown_cache.len() > 2048 {
+            self.block_markdown_cache.clear();
+        }
+        let resolver = self.wikilink_status_resolver.clone();
+        let processed = SharedString::from(preprocess_markdown_for_text_view(
+            render_slice,
+            move |name| (resolver)(name),
+        ));
+        self.block_markdown_cache.insert(key, processed.clone());
+        processed
+    }
+
+    fn block_top_margin(
+        prev_kind: Option<&MarkdownBlockKind>,
+        kind: &MarkdownBlockKind,
+    ) -> gpui_kit::Pixels {
+        if prev_kind.is_none() {
+            return px(0.0);
+        }
+        match (prev_kind, kind) {
+            (Some(MarkdownBlockKind::ListItem { .. }), MarkdownBlockKind::ListItem { .. }) => {
+                px(1.0)
+            }
+            (_, MarkdownBlockKind::Heading { level: 1, .. }) => px(20.0),
+            (_, MarkdownBlockKind::Heading { level: 2, .. }) => px(16.0),
+            (_, MarkdownBlockKind::Heading { .. }) => px(12.0),
+            _ => px(8.0),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Render Surfaces
     // -----------------------------------------------------------------------
 
     fn render_write_live_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let blocks = self.blocks.clone();
         let active_idx = self.active_block_index;
+        let note_width_px = self.theme_tokens.note_width.max(480.0);
         let max_width = if self.theme_tokens.note_layout_wide {
             None
         } else {
-            Some(px(self.theme_tokens.note_width.max(480.0)))
+            Some(px(note_width_px))
         };
         let is_markdown = self.file_kind == DocumentFileKind::Markdown;
         let read_only = self.read_only;
         let weak_paste = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
+        let theme = cx.theme();
+        let body_font = theme.font_family.clone();
+        let mono_font = theme.mono_font_family.clone();
+        let base_font_px: f32 = theme.font_size.into();
+        let mono_font_px: f32 = theme.mono_font_size.into();
+        let border_color = theme.border;
+        let code_edit_bg = theme.secondary.opacity(0.45);
+        let prose_line_height = self.theme_tokens.line_height.clamp(1.3, 2.2);
 
         let mut scroll_container = div()
             .id("editor-live-scroll")
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .px(px(40.0))
             .pt(px(24.0))
             .pb(px(88.0));
 
-        let wrap_width = |el: AnyElement| -> AnyElement {
+        let wrap_width = |el: AnyElement, top_margin: gpui_kit::Pixels| -> AnyElement {
+            let mut row = div().w_full().mt(top_margin);
             if let Some(w) = max_width {
-                div()
-                    .w_full()
-                    .max_w(w)
-                    .mx_auto()
-                    .child(el)
-                    .into_any_element()
-            } else {
-                div().w_full().child(el).into_any_element()
+                row = row.max_w(w).mx_auto();
             }
+            row.child(el).into_any_element()
         };
 
-        for block in blocks {
-            let block_idx = block.index;
+        let block_count = self.blocks.len();
+        for i in 0..block_count {
+            let block_idx = self.blocks[i].index;
+            let block_range = self.blocks[i].range.clone();
+            let top_margin = {
+                let prev = i
+                    .checked_sub(1)
+                    .and_then(|p| self.blocks.get(p))
+                    .map(|b| &b.kind);
+                Self::block_top_margin(prev, &self.blocks[i].kind)
+            };
             let is_active = active_idx == Some(block_idx);
 
             if is_active {
-                let block_slice = &self.source[block.range.clone()];
-                let line_count = block_slice.split('\n').count().max(1);
-                let editor_height = px(((line_count as f32) * 24.0 + 16.0).clamp(40.0, 480.0));
+                let block_slice = &self.source[block_range.clone()];
+                let (
+                    font_family,
+                    font_size_px,
+                    line_height_ratio,
+                    font_weight,
+                    is_code_like,
+                    is_quote,
+                ) = match &self.blocks[i].kind {
+                    MarkdownBlockKind::Heading { level, .. } => {
+                        let scale = match level {
+                            1 => 1.85_f32,
+                            2 => 1.45,
+                            3 => 1.22,
+                            _ => 1.08,
+                        };
+                        let weight = match level {
+                            1 => FontWeight::EXTRA_BOLD,
+                            2 => FontWeight::BOLD,
+                            _ => FontWeight::SEMIBOLD,
+                        };
+                        let lh = match level {
+                            1 => 1.3,
+                            2 => 1.35,
+                            _ => 1.4,
+                        };
+                        (
+                            body_font.clone(),
+                            (base_font_px * scale).clamp(13.0, 44.0),
+                            lh,
+                            weight,
+                            false,
+                            false,
+                        )
+                    }
+                    MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => (
+                        mono_font.clone(),
+                        mono_font_px,
+                        1.5,
+                        FontWeight::NORMAL,
+                        true,
+                        false,
+                    ),
+                    MarkdownBlockKind::Blockquote { .. } => (
+                        body_font.clone(),
+                        base_font_px,
+                        prose_line_height,
+                        FontWeight::NORMAL,
+                        false,
+                        true,
+                    ),
+                    _ => (
+                        body_font.clone(),
+                        base_font_px,
+                        prose_line_height,
+                        FontWeight::NORMAL,
+                        false,
+                        false,
+                    ),
+                };
+
+                // Compute exact auto-grow height from wrapped display rows (no inner scrollbar!).
+                let approx_cols = ((note_width_px / (font_size_px * 0.56)).max(24.0)) as usize;
+                let estimated_rows: usize = block_slice
+                    .split('\n')
+                    .map(|line| {
+                        let chars = line.chars().count();
+                        if chars == 0 {
+                            1
+                        } else {
+                            chars.div_ceil(approx_cols)
+                        }
+                    })
+                    .sum::<usize>()
+                    .max(1);
+                let measured_rows = self
+                    .active_block_editor
+                    .read(cx)
+                    .display_map()
+                    .wrap_row_count()
+                    .max(1);
+                let total_rows = measured_rows.max(estimated_rows);
+                let editor_height =
+                    px(((total_rows as f32) * (font_size_px * line_height_ratio) + 14.0).max(32.0));
+
                 let active_editor = Editor::new(&self.active_block_editor)
                     .h(editor_height)
                     .appearance(false)
                     .bordered(false)
+                    .bg(transparent_black())
+                    .font_family(font_family)
+                    .text_size(px(font_size_px))
+                    .font_weight(font_weight)
+                    .line_height(relative(line_height_ratio))
                     .readonly(read_only)
                     .context_menu({
                         let weak_menu = weak_menu.clone();
@@ -1481,49 +1651,79 @@ impl EditorView {
                         }
                     });
 
-                scroll_container = scroll_container.child(wrap_width(
-                    div()
-                        .id(("live-block-active", block_idx))
-                        .w_full()
-                        .rounded_md()
-                        .bg(cx.theme().secondary.opacity(0.35))
-                        .px_2()
-                        .py_1()
-                        .child(active_editor)
-                        .into_any_element(),
-                ));
+                // Obsidian Live Preview: seamless, borderless, transparent in-place editing
+                // (no dark card or inner box except a subtle surface for fenced code/frontmatter).
+                let active_wrapper = div()
+                    .id(("live-block-active", block_idx))
+                    .w_full()
+                    .when(is_code_like, |el| {
+                        el.rounded_md().bg(code_edit_bg).px_2().py_1()
+                    })
+                    .when(is_quote, |el| {
+                        el.border_l_2().border_color(border_color).pl_3()
+                    })
+                    .child(active_editor)
+                    .into_any_element();
+
+                scroll_container = scroll_container.child(wrap_width(active_wrapper, top_margin));
                 continue;
             }
 
-            // Inactive block renders live in real time using built-in GPUI components!
-            match &block.kind {
+            // Inactive block renders live in real time using cached built-in GPUI components!
+            match self.blocks[i].kind.clone() {
                 MarkdownBlockKind::Table(table) => {
-                    let widget = self.ensure_table_widget(table, false, cx);
+                    let widget = self.ensure_table_widget(&table, false, cx);
                     scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element()));
+                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
                 }
                 MarkdownBlockKind::Chart {
                     yaml_range, yaml, ..
                 } => {
-                    let widget = self.ensure_chart_widget(
-                        block.range.clone(),
-                        yaml_range.clone(),
-                        yaml,
-                        false,
-                        cx,
-                    );
+                    let widget =
+                        self.ensure_chart_widget(block_range, yaml_range, &yaml, false, cx);
                     scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element()));
+                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
                 }
-                _ => {
-                    let slice = self.source[block.range.clone()].to_string();
-                    let hooks = self.make_text_view_hooks(block.range.start, false, cx);
-                    let tv = build_markdown_text_view(
+                MarkdownBlockKind::ListItem { indent_spaces } => {
+                    let raw_slice = self.source[block_range.clone()].to_string();
+                    let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
+                    let processed = self.cached_preprocessed_markdown(&render_slice);
+                    let hooks = self.make_text_view_hooks(block_range.start, false, cx);
+                    let tv = build_markdown_text_view_cached(
                         (
                             "live-md-block",
                             block_idx + self.render_version as usize * 10_000,
                         ),
-                        &slice,
+                        &raw_slice,
+                        processed,
+                        hooks,
+                    );
+                    let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
+                    scroll_container = scroll_container.child(wrap_width(
+                        div()
+                            .id(("live-block-rendered", block_idx))
+                            .w_full()
+                            .pl(px(indent_px))
+                            .cursor_text()
+                            .child(tv)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_block(block_idx, None, window, cx);
+                            }))
+                            .into_any_element(),
+                        top_margin,
+                    ));
+                }
+                _ => {
+                    let raw_slice = self.source[block_range.clone()].to_string();
+                    let processed = self.cached_preprocessed_markdown(&raw_slice);
+                    let hooks = self.make_text_view_hooks(block_range.start, false, cx);
+                    let tv = build_markdown_text_view_cached(
+                        (
+                            "live-md-block",
+                            block_idx + self.render_version as usize * 10_000,
+                        ),
+                        &raw_slice,
+                        processed,
                         hooks,
                     );
                     // Use `on_click` (not `on_mouse_down`) so interactive children inside `TextView`
@@ -1534,13 +1734,12 @@ impl EditorView {
                             .id(("live-block-rendered", block_idx))
                             .w_full()
                             .cursor_text()
-                            .rounded_sm()
-                            .px_1()
                             .child(tv)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate_block(block_idx, None, window, cx);
                             }))
                             .into_any_element(),
+                        top_margin,
                     ));
                 }
             }
@@ -1558,13 +1757,13 @@ impl EditorView {
                     this.activate_block(last_idx, None, window, cx);
                 }))
                 .into_any_element(),
+            px(8.0),
         ));
 
         scroll_container.into_any_element()
     }
 
     fn render_read_markdown_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let blocks = self.blocks.clone();
         let max_width = if self.theme_tokens.note_layout_wide {
             None
         } else {
@@ -1576,58 +1775,85 @@ impl EditorView {
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .px(px(40.0))
             .pt(px(24.0))
             .pb(px(88.0));
 
-        let wrap_width = |el: AnyElement| -> AnyElement {
+        let wrap_width = |el: AnyElement, top_margin: gpui_kit::Pixels| -> AnyElement {
+            let mut row = div().w_full().mt(top_margin);
             if let Some(w) = max_width {
-                div()
-                    .w_full()
-                    .max_w(w)
-                    .mx_auto()
-                    .child(el)
-                    .into_any_element()
-            } else {
-                div().w_full().child(el).into_any_element()
+                row = row.max_w(w).mx_auto();
             }
+            row.child(el).into_any_element()
         };
 
-        for block in blocks {
-            match &block.kind {
+        let block_count = self.blocks.len();
+        for i in 0..block_count {
+            let block_idx = self.blocks[i].index;
+            let block_range = self.blocks[i].range.clone();
+            let top_margin = {
+                let prev = i
+                    .checked_sub(1)
+                    .and_then(|p| self.blocks.get(p))
+                    .map(|b| &b.kind);
+                Self::block_top_margin(prev, &self.blocks[i].kind)
+            };
+
+            match self.blocks[i].kind.clone() {
                 MarkdownBlockKind::Table(table) => {
-                    let widget = self.ensure_table_widget(table, true, cx);
+                    let widget = self.ensure_table_widget(&table, true, cx);
                     scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element()));
+                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
                 }
                 MarkdownBlockKind::Chart {
                     yaml_range, yaml, ..
                 } => {
-                    let widget = self.ensure_chart_widget(
-                        block.range.clone(),
-                        yaml_range.clone(),
-                        yaml,
-                        true,
-                        cx,
-                    );
+                    let widget = self.ensure_chart_widget(block_range, yaml_range, &yaml, true, cx);
                     scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element()));
+                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
                 }
-                _ => {
-                    let slice = self.source[block.range.clone()].to_string();
-                    let hooks = self.make_text_view_hooks(block.range.start, true, cx);
-                    let tv = build_markdown_text_view(
+                MarkdownBlockKind::ListItem { indent_spaces } => {
+                    let raw_slice = self.source[block_range.clone()].to_string();
+                    let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
+                    let processed = self.cached_preprocessed_markdown(&render_slice);
+                    let hooks = self.make_text_view_hooks(block_range.start, true, cx);
+                    let tv = build_markdown_text_view_cached(
                         (
                             "read-md-block",
-                            block.index + self.render_version as usize * 10_000,
+                            block_idx + self.render_version as usize * 10_000,
                         ),
-                        &slice,
+                        &raw_slice,
+                        processed,
                         hooks,
                     );
-                    scroll_container = scroll_container.child(wrap_width(tv.into_any_element()));
+                    let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
+                    scroll_container = scroll_container.child(wrap_width(
+                        div()
+                            .w_full()
+                            .pl(px(indent_px))
+                            .child(tv)
+                            .into_any_element(),
+                        top_margin,
+                    ));
+                }
+                _ => {
+                    let raw_slice = self.source[block_range.clone()].to_string();
+                    let processed = self.cached_preprocessed_markdown(&raw_slice);
+                    let hooks = self.make_text_view_hooks(block_range.start, true, cx);
+                    let tv = build_markdown_text_view_cached(
+                        (
+                            "read-md-block",
+                            block_idx + self.render_version as usize * 10_000,
+                        ),
+                        &raw_slice,
+                        processed,
+                        hooks,
+                    );
+                    scroll_container =
+                        scroll_container.child(wrap_width(tv.into_any_element(), top_margin));
                 }
             }
         }
@@ -1640,12 +1866,15 @@ impl EditorView {
         let is_markdown = self.file_kind == DocumentFileKind::Markdown;
         let weak_paste = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
+        let editor_bg = cx.theme().background;
 
         div()
             .size_full()
+            .bg(editor_bg)
             .child(
                 Editor::new(&self.source_editor)
                     .size_full()
+                    .bg(editor_bg)
                     .appearance(false)
                     .bordered(false)
                     .readonly(read_only)
@@ -2067,6 +2296,14 @@ impl EditorView {
                     cx.stop_propagation();
                 }
             }
+        }
+
+        // Refresh `DEC-001` active syntax delimiter highlights after arrow/home/end cursor movement
+        if self.mode == EditorMode::EditRender
+            && self.active_block_index.is_some()
+            && matches!(key, "left" | "right" | "up" | "down" | "home" | "end")
+        {
+            self.update_active_block_decorations(cx);
         }
     }
     #[inline(never)]

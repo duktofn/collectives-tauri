@@ -38,8 +38,8 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Decorations, Div, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb, transparent_black,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -56,10 +56,82 @@ pub const HOVER_REVEAL_DELAY: Duration = Duration::from_millis(65);
 pub const HOVER_HIDE_DELAY: Duration = Duration::from_millis(200);
 /// Right Outline/Backlinks island width (`260px`) matching `workspace-polish.css`.
 pub const REFERENCE_PANEL_WIDTH: f32 = 260.0;
+/// Smooth open/close and hover-reveal slide animation duration (`200ms`).
+pub const SIDEBAR_ANIMATION_DURATION: Duration = Duration::from_millis(200);
 /// Maximum headings extracted for the Outline tab (`Editor.tsx`).
 pub const MAX_OUTLINE_HEADINGS: usize = 500;
 /// Maximum backlinks shown in the Backlinks tab (`Editor.tsx`).
 pub const MAX_BACKLINKS: usize = 100;
+
+/// Cubic ease-out interpolation curve `1 - (1 - t)^3`, clamped to `[0.0, 1.0]`.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    let inv = 1.0 - clamped;
+    1.0 - inv * inv * inv
+}
+
+/// Lightweight 60fps panel animation state machine with zero work when settled.
+#[derive(Debug, Clone)]
+pub struct PanelTransition {
+    pub current: f32,
+    pub from: f32,
+    pub target: f32,
+    pub started_at: Option<Instant>,
+    pub duration: Duration,
+}
+
+impl PanelTransition {
+    pub fn settled(open: bool) -> Self {
+        let v = if open { 1.0 } else { 0.0 };
+        Self {
+            current: v,
+            from: v,
+            target: v,
+            started_at: None,
+            duration: SIDEBAR_ANIMATION_DURATION,
+        }
+    }
+
+    /// Start animating toward `open` (`1.0`) or closed (`0.0`). Returns `true` if a new
+    /// transition was started.
+    pub fn set_target(&mut self, open: bool, now: Instant) -> bool {
+        let next = if open { 1.0 } else { 0.0 };
+        if (self.target - next).abs() < f32::EPSILON {
+            return false;
+        }
+        self.from = self.current;
+        self.target = next;
+        self.started_at = Some(now);
+        true
+    }
+
+    /// Advance the transition to `now`. Returns `true` while still animating, `false` once settled.
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let Some(started_at) = self.started_at else {
+            return false;
+        };
+        let dur_secs = self.duration.as_secs_f32().max(0.001);
+        let raw_t =
+            (now.saturating_duration_since(started_at).as_secs_f32() / dur_secs).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(raw_t);
+        self.current = self.from + (self.target - self.from) * eased;
+        if raw_t >= 1.0 {
+            self.current = self.target;
+            self.started_at = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.current > 0.005 || self.target > 0.5
+    }
+}
 
 /// Compute the island outer padding / gap (`12px`, or `8px` when viewport ≤ `900px`).
 pub fn island_gap_for_viewport(viewport_width: f32) -> f32 {
@@ -117,7 +189,7 @@ impl HoverRevealState {
         sidebar_top: f32,
         sidebar_bottom: f32,
     ) -> bool {
-        x >= 0.0 && x <= sidebar_right + 10.0 && y >= sidebar_top - 8.0 && y <= sidebar_bottom + 8.0
+        x >= 0.0 && x <= sidebar_right + 18.0 && y >= sidebar_top - 8.0 && y <= sidebar_bottom + 8.0
     }
 
     pub fn is_suppressed(&self) -> bool {
@@ -695,6 +767,10 @@ pub struct CollectivesShellView {
     resize_drag_start_x: f32,
     resize_drag_start_width: f32,
     hover_reveal: HoverRevealState,
+    docked_sidebar_anim: PanelTransition,
+    peek_sidebar_anim: PanelTransition,
+    reference_panel_anim: PanelTransition,
+    animation_task: Option<Task<()>>,
     collection_picker_open: bool,
     inline_edit: Option<InlineTreeEdit>,
     inline_edit_input: Option<Entity<InputState>>,
@@ -775,6 +851,10 @@ impl CollectivesShellView {
             resize_drag_start_x: 0.0,
             resize_drag_start_width: sidebar_width,
             hover_reveal: HoverRevealState::new(false, hover_enabled),
+            docked_sidebar_anim: PanelTransition::settled(true),
+            peek_sidebar_anim: PanelTransition::settled(false),
+            reference_panel_anim: PanelTransition::settled(false),
+            animation_task: None,
             collection_picker_open: false,
             inline_edit: None,
             inline_edit_input: None,
@@ -976,8 +1056,12 @@ impl CollectivesShellView {
         self.startup_progress = store.startup.progress.clone();
         self.theme_tokens = tokens;
         let hover_enabled = store.settings.sidebar_hover_reveal.unwrap_or(true);
+        let was_peeking = self.hover_reveal.peeking;
         self.hover_reveal
             .sync_collapsed(!self.sidebar_open, hover_enabled);
+        if was_peeking != self.hover_reveal.peeking {
+            self.sync_peek_animation(cx);
+        }
         self.notice = store.notice.clone();
 
         for (node_id, expanded) in &store.expanded_nodes {
@@ -1107,19 +1191,82 @@ impl CollectivesShellView {
         cx.notify();
     }
 
+    fn any_panel_animating(&self) -> bool {
+        self.docked_sidebar_anim.is_animating()
+            || self.peek_sidebar_anim.is_animating()
+            || self.reference_panel_anim.is_animating()
+    }
+
+    fn ensure_animation_loop(&mut self, cx: &mut Context<Self>) {
+        if self.animation_task.is_some() || !self.any_panel_animating() {
+            return;
+        }
+        self.animation_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        let now = Instant::now();
+                        let a = this.docked_sidebar_anim.advance(now);
+                        let b = this.peek_sidebar_anim.advance(now);
+                        let c = this.reference_panel_anim.advance(now);
+                        let active = a || b || c;
+                        if !active {
+                            this.animation_task = None;
+                        }
+                        cx.notify();
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sync_peek_animation(&mut self, cx: &mut Context<Self>) {
+        if self.peek_sidebar_anim.set_target(
+            !self.sidebar_open && self.hover_reveal.peeking,
+            Instant::now(),
+        ) {
+            self.ensure_animation_loop(cx);
+        }
+    }
+
+    pub fn set_reference_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.reference_panel_open == open {
+            return;
+        }
+        self.reference_panel_open = open;
+        if self.reference_panel_open && self.reference_tab == ReferencePanelTab::Backlinks {
+            self.refresh_backlinks(cx);
+        }
+        if self.reference_panel_anim.set_target(open, Instant::now()) {
+            self.ensure_animation_loop(cx);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.hover_reveal
             .sync_collapsed(!self.sidebar_open, self.hover_reveal.hover_enabled);
+        let now = Instant::now();
+        let started_docked = self.docked_sidebar_anim.set_target(self.sidebar_open, now);
+        let started_peek = self
+            .peek_sidebar_anim
+            .set_target(!self.sidebar_open && self.hover_reveal.peeking, now);
+        if started_docked || started_peek {
+            self.ensure_animation_loop(cx);
+        }
         cx.notify();
     }
 
     pub fn toggle_reference_panel(&mut self, cx: &mut Context<Self>) {
-        self.reference_panel_open = !self.reference_panel_open;
-        if self.reference_panel_open && self.reference_tab == ReferencePanelTab::Backlinks {
-            self.refresh_backlinks(cx);
-        }
-        cx.notify();
+        self.set_reference_panel_open(!self.reference_panel_open, cx);
     }
 
     pub fn active_collection(&self) -> Option<&Collection> {
@@ -1436,6 +1583,7 @@ impl CollectivesShellView {
                     )
                 };
                 if changed {
+                    view.sync_peek_animation(cx);
                     cx.notify();
                 }
             });
@@ -1498,6 +1646,7 @@ impl CollectivesShellView {
             }
             if !self.sidebar_open && self.hover_reveal.peeking {
                 self.hover_reveal.force_hide();
+                self.sync_peek_animation(cx);
                 cx.notify();
                 return;
             }
@@ -2583,8 +2732,7 @@ impl CollectivesShellView {
                 let v = view.clone();
                 Rc::new(move |_ev, _win, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        this.reference_panel_open = false;
-                        cx.notify();
+                        this.set_reference_panel_open(false, cx);
                     });
                 })
             },
@@ -2841,12 +2989,18 @@ impl Render for CollectivesShellView {
             &displayed_tabs,
             cx,
         );
-        let sidebar_element = self.build_shell_sidebar(
-            palette,
-            active_col_id.as_deref(),
-            active_col_name.as_deref(),
-            cx,
-        );
+        let docked_visible = self.docked_sidebar_anim.is_visible();
+        let peek_visible = !self.sidebar_open && self.peek_sidebar_anim.is_visible();
+        let sidebar_element = if docked_visible || peek_visible {
+            Some(self.build_shell_sidebar(
+                palette,
+                active_col_id.as_deref(),
+                active_col_name.as_deref(),
+                cx,
+            ))
+        } else {
+            None
+        };
         let workspace_body =
             self.build_shell_workspace_body(palette, active_col_name.as_deref(), window, cx);
 
@@ -2887,46 +3041,75 @@ impl Render for CollectivesShellView {
             main_island = main_island.child(workspace_body);
         }
 
-        // Island row: [Left Sidebar (when docked)] + [Main Island] + [Right Reference Panel]
+        // Island row: [Animated Left Sidebar] + [Main Island] + [Animated Right Reference Panel]
         let mut workspace_row = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .p(px(gap))
-            .gap(px(gap))
+            .gap_0()
             .bg(rgb(palette.outer_bg))
             .flex()
             .items_stretch();
 
         let mut floating_sidebar: Option<AnyElement> = None;
-        if self.sidebar_open {
-            workspace_row = workspace_row.child(sidebar_element);
-        } else if self.hover_reveal.peeking {
-            floating_sidebar = Some(sidebar_element);
+        if docked_visible {
+            if let Some(sb) = sidebar_element {
+                let p = self.docked_sidebar_anim.current.clamp(0.0, 1.0);
+                let anim_w = (self.sidebar_width * p).max(0.0);
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("sidebar-docked-animated")
+                        .w(px(anim_w))
+                        .mr(px(gap * p))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(p)
+                        .child(sb),
+                );
+            }
+        } else if peek_visible {
+            floating_sidebar = sidebar_element;
         }
 
         workspace_row = workspace_row.child(main_island);
 
-        if self.reference_panel_open && is_markdown {
+        if self.reference_panel_anim.is_visible() && is_markdown {
+            let p = self.reference_panel_anim.current.clamp(0.0, 1.0);
             let overlay = viewport_w <= 680.0;
             let ref_panel = self.build_shell_reference_panel(overlay, palette, cx);
             if overlay {
+                let slide_right = gap - (1.0 - p) * 296.0;
                 workspace_row = workspace_row.child(
                     div()
+                        .id("reference-panel-overlay-animated")
                         .absolute()
                         .top(px(gap))
-                        .right(px(gap))
+                        .right(px(slide_right))
                         .bottom(px(gap))
+                        .opacity(p)
+                        .shadow_lg()
                         .child(ref_panel),
                 );
             } else {
-                workspace_row = workspace_row.child(ref_panel);
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("reference-panel-docked-animated")
+                        .w(px((REFERENCE_PANEL_WIDTH * p).max(0.0)))
+                        .ml(px(gap * p))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(p)
+                        .child(ref_panel),
+                );
             }
         }
 
-        // Render collapsed hover-reveal edge trigger and peeking sidebar overlay AFTER `main_island`
-        // so the peeking sidebar paints and hit-tests ABOVE the editor / HTML preview surface.
+        // Render collapsed hover-reveal edge trigger and sliding peeking sidebar AFTER `main_island`
+        // so both hit-test and paint ABOVE the editor / HTML preview surface.
         if !self.sidebar_open {
             if self.hover_reveal.enabled() {
                 workspace_row = workspace_row.child(
@@ -2936,17 +3119,68 @@ impl Render for CollectivesShellView {
                         .left(px(0.0))
                         .top(px(0.0))
                         .bottom(px(0.0))
-                        .w(px(HOVER_EDGE_WIDTH)),
+                        .w(px(HOVER_EDGE_WIDTH))
+                        .bg(transparent_black())
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            if !*hovered || this.sidebar_open || !this.hover_reveal.enabled() {
+                                return;
+                            }
+                            let vh: f32 = window.viewport_size().height.into();
+                            let gap = island_gap_for_viewport(window.viewport_size().width.into());
+                            if let Some(reveal) = this.hover_reveal.on_pointer_move(
+                                1.0,
+                                (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                vh,
+                                this.sidebar_width + gap,
+                                40.0 + gap,
+                                vh - gap,
+                            ) {
+                                this.schedule_hover_timer(reveal, vh, gap, cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(Self::handle_pointer_move)),
                 );
             }
             if let Some(peeking_sidebar) = floating_sidebar {
+                let p = self.peek_sidebar_anim.current.clamp(0.0, 1.0);
+                let slide_left = gap - (1.0 - p) * (self.sidebar_width + gap + 12.0);
                 workspace_row = workspace_row.child(
                     div()
                         .id("sidebar-hover-overlay")
                         .absolute()
-                        .left(px(gap))
+                        .left(px(slide_left))
                         .top(px(gap))
                         .bottom(px(gap))
+                        .opacity(p)
+                        .shadow_lg()
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            if this.sidebar_open {
+                                return;
+                            }
+                            if *hovered {
+                                this.hover_reveal.hide_generation =
+                                    this.hover_reveal.hide_generation.wrapping_add(1);
+                            } else if this.hover_reveal.peeking
+                                && !this.hover_reveal.is_suppressed()
+                            {
+                                let vh: f32 = window.viewport_size().height.into();
+                                let gap =
+                                    island_gap_for_viewport(window.viewport_size().width.into());
+                                // Place synthetic pointer past sidebar edge so hide timer retracts
+                                // cleanly if pointer didn't emit a follow-up move outside.
+                                if let Some(reveal) = this.hover_reveal.on_pointer_move(
+                                    this.sidebar_width + gap + 32.0,
+                                    (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                    vh,
+                                    this.sidebar_width + gap,
+                                    40.0 + gap,
+                                    vh - gap,
+                                ) {
+                                    this.schedule_hover_timer(reveal, vh, gap, cx);
+                                }
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(Self::handle_pointer_move))
                         .child(peeking_sidebar),
                 );
             }
@@ -3002,6 +3236,7 @@ impl Render for CollectivesShellView {
                         let x: f32 = ev.position.x.into();
                         if x > this.sidebar_width + 20.0 {
                             this.hover_reveal.force_hide();
+                            this.sync_peek_animation(cx);
                             cx.notify();
                         }
                     }

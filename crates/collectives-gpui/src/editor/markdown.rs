@@ -37,6 +37,18 @@ static HR_RE: LazyLock<Regex> =
 static TASK_CHECKBOX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[ \t]*[-*+][ \t]+(\[[ xX]\])(?:[ \t]|$|\r)").unwrap());
 
+/// Shared, constant-revision `MarkdownExtensions` bundle reused across every `TextView::markdown`
+/// frame so `gpui-base` hits its O(1) revision cache instead of reparsing Markdown and re-running
+/// syntax highlighting on every scroll or hover frame.
+static SHARED_MARKDOWN_EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
+    MarkdownExtensions::default()
+        .parser_revision(1)
+        .frontmatter()
+        .raw_html(false)
+        .plugin(FrontmatterPlugin::new())
+        .plugin(ChartMarkdownPlugin::new())
+});
+
 /// High-level segmented Markdown block used by `EditorMode::EditRender` (real-time live render).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownBlockKind {
@@ -59,7 +71,12 @@ pub enum MarkdownBlockKind {
     Blockquote {
         depth: u8,
     },
-    List,
+    /// Individual list or task item (with non-list continuation lines attached) so clicking
+    /// a bullet/numbered item in Write mode edits ONLY that item seamlessly in place while
+    /// sibling items remain rendered (Obsidian Live Preview behavior).
+    ListItem {
+        indent_spaces: usize,
+    },
     HorizontalRule,
     Paragraph,
 }
@@ -246,18 +263,20 @@ pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             continue;
         }
 
-        // List block (consecutive list items / indented continuations)
+        // Individual list item (with indented non-list continuation lines attached) so Write mode
+        // edits a single bullet/ordered/task item in place while sibling items remain rendered!
         if is_list_or_task_start(line) {
             let start = s;
+            let indent_spaces = leading_indent_spaces(line);
             let mut end_idx = i;
             let mut j = i + 1;
             while j < lines.len() {
                 let (js, je) = lines[j];
                 let jl = &source[js..je];
-                if jl.trim().is_empty() {
+                if jl.trim().is_empty() || is_list_or_task_start(jl) {
                     break;
                 }
-                if is_list_or_task_start(jl) || jl.starts_with("  ") || jl.starts_with('\t') {
+                if jl.starts_with("  ") || jl.starts_with('\t') {
                     end_idx = j;
                     j += 1;
                 } else {
@@ -267,7 +286,7 @@ pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             blocks.push(MarkdownBlock {
                 index: blocks.len(),
                 range: start..lines[end_idx].1,
-                kind: MarkdownBlockKind::List,
+                kind: MarkdownBlockKind::ListItem { indent_spaces },
             });
             i = end_idx + 1;
             continue;
@@ -321,6 +340,52 @@ fn count_blockquote_depth(line: &str) -> u8 {
         }
     }
     depth.clamp(1, 4)
+}
+
+fn leading_indent_spaces(line: &str) -> usize {
+    let mut spaces = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => spaces += 1,
+            '\t' => spaces += 2,
+            _ => break,
+        }
+    }
+    spaces
+}
+
+/// Strip up to `indent_spaces` columns of leading indentation from each line of a nested
+/// `ListItem` slice before handing it to `TextView::markdown`, preventing 4+ space nested
+/// items from being misinterpreted as CommonMark indented code blocks.
+pub fn dedent_list_item_for_render(slice: &str, indent_spaces: usize) -> String {
+    if indent_spaces == 0 {
+        return slice.to_string();
+    }
+    slice
+        .split('\n')
+        .map(|line| {
+            let mut removed = 0usize;
+            let mut byte_idx = 0usize;
+            for (idx, ch) in line.char_indices() {
+                if removed >= indent_spaces {
+                    break;
+                }
+                match ch {
+                    ' ' => {
+                        removed += 1;
+                        byte_idx = idx + 1;
+                    }
+                    '\t' => {
+                        removed += 2;
+                        byte_idx = idx + 1;
+                    }
+                    _ => break,
+                }
+            }
+            &line[byte_idx..]
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_list_or_task_start(line: &str) -> bool {
@@ -807,26 +872,26 @@ pub fn finish_inline_formatting_on_enter(text: &str, sel: &Range<usize>) -> Opti
 }
 
 /// Build live-preview `TextDecoration`s for an actively edited Markdown block (`DEC-001`, `DEC-002`):
-/// - Keeps rendered styling on bold, italic, strikethrough, inline code, links, headings, and drafts
-/// - Dims inactive syntax markers and highlights active markers where the selection intersects!
+/// - Keeps rendered styling on bold, italic, strikethrough, inline code, links, WikiLinks, headings, and drafts
+/// - Dims inactive syntax markers (`**`, `*`, `# `, `- `, `> `, `` ` ``, `[...]`) and highlights active markers where the selection intersects!
 pub fn build_live_markdown_decorations(
     block_text: &str,
     selection: &Range<usize>,
     is_dark: bool,
 ) -> Vec<TextDecoration> {
     let mut decs = Vec::new();
-    let dim_marker: Hsla = rgb(if is_dark { 0x625f59 } else { 0xa8a39a }).into();
-    let active_marker: Hsla = rgb(if is_dark { 0xd57852 } else { 0xc44e24 }).into();
-    let code_bg: Hsla = if is_dark {
-        Hsla::from(rgb(0x2d2b28))
-    } else {
-        Hsla::from(rgb(0xebe7df))
-    };
+    let dim_marker: Hsla = rgb(if is_dark { 0x6f6b64 } else { 0xa8a39a }).into();
+    let active_marker: Hsla = rgb(if is_dark { 0xe57e54 } else { 0xc44e24 }).into();
+    let code_bg: Hsla = Hsla::from(rgb(if is_dark { 0x2a2825 } else { 0xebe7df }));
+    let code_text: Hsla = rgb(if is_dark { 0xe59772 } else { 0xb8441e }).into();
+    let strike_color: Hsla = rgb(if is_dark { 0x8d8880 } else { 0x7c7770 }).into();
     let link_color: Hsla = rgb(if is_dark { 0x7fbfdf } else { 0x185c88 }).into();
 
     let lines = all_line_bounds(block_text);
     for (ls, le) in lines {
         let line = &block_text[ls..le];
+        let trimmed = line.trim_start();
+        let lead_bytes = line.len() - trimmed.len();
 
         // Heading decoration (`>= SemiBold`)
         if let Some(cap) = ATX_HEADING_RE.captures(line) {
@@ -844,7 +909,7 @@ pub fn build_live_markdown_decorations(
                 },
             ));
             let mark_end = (ls + hashes + 1).min(le);
-            let active = selection.start <= le && selection.end >= ls;
+            let active = selection.start <= mark_end && selection.end >= ls;
             decs.push(TextDecoration::new(
                 ls..mark_end,
                 HighlightStyle {
@@ -852,6 +917,53 @@ pub fn build_live_markdown_decorations(
                     ..Default::default()
                 },
             ));
+        } else if trimmed.starts_with('>') {
+            // Blockquote marker `> `
+            let mut prefix_len = 0usize;
+            for ch in trimmed.chars() {
+                if ch == '>' || ch == ' ' || ch == '\t' {
+                    prefix_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mark_from = ls + lead_bytes;
+            let mark_to = (mark_from + prefix_len).min(le);
+            if mark_from < mark_to {
+                let active = selection.start <= mark_to && selection.end >= mark_from;
+                decs.push(TextDecoration::new(
+                    mark_from..mark_to,
+                    HighlightStyle {
+                        color: Some(if active { active_marker } else { dim_marker }),
+                        ..Default::default()
+                    },
+                ));
+            }
+        } else if is_list_or_task_start(line) {
+            // Subtle muted list marker (`- `, `* `, `+ `, `1. `, `- [ ] `)
+            let marker_len = if let Some(cap) = TASK_CHECKBOX_RE.captures(line) {
+                cap.get(1).map(|m| m.end()).unwrap_or(lead_bytes + 2)
+            } else if trimmed.starts_with("- ")
+                || trimmed.starts_with("* ")
+                || trimmed.starts_with("+ ")
+            {
+                lead_bytes + 2
+            } else {
+                let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+                lead_bytes + digits + 2
+            };
+            let mark_from = ls + lead_bytes;
+            let mark_to = (ls + marker_len).min(le);
+            if mark_from < mark_to {
+                let active = selection.start <= mark_to && selection.end >= mark_from;
+                decs.push(TextDecoration::new(
+                    mark_from..mark_to,
+                    HighlightStyle {
+                        color: Some(if active { active_marker } else { dim_marker }),
+                        ..Default::default()
+                    },
+                ));
+            }
         }
 
         // Active empty `****`/`____` stays styled as bold (`DEC-001`)
@@ -865,6 +977,53 @@ pub fn build_live_markdown_decorations(
                 },
             ));
             continue;
+        }
+
+        // WikiLink `[[...]]` live decorations
+        let mut scan_pos = 0usize;
+        while let Some(rel) = line[scan_pos..].find("[[") {
+            let start = scan_pos + rel;
+            if let Some(end_rel) = line[start + 2..].find("]]") {
+                let close_from = start + 2 + end_rel;
+                let end = close_from + 2;
+                let abs_from = ls + start;
+                let abs_open_to = ls + start + 2;
+                let abs_close_from = ls + close_from;
+                let abs_to = ls + end;
+                let active = is_span_active(abs_from, abs_to, selection, true);
+                let marker_color = if active { active_marker } else { dim_marker };
+                decs.push(TextDecoration::new(
+                    abs_from..abs_open_to,
+                    HighlightStyle {
+                        color: Some(marker_color),
+                        ..Default::default()
+                    },
+                ));
+                if abs_open_to < abs_close_from {
+                    decs.push(TextDecoration::new(
+                        abs_open_to..abs_close_from,
+                        HighlightStyle {
+                            color: Some(link_color),
+                            underline: Some(UnderlineStyle {
+                                color: Some(link_color),
+                                thickness: px(1.0),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                decs.push(TextDecoration::new(
+                    abs_close_from..abs_to,
+                    HighlightStyle {
+                        color: Some(marker_color),
+                        ..Default::default()
+                    },
+                ));
+                scan_pos = end;
+            } else {
+                break;
+            }
         }
 
         // Standard inline spans
@@ -891,13 +1050,15 @@ pub fn build_live_markdown_decorations(
                     ..Default::default()
                 },
                 InlineSpanKind::Strikethrough => HighlightStyle {
+                    color: Some(strike_color),
                     strikethrough: Some(StrikethroughStyle {
                         thickness: px(1.0),
-                        color: None,
+                        color: Some(strike_color),
                     }),
                     ..Default::default()
                 },
                 InlineSpanKind::InlineCode => HighlightStyle {
+                    color: Some(code_text),
                     background_color: Some(code_bg),
                     ..Default::default()
                 },
@@ -1014,33 +1175,22 @@ pub struct MarkdownTextViewHooks {
 }
 
 /// Construct a fully configured `gpui_kit::component::text::TextView::markdown(...)`
-/// honoring every Collectives contract:
-/// - `MarkdownExtensions::default().frontmatter().raw_html(false)` (NEVER renders raw HTML in Markdown)
-/// - `FrontmatterPlugin` + `ChartMarkdownPlugin`
-/// - `code_block_actions`: click-to-copy language label button (excludes fences, preserves exact whitespace)
-/// - `on_task_toggle`: clickable task checkboxes in Write mode; omitted in Read mode (`TASK-094`)
-/// - `on_link_click`: WikiLinks + external URLs
-pub fn build_markdown_text_view(
+/// reusing `SHARED_MARKDOWN_EXTENSIONS` (constant revision) and pre-processed Markdown
+/// so scrolling/hovering hits `gpui-base`'s O(1) cache without re-parsing or re-highlighting.
+pub fn build_markdown_text_view_cached(
     id: impl Into<gpui_kit::ElementId>,
     raw_markdown: &str,
+    processed_markdown: SharedString,
     hooks: MarkdownTextViewHooks,
 ) -> TextView {
-    let status_lookup = hooks.status_lookup;
-    let processed =
-        preprocess_markdown_for_text_view(raw_markdown, move |name| (status_lookup)(name));
-
-    let extensions = MarkdownExtensions::default().frontmatter().raw_html(false);
-
     let on_code_copy = hooks.on_code_copy;
     let copied_code_key = hooks.copied_code_key;
     let on_link_click = hooks.on_link_click;
     let raw_for_tasks = raw_markdown.to_string();
-    let processed_for_tasks = processed.clone();
+    let processed_for_tasks = processed_markdown.to_string();
 
-    let mut view = TextView::markdown(id, SharedString::from(processed))
-        .markdown_extensions(extensions)
-        .plugin(FrontmatterPlugin::new())
-        .plugin(ChartMarkdownPlugin::new())
+    let mut view = TextView::markdown(id, processed_markdown)
+        .markdown_extensions(SHARED_MARKDOWN_EXTENSIONS.clone())
         .selectable(true)
         .code_block_actions(move |code_block, _window, cx| {
             let lang = code_block.lang().map(|s| s.to_string()).unwrap_or_default();
@@ -1097,6 +1247,24 @@ pub fn build_markdown_text_view(
     }
 
     view
+}
+
+/// Construct a fully configured `gpui_kit::component::text::TextView::markdown(...)`
+/// honoring every Collectives contract:
+/// - `MarkdownExtensions::default().frontmatter().raw_html(false)` (NEVER renders raw HTML in Markdown)
+/// - `FrontmatterPlugin` + `ChartMarkdownPlugin`
+/// - `code_block_actions`: click-to-copy language label button (excludes fences, preserves exact whitespace)
+/// - `on_task_toggle`: clickable task checkboxes in Write mode; omitted in Read mode (`TASK-094`)
+/// - `on_link_click`: WikiLinks + external URLs
+pub fn build_markdown_text_view(
+    id: impl Into<gpui_kit::ElementId>,
+    raw_markdown: &str,
+    hooks: MarkdownTextViewHooks,
+) -> TextView {
+    let status_lookup = hooks.status_lookup.clone();
+    let processed =
+        preprocess_markdown_for_text_view(raw_markdown, move |name| (status_lookup)(name));
+    build_markdown_text_view_cached(id, raw_markdown, SharedString::from(processed), hooks)
 }
 
 #[cfg(test)]

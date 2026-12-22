@@ -1732,6 +1732,138 @@ pub fn startup_theme_snapshot(settings: &Settings) -> StartupThemeSnapshot {
     }
 }
 
+/// Resolved editor gutter/canvas and table surface colors derived from `ThemeTokens`.
+/// Guarantees that the code editor line-number gutter seamlessly matches the editor canvas
+/// and GFM tables inherit themed header/zebra/hover/border tokens across all dark & light themes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedEditorTableColors {
+    pub editor_background: Hsla,
+    pub editor_gutter_background: Hsla,
+    pub editor_foreground: Hsla,
+    pub editor_line_number: Hsla,
+    pub editor_active_line_number: Hsla,
+    pub editor_active_line: Hsla,
+    pub table: Hsla,
+    pub table_head: Hsla,
+    pub table_head_foreground: Hsla,
+    pub table_even: Hsla,
+    pub table_hover: Hsla,
+    pub table_active: Hsla,
+    pub table_row_border: Hsla,
+}
+
+fn mix_hsla_opaque(base: Hsla, overlay: Hsla, weight: f32) -> Hsla {
+    let t = weight.clamp(0.0, 1.0);
+    let b: Rgba = base.into();
+    let o: Rgba = overlay.into();
+    Rgba {
+        r: b.r + (o.r - b.r) * t,
+        g: b.g + (o.g - b.g) * t,
+        b: b.b + (o.b - b.b) * t,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// Resolve unified code-editor canvas/gutter colors and themed table colors from `ThemeTokens`.
+pub fn resolve_editor_and_table_colors(tokens: &ThemeTokens) -> ResolvedEditorTableColors {
+    let bg = tokens
+        .interface
+        .background
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_BG
+        } else {
+            DEFAULT_LIGHT_BG
+        });
+    let surface = tokens
+        .interface
+        .surface
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_SURFACE
+        } else {
+            DEFAULT_LIGHT_SURFACE
+        });
+    let border = tokens
+        .interface
+        .border
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_BORDER
+        } else {
+            DEFAULT_LIGHT_BORDER
+        });
+    let text = tokens
+        .interface
+        .text
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_TEXT
+        } else {
+            DEFAULT_LIGHT_TEXT
+        });
+    let muted = tokens
+        .interface
+        .secondary_text
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_SECONDARY
+        } else {
+            DEFAULT_LIGHT_SECONDARY
+        });
+    let active = tokens
+        .interface
+        .active
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_ACTIVE
+        } else {
+            DEFAULT_LIGHT_ACTIVE
+        });
+    let hover = tokens
+        .interface
+        .hover
+        .as_deref()
+        .unwrap_or(if tokens.is_dark {
+            DEFAULT_DARK_HOVER_SOLID
+        } else {
+            DEFAULT_LIGHT_HOVER_SOLID
+        });
+
+    let bg_c = hsla_from_css(bg, hsla(0.0, 0.0, 0.1, 1.0));
+    let surface_c = hsla_from_css(surface, bg_c);
+    let border_c = hsla_from_css(border, surface_c);
+    let text_c = hsla_from_css(text, hsla(0.0, 0.0, 0.9, 1.0));
+    let muted_c = hsla_from_css(muted, text_c);
+    let active_c = hsla_from_css(active, surface_c);
+    let hover_raw = hsla_from_css(hover, active_c);
+    let hover_opaque = if hover_raw.a < 0.99 {
+        mix_hsla_opaque(bg_c, hover_raw, hover_raw.a)
+    } else {
+        hover_raw
+    };
+    let table_even = mix_hsla_opaque(bg_c, surface_c, if tokens.is_dark { 0.42 } else { 0.55 });
+    let editor_active_line =
+        mix_hsla_opaque(bg_c, surface_c, if tokens.is_dark { 0.48 } else { 0.52 });
+
+    ResolvedEditorTableColors {
+        editor_background: bg_c,
+        editor_gutter_background: bg_c,
+        editor_foreground: text_c,
+        editor_line_number: muted_c,
+        editor_active_line_number: text_c,
+        editor_active_line,
+        table: bg_c,
+        table_head: surface_c,
+        table_head_foreground: text_c,
+        table_even,
+        table_hover: hover_opaque,
+        table_active: active_c,
+        table_row_border: border_c,
+    }
+}
+
 /// Synchronize resolved `ThemeTokens` directly into `gpui_kit::component::Theme`.
 pub fn apply_theme_to_gpui(tokens: &ThemeTokens, cx: &mut App) {
     let mode = if tokens.is_dark {
@@ -1741,6 +1873,7 @@ pub fn apply_theme_to_gpui(tokens: &ThemeTokens, cx: &mut App) {
     };
     Theme::change(mode, None, cx);
 
+    let resolved_surface = resolve_editor_and_table_colors(tokens);
     let bg = tokens
         .interface
         .background
@@ -1903,6 +2036,16 @@ pub fn apply_theme_to_gpui(tokens: &ThemeTokens, cx: &mut App) {
         theme.colors.list_active = active_c;
         theme.colors.list_active_border = accent_c;
         theme.colors.list_head = surface_c;
+        theme.colors.table = resolved_surface.table;
+        theme.colors.table_head = resolved_surface.table_head;
+        theme.colors.table_head_foreground = resolved_surface.table_head_foreground;
+        theme.colors.table_foot = resolved_surface.table_head;
+        theme.colors.table_foot_foreground = muted_c;
+        theme.colors.table_even = resolved_surface.table_even;
+        theme.colors.table_hover = resolved_surface.table_hover;
+        theme.colors.table_active = resolved_surface.table_active;
+        theme.colors.table_active_border = accent_c;
+        theme.colors.table_row_border = resolved_surface.table_row_border;
         theme.colors.selection = selection_c;
         theme.colors.danger = danger_c;
         theme.colors.danger_hover = danger_c;
@@ -1941,6 +2084,18 @@ pub fn apply_theme_to_gpui(tokens: &ThemeTokens, cx: &mut App) {
         if let Some(mono) = &tokens.font_mono {
             theme.mono_font_family = SharedString::from(mono.clone());
         }
+
+        // Unify code editor canvas & line-number gutter colors seamlessly with the active theme
+        // so dark/light themes never show gpui-component's bluish-gray default gutter strip.
+        let mut hl_theme = (*theme.highlight_theme).clone();
+        hl_theme.style.editor_background = Some(resolved_surface.editor_background);
+        hl_theme.style.editor_gutter_background = Some(resolved_surface.editor_gutter_background);
+        hl_theme.style.editor_foreground = Some(resolved_surface.editor_foreground);
+        hl_theme.style.editor_line_number = Some(resolved_surface.editor_line_number);
+        hl_theme.style.editor_active_line_number = Some(resolved_surface.editor_active_line_number);
+        hl_theme.style.editor_active_line = Some(resolved_surface.editor_active_line);
+        hl_theme.style.editor_invisible = Some(muted_c.alpha(0.35));
+        theme.highlight_theme = std::sync::Arc::new(hl_theme);
     });
 }
 

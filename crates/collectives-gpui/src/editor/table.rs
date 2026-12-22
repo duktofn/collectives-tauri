@@ -11,7 +11,8 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText,
-    Subscription, Task, TextAlign, Window, div, px,
+    Subscription, Task, TextAlign, UnderlineStyle, Window, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 use regex::Regex;
 use std::ops::Range;
@@ -512,10 +513,38 @@ pub enum TableInlineStyle {
     BoldItalic,
     Strikethrough,
     InlineCode,
+    Link,
+    WikiLink,
+}
+
+fn find_markdown_link_dest_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b'\r' | b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Parse inline Markdown inside an inactive table cell (`**bold**`, `*italic*`, `~~strike~~`,
-/// `` `code` ``, and GFM `\|` pipe escapes) into display text plus UTF-8 byte style spans.
+/// `` `code` ``, `[label](url)`, `[[WikiLink]]`, and GFM `\|` pipe escapes) into display text
+/// plus UTF-8 byte style spans.
 pub fn parse_table_cell_inline_runs(
     source: &str,
 ) -> (String, Vec<(Range<usize>, TableInlineStyle)>) {
@@ -550,6 +579,53 @@ pub fn parse_table_cell_inline_runs(
                 continue;
             }
         }
+        // WikiLink `[[Target]]` or `[[Target|Alias]]`
+        if source[i..].starts_with("[[")
+            && let Some(rel) = source[i + 2..].find("]]")
+        {
+            let inner = &source[i + 2..i + 2 + rel];
+            if !inner.is_empty() && !inner.contains('\n') {
+                let display = inner
+                    .split_once("\\|")
+                    .or_else(|| inner.split_once('|'))
+                    .map(|(_, alias)| alias.trim())
+                    .filter(|alias| !alias.is_empty())
+                    .unwrap_or_else(|| inner.trim())
+                    .replace("\\|", "|");
+                let start = plain.len();
+                plain.push_str(&display);
+                let end = plain.len();
+                if start < end {
+                    runs.push((start..end, TableInlineStyle::WikiLink));
+                }
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
+        // Standard Markdown link `[label](url)` -> render clean `label` styled as a link
+        if bytes[i] == b'['
+            && let Some(rb) = source[i + 1..].find("](")
+        {
+            let label_raw = &source[i + 1..i + 1 + rb];
+            let dest_start = i + 1 + rb + 2;
+            if !label_raw.contains('\n')
+                && !label_raw.contains('[')
+                && let Some(dest_len) = find_markdown_link_dest_end(&source[dest_start..])
+            {
+                let (label_plain, mut inner_runs) = parse_table_cell_inline_runs(label_raw);
+                let start = plain.len();
+                plain.push_str(&label_plain);
+                let end = plain.len();
+                if start < end {
+                    runs.push((start..end, TableInlineStyle::Link));
+                    for (r, st) in inner_runs.drain(..) {
+                        runs.push(((start + r.start)..(start + r.end), st));
+                    }
+                }
+                i = dest_start + dest_len + 1;
+                continue;
+            }
+        }
         // Bold+Italic / Bold / Italic / Strikethrough delimiters
         let matched = [
             ("***", TableInlineStyle::BoldItalic),
@@ -565,6 +641,16 @@ pub fn parse_table_cell_inline_runs(
             if !source[i..].starts_with(delim) {
                 return None;
             }
+            // CommonMark intraword underscore rule: don't italicize `snake_case_name`
+            if delim.starts_with('_')
+                && i > 0
+                && source[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                return None;
+            }
             let open_end = i + delim.len();
             if open_end >= len
                 || matches!(bytes[open_end], b' ' | b'\t')
@@ -576,12 +662,17 @@ pub fn parse_table_cell_inline_runs(
             if rel == 0 || matches!(bytes[open_end + rel - 1], b' ' | b'\t' | b'\\') {
                 return None;
             }
-            Some((
-                delim,
-                style,
-                &source[open_end..open_end + rel],
-                open_end + rel + delim.len(),
-            ))
+            let next_i = open_end + rel + delim.len();
+            if delim.starts_with('_')
+                && next_i < len
+                && source[next_i..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                return None;
+            }
+            Some((delim, style, &source[open_end..open_end + rel], next_i))
         });
 
         if let Some((_, style, inner, next_i)) = matched {
@@ -604,7 +695,12 @@ pub fn parse_table_cell_inline_runs(
     (plain, runs)
 }
 
-fn render_formatted_table_cell(source: &str, code_bg: Hsla) -> StyledText {
+fn render_formatted_table_cell(
+    source: &str,
+    code_bg: Hsla,
+    code_text: Hsla,
+    link_color: Hsla,
+) -> StyledText {
     if source.is_empty() {
         return StyledText::new(SharedString::new_static(" "));
     }
@@ -639,7 +735,17 @@ fn render_formatted_table_cell(source: &str, code_bg: Hsla) -> StyledText {
                     ..Default::default()
                 },
                 TableInlineStyle::InlineCode => HighlightStyle {
+                    color: Some(code_text),
                     background_color: Some(code_bg),
+                    ..Default::default()
+                },
+                TableInlineStyle::Link | TableInlineStyle::WikiLink => HighlightStyle {
+                    color: Some(link_color),
+                    underline: Some(UnderlineStyle {
+                        color: Some(link_color),
+                        thickness: px(1.0),
+                        wavy: false,
+                    }),
                     ..Default::default()
                 },
             };
@@ -683,12 +789,15 @@ impl InteractiveTableWidget {
         }
     }
 
+    pub fn matches_table(&self, table: &TableModel, read_only: bool) -> bool {
+        self.table.source == table.source
+            && self.table.from == table.from
+            && self.table.to == table.to
+            && self.read_only == read_only
+    }
+
     pub fn sync_table(&mut self, table: TableModel, read_only: bool, cx: &mut Context<Self>) {
-        let changed = self.table.source != table.source
-            || self.table.from != table.from
-            || self.table.to != table.to
-            || self.read_only != read_only;
-        if !changed {
+        if self.matches_table(&table, read_only) {
             return;
         }
         self.table = table;
@@ -852,16 +961,29 @@ impl InteractiveTableWidget {
 impl Render for InteractiveTableWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let border_color = theme.border;
+        let border_color = theme.table_row_border;
+        let table_bg = theme.table;
+        let table_head_bg = theme.table_head;
+        let table_head_fg = theme.table_head_foreground;
+        let table_even_bg = theme.table_even;
+        let table_hover_bg = theme.table_hover;
+        let body_font = theme.font_family.clone();
+        let body_fg = theme.foreground;
         let code_bg = theme.secondary;
+        let code_text = theme.accent_foreground;
+        let link_color = theme.link;
         let accent_soft = theme.accent.opacity(0.08);
-        let accent_cross = theme.accent.opacity(0.15);
+        let accent_cross = theme.accent.opacity(0.16);
         let read_only = self.read_only;
         let wide_columns = self.table.layout_mode() == TableLayoutMode::HorizontalScroll;
-        let active = self.editing_cell.or(self.hovered_cell).or(self.active_cell);
+        let active = if read_only {
+            None
+        } else {
+            self.editing_cell.or(self.hovered_cell).or(self.active_cell)
+        };
         let col_count = self.table.column_count();
 
-        let cell_min_width = if wide_columns { px(132.0) } else { px(0.0) };
+        let cell_min_width = if wide_columns { px(144.0) } else { px(64.0) };
 
         // Header cells
         let header_cells: Vec<TableHead> = self
@@ -885,7 +1007,12 @@ impl Render for InteractiveTableWidget {
                         Input::new(input).xsmall().into_any_element()
                     } else {
                         div()
-                            .child(render_formatted_table_cell(&cell.source, code_bg))
+                            .child(render_formatted_table_cell(
+                                &cell.source,
+                                code_bg,
+                                code_text,
+                                link_color,
+                            ))
                             .into_any_element()
                     }
                 } else {
@@ -893,10 +1020,19 @@ impl Render for InteractiveTableWidget {
                         .id(("tbl-hdr", col_ix))
                         .w_full()
                         .min_h(px(22.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(table_head_fg)
                         .text_align(align.to_text_align())
-                        .child(render_formatted_table_cell(&cell.source, code_bg))
+                        .child(render_formatted_table_cell(
+                            &cell.source,
+                            code_bg,
+                            code_text,
+                            link_color,
+                        ))
                         .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                            this.on_hover_cell(-1, col_ix, cx);
+                            if !this.read_only {
+                                this.on_hover_cell(-1, col_ix, cx);
+                            }
                         }))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -912,8 +1048,11 @@ impl Render for InteractiveTableWidget {
 
                 let mut head = TableHead::new()
                     .min_w(cell_min_width)
-                    .border_r_1()
-                    .border_color(border_color)
+                    .px_3()
+                    .py_2()
+                    .when(col_ix + 1 < col_count, |el| {
+                        el.border_r_1().border_color(border_color)
+                    })
                     .child(content);
                 if in_row && in_col {
                     head = head.bg(accent_cross);
@@ -932,6 +1071,11 @@ impl Render for InteractiveTableWidget {
             .enumerate()
             .map(|(row_ix, row)| {
                 let row_id = row_ix as isize;
+                let row_bg = if row_ix % 2 == 1 {
+                    table_even_bg
+                } else {
+                    table_bg
+                };
                 let cells: Vec<TableCell> = (0..col_count)
                     .map(|col_ix| {
                         let cell_text = row
@@ -953,7 +1097,9 @@ impl Render for InteractiveTableWidget {
                                 Input::new(input).xsmall().into_any_element()
                             } else {
                                 div()
-                                    .child(render_formatted_table_cell(&cell_text, code_bg))
+                                    .child(render_formatted_table_cell(
+                                        &cell_text, code_bg, code_text, link_color,
+                                    ))
                                     .into_any_element()
                             }
                         } else {
@@ -961,10 +1107,15 @@ impl Render for InteractiveTableWidget {
                                 .id(("tbl-cell", row_ix * 1024 + col_ix))
                                 .w_full()
                                 .min_h(px(22.0))
+                                .text_color(body_fg)
                                 .text_align(align.to_text_align())
-                                .child(render_formatted_table_cell(&cell_text, code_bg))
+                                .child(render_formatted_table_cell(
+                                    &cell_text, code_bg, code_text, link_color,
+                                ))
                                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                    this.on_hover_cell(row_id, col_ix, cx);
+                                    if !this.read_only {
+                                        this.on_hover_cell(row_id, col_ix, cx);
+                                    }
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -980,8 +1131,11 @@ impl Render for InteractiveTableWidget {
 
                         let mut td = TableCell::new()
                             .min_w(cell_min_width)
-                            .border_r_1()
-                            .border_color(border_color)
+                            .px_3()
+                            .py_2()
+                            .when(col_ix + 1 < col_count, |el| {
+                                el.border_r_1().border_color(border_color)
+                            })
                             .child(content);
                         if in_row && in_col {
                             td = td.bg(accent_cross);
@@ -992,18 +1146,34 @@ impl Render for InteractiveTableWidget {
                     })
                     .collect();
 
-                TableRow::new().id(("tbl-row", row_ix)).children(cells)
+                TableRow::new()
+                    .id(("tbl-row", row_ix))
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(table_hover_bg))
+                    .children(cells)
             })
             .collect();
 
-        // Built-in `gpui_kit::component::table::Table`
+        // Built-in `gpui_kit::component::table::Table` with full Collectives theme styling
         let table_el = Table::new()
             .accessibility_label("Markdown table")
             .small()
+            .font_family(body_font)
+            .text_sm()
+            .line_height(relative(1.45))
+            .bg(table_bg)
             .border_1()
             .border_color(border_color)
             .rounded_md()
-            .child(TableHeader::new().child(TableRow::new().children(header_cells)))
+            .overflow_hidden()
+            .child(
+                TableHeader::new()
+                    .bg(table_head_bg)
+                    .text_color(table_head_fg)
+                    .border_b_1()
+                    .border_color(border_color)
+                    .child(TableRow::new().children(header_cells)),
+            )
             .child(TableBody::new().children(body_rows));
 
         let table_scroll = if wide_columns {
@@ -1011,7 +1181,7 @@ impl Render for InteractiveTableWidget {
                 .id(("tbl-hscroll", self.table.from))
                 .w_full()
                 .overflow_x_scroll()
-                .child(div().min_w(px((col_count as f32) * 136.0)).child(table_el))
+                .child(div().min_w(px((col_count as f32) * 148.0)).child(table_el))
                 .into_any_element()
         } else {
             div().w_full().child(table_el).into_any_element()

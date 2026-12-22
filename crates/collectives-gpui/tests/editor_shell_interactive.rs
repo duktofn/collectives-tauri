@@ -8,8 +8,9 @@ use collectives_gpui::editor::chart::{ChartKind, parse_chart_spec, serialize_cha
 use collectives_gpui::editor::commands::{can_format_document, format_document_source};
 use collectives_gpui::editor::html_preview::sanitize_html_for_sandbox;
 use collectives_gpui::editor::markdown::{
-    MarkdownBlockKind, extract_outline_headings, find_task_checkbox_ranges,
-    normalize_draft_on_exit, parse_markdown_blocks, resolve_raw_task_marker_range,
+    MarkdownBlockKind, build_live_markdown_decorations, dedent_list_item_for_render,
+    extract_outline_headings, find_task_checkbox_ranges, normalize_draft_on_exit,
+    parse_markdown_blocks, resolve_raw_task_marker_range,
 };
 use collectives_gpui::editor::table::{
     TableAlignment, TableInlineStyle, TableLayoutMode, parse_table_cell_inline_runs,
@@ -21,9 +22,14 @@ use collectives_gpui::editor::wikilink::{
     WikiLinkStatus, find_fragment_line, find_wikilinks_outside_code,
     preprocess_markdown_for_text_view,
 };
-use collectives_gpui::shell::app_shell::HoverRevealState;
+use collectives_gpui::shell::app_shell::{
+    HoverRevealState, PanelTransition, SIDEBAR_ANIMATION_DURATION, ease_out_cubic,
+};
 use collectives_gpui::shell::window_frame::can_format_document_path;
 use collectives_gpui::state::BackendRuntime;
+use collectives_gpui::theme::engine::{
+    apply_palette, builtin_themes, resolve_editor_and_table_colors, resolve_theme_tokens,
+};
 use collectives_gpui::types::{
     DocumentFileKind, EditorMode, WikiLinkFragment, is_html_preview_mode,
 };
@@ -378,4 +384,172 @@ fn hover_reveal_works_on_tall_1440p_viewport_and_dec002_draft_commits() {
     let draft = "**Helios-7 ** mission";
     let res = normalize_draft_on_exit(draft, 11, 14).expect("draft must normalize on exit");
     assert_eq!(res.new_text, "**Helios-7**  mission");
+}
+
+#[test]
+fn granular_list_item_segmentation_and_nested_dedent_match_obsidian_live_preview() {
+    let md = "\
+- First **bold** item
+  continuation line
+- Second *italic* item
+    - Deep nested child
+1. Ordered one
+2. Ordered two
+- [ ] Task open
+- [x] Task done
+";
+    let blocks = parse_markdown_blocks(md);
+    assert_eq!(
+        blocks.len(),
+        7,
+        "each bullet/nested/ordered/task item must be its own granular live-editable block"
+    );
+    assert!(matches!(
+        blocks[0].kind,
+        MarkdownBlockKind::ListItem { indent_spaces: 0 }
+    ));
+    assert!(md[blocks[0].range.clone()].contains("continuation line"));
+    assert!(matches!(
+        blocks[1].kind,
+        MarkdownBlockKind::ListItem { indent_spaces: 0 }
+    ));
+    assert_eq!(&md[blocks[1].range.clone()], "- Second *italic* item");
+    assert!(matches!(
+        blocks[2].kind,
+        MarkdownBlockKind::ListItem { indent_spaces: 4 }
+    ));
+    assert_eq!(
+        dedent_list_item_for_render(&md[blocks[2].range.clone()], 4),
+        "- Deep nested child",
+        "4-space nested list items must be dedented before TextView so CommonMark doesn't turn them into code blocks"
+    );
+
+    // Live Preview decorations style list marker, inline code, links, WikiLinks, bold & italic
+    let line =
+        "- Check `IState<T>` in [API/setup](Assets/README.md) and [[Architecture]] with **bold**";
+    let decs = build_live_markdown_decorations(line, &(0..0), true);
+    assert!(
+        decs.len() >= 8,
+        "expected decorations for list prefix, code span, link, WikiLink, and bold markers"
+    );
+}
+
+#[test]
+fn table_cells_render_markdown_links_wikilinks_code_and_preserve_snake_case() {
+    let cell = "See [API/setup](Assets/Docs/setup_(v2).md), [[Architecture|Arch]], `IState<TContext>`, **bold**, ~~old~~, and my_var_name";
+    let (plain, runs) = parse_table_cell_inline_runs(cell);
+    assert_eq!(
+        plain,
+        "See API/setup, Arch, IState<TContext>, bold, old, and my_var_name"
+    );
+    assert!(
+        !plain.contains("Assets/Docs/setup_(v2).md"),
+        "raw Markdown link destination must be hidden in rendered table cell"
+    );
+    assert!(
+        runs.iter()
+            .any(|(r, st)| *st == TableInlineStyle::Link && &plain[r.clone()] == "API/setup"),
+        "Markdown link label must be styled as Link"
+    );
+    assert!(
+        runs.iter()
+            .any(|(r, st)| *st == TableInlineStyle::WikiLink && &plain[r.clone()] == "Arch"),
+        "WikiLink alias must be styled as WikiLink"
+    );
+    assert!(
+        runs.iter()
+            .any(|(r, st)| *st == TableInlineStyle::InlineCode
+                && &plain[r.clone()] == "IState<TContext>"),
+        "inline code must be styled as InlineCode"
+    );
+    assert!(
+        runs.iter()
+            .any(|(r, st)| *st == TableInlineStyle::Bold && &plain[r.clone()] == "bold"),
+        "bold span must be styled as Bold"
+    );
+    assert!(
+        runs.iter()
+            .any(|(r, st)| *st == TableInlineStyle::Strikethrough && &plain[r.clone()] == "old"),
+        "strikethrough span must be styled as Strikethrough"
+    );
+    assert!(
+        !runs.iter().any(|(_, st)| *st == TableInlineStyle::Italic),
+        "intraword underscores in `my_var_name` must not trigger italic styling"
+    );
+}
+
+#[test]
+fn code_editor_gutter_and_table_colors_match_theme_across_all_presets() {
+    let presets = builtin_themes();
+    assert_eq!(presets.len(), 21, "expected all 21 built-in theme presets");
+
+    for preset in presets {
+        let is_dark = preset.mode != "light";
+        let base = tauri_app_lib::settings::Settings {
+            theme: preset.mode.clone(),
+            font_scale: 1.0,
+            ..Default::default()
+        };
+        let settings = if let Some(palette) = preset.palette.as_ref() {
+            apply_palette(&base, palette, &preset.id)
+        } else {
+            base
+        };
+        let tokens = resolve_theme_tokens(&settings, is_dark);
+        let colors = resolve_editor_and_table_colors(&tokens);
+
+        assert_eq!(
+            colors.editor_gutter_background, colors.editor_background,
+            "preset '{}' must unify line-number gutter with editor canvas",
+            preset.id
+        );
+        assert_eq!(
+            colors.table, colors.editor_background,
+            "preset '{}' table body must match theme background",
+            preset.id
+        );
+        assert!(
+            colors.table_head.a >= 0.99
+                && colors.table_even.a >= 0.99
+                && colors.table_hover.a >= 0.99,
+            "preset '{}' table colors must be opaque themed colors",
+            preset.id
+        );
+        assert_ne!(
+            colors.table_head,
+            gpui_kit::hsla(0.0, 0.0, 0.0, 1.0),
+            "preset '{}' table header must never fall back to unstyled pitch black",
+            preset.id
+        );
+    }
+}
+
+#[test]
+fn panel_transition_eases_cubic_out_and_settles_with_zero_idle_work() {
+    assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
+    assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+    assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+
+    let start = std::time::Instant::now();
+    let mut anim = PanelTransition::settled(false);
+    assert!(!anim.is_animating());
+    assert!(!anim.is_visible());
+
+    assert!(anim.set_target(true, start));
+    assert!(anim.is_animating());
+    assert!(anim.is_visible());
+
+    // Mid-animation at 50% time -> cubic ease-out reaches 87.5% progress
+    let mid = start + SIDEBAR_ANIMATION_DURATION / 2;
+    assert!(anim.advance(mid));
+    assert!((anim.current - 0.875).abs() < 0.02);
+
+    // At 100% duration -> settles cleanly and stops animating (zero idle CPU)
+    let end = start + SIDEBAR_ANIMATION_DURATION;
+    assert!(!anim.advance(end));
+    assert!(!anim.is_animating());
+    assert!((anim.current - 1.0).abs() < 1e-6);
+
+    // Re-requesting the same target is a no-op
+    assert!(!anim.set_target(true, end));
 }

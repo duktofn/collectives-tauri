@@ -847,6 +847,21 @@ impl ChartBlockView {
         }
     }
 
+    pub fn matches_state(
+        &self,
+        session_key: &str,
+        block_range: &Range<usize>,
+        yaml_range: &Range<usize>,
+        yaml: &str,
+        read_only: bool,
+    ) -> bool {
+        self.session_key == session_key
+            && self.block_range == *block_range
+            && self.yaml_range == *yaml_range
+            && self.yaml == yaml
+            && self.read_only == read_only
+    }
+
     pub fn sync(
         &mut self,
         session_key: String,
