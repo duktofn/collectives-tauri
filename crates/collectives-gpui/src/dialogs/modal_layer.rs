@@ -1,5 +1,6 @@
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -7,9 +8,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window, deferred, div, ease_out_quint, px,
 };
 use regex::Regex;
 
@@ -18,6 +19,18 @@ use crate::types::{NoticeBanner, NoticeSeverity};
 /// Vertical top inset for the fixed `.app-notice` toast (clears floating header chrome).
 pub const APP_NOTICE_TOP_OFFSET: f32 = 54.0;
 pub const APP_NOTICE_MAX_WIDTH: f32 = 420.0;
+/// Top inset clearing the 40px custom titlebar + 1px border for docked right drawers.
+pub const DRAWER_TOP_OFFSET: f32 = 41.0;
+/// Deferred paint priority above chart tooltips (`0`) and below popup/select menus (`100`).
+pub const MODAL_LAYER_DEFERRED_PRIORITY: usize = 50;
+
+/// Layout placement for `ModalLayerView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalPlacement {
+    #[default]
+    Centered,
+    RightDrawer,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnouncementPriority {
@@ -175,10 +188,12 @@ impl ModalStack {
     }
 }
 
-/// Shared modal overlay wrapper enforcing backdrop click-guard, `Escape`, and `pending` locking.
+/// Shared modal overlay wrapper enforcing backdrop click-guard, `Escape`, `pending` locking,
+/// z-order occlusion (above chart tooltips, below inner popups), and centered/drawer placement.
 pub struct ModalLayerView {
     pub pending: bool,
     pub max_width: f32,
+    pub placement: ModalPlacement,
     pointer_started_inside: bool,
     focus_handle: FocusHandle,
     on_close: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -193,13 +208,39 @@ impl ModalLayerView {
         content: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_placement(
+            ModalPlacement::Centered,
+            pending,
+            max_width,
+            on_close,
+            content,
+            cx,
+        )
+    }
+
+    pub fn with_placement(
+        placement: ModalPlacement,
+        pending: bool,
+        max_width: f32,
+        on_close: impl Fn(&mut Window, &mut App) + 'static,
+        content: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             pending,
             max_width,
+            placement,
             pointer_started_inside: false,
             focus_handle: cx.focus_handle(),
             on_close: Rc::new(on_close),
             content: Rc::new(content),
+        }
+    }
+
+    pub fn set_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
+        if self.pending != pending {
+            self.pending = pending;
+            cx.notify();
         }
     }
 
@@ -223,22 +264,79 @@ impl Render for ModalLayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let child = (self.content)(window, cx);
-        div()
+        let is_drawer = self.placement == ModalPlacement::RightDrawer;
+        let max_width = self.max_width;
+
+        let panel = div()
+            .id("modal-layer-surface")
+            .w_full()
+            .max_w(px(max_width))
+            .when(is_drawer, |el| el.h_full().relative())
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                // Capture phase ensures pointer starts inside even if a child Input/Button stops propagation.
+                this.pointer_started_inside = true;
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pointer_started_inside = true;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pointer_started_inside = false;
+                    cx.stop_propagation();
+                }),
+            )
+            .child(child);
+
+        let surface: AnyElement = if is_drawer {
+            panel
+                .with_animation(
+                    "modal-drawer-slide-in",
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, delta| el.left(px(32.0 * (1.0 - delta))).opacity(delta),
+                )
+                .into_any_element()
+        } else {
+            panel.into_any_element()
+        };
+
+        let backdrop = div()
+            .id("modal-layer-backdrop")
+            .occlude()
             .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
+            .when(is_drawer, |el| {
+                el.top(px(DRAWER_TOP_OFFSET))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .p_3()
+                    .flex()
+                    .items_stretch()
+                    .justify_end()
+            })
+            .when(!is_drawer, |el| {
+                el.inset_0().p_4().flex().items_center().justify_center()
+            })
             .bg(theme.overlay)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
+            .on_mouse_move(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.pointer_started_inside = false;
+                    cx.stop_propagation();
                 }),
             )
             .on_mouse_up(
@@ -249,32 +347,13 @@ impl Render for ModalLayerView {
                         window.defer(cx, move |window, cx| on_close(window, cx));
                     }
                     this.pointer_started_inside = false;
+                    cx.stop_propagation();
                 }),
             )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(self.max_width))
-                    .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-                        // Capture phase ensures pointer starts inside even if a child Input/Button stops propagation.
-                        this.pointer_started_inside = true;
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.pointer_started_inside = true;
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.pointer_started_inside = false;
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(child),
-            )
+            .child(surface);
+
+        // Paint above chart tooltips (deferred priority 0) and below inner Select/popover menus (100).
+        deferred(backdrop).with_priority(MODAL_LAYER_DEFERRED_PRIORITY)
     }
 }
 

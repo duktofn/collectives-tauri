@@ -16,7 +16,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("file-types/seti.woff", SETI_WOFF),
 ];
 
-/// Asset source combining Collectives brand/file-type assets with `gpui-kit`'s bundled Lucide icons.
+/// Asset source combining Collectives brand/file-type assets with `gpui-kit`'s complete Lucide icon catalog.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CollectivesAssets;
 
@@ -25,11 +25,11 @@ impl AssetSource for CollectivesAssets {
         if let Some((_, bytes)) = CUSTOM_ASSETS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::Assets.load(path)
+        gpui_kit::assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_kit::assets::Assets.list(path)?;
+        let mut items = gpui_kit::assets::AllAssets.list(path)?;
         for (name, _) in CUSTOM_ASSETS {
             if path.is_empty() || name.starts_with(path) {
                 items.push(SharedString::from(*name));
@@ -64,5 +64,34 @@ mod tests {
             .unwrap()
             .expect("seti.woff present");
         assert_eq!(&woff[0..4], b"wOFF");
+    }
+
+    #[test]
+    fn loads_all_lucide_icons_used_by_collectives() {
+        use gpui_kit::assets::IconName;
+
+        let assets = CollectivesAssets;
+        for icon in [
+            IconName::CircleAlert,
+            IconName::FileText,
+            IconName::Folder,
+            IconName::Info,
+            IconName::List,
+            IconName::Monitor,
+            IconName::Moon,
+            IconName::Plus,
+            IconName::Search,
+            IconName::SquarePen,
+            IconName::Sun,
+            IconName::Trash,
+            IconName::TriangleAlert,
+            IconName::X,
+        ] {
+            let path = icon.path();
+            let loaded = assets
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("failed to load {path}: {e}"));
+            assert!(loaded.is_some(), "missing icon asset: {path}");
+        }
     }
 }

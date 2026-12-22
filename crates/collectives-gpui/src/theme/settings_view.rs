@@ -821,6 +821,8 @@ pub struct SettingsCallbacks {
             ) -> Result<Settings, String>,
         >,
     >,
+    pub on_applied: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub on_pending_change: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
     pub on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     pub on_pick_font: Option<Rc<dyn Fn() -> Option<PathBuf>>>,
     pub on_export_theme: Option<Rc<dyn Fn(&Settings) -> Result<(), String>>>,
@@ -1031,6 +1033,7 @@ impl SettingsView {
         });
 
         let weak_self = cx.entity().downgrade();
+        let on_pending_outer = callbacks.on_pending_change.clone();
         let templates_view = cx.new(|cx| {
             TemplateManagerView::new(
                 None,
@@ -1041,6 +1044,7 @@ impl SettingsView {
                         this.is_long_op_pending = pending;
                         cx.notify();
                     });
+                    let _ = &on_pending_outer;
                 })),
                 window,
                 cx,
@@ -1481,7 +1485,11 @@ impl SettingsView {
         }
         self.is_applying = true;
         self.apply_error = None;
+        if let Some(cb) = self.callbacks.on_pending_change.clone() {
+            window.defer(cx, move |w, cx| cb(true, w, cx));
+        }
         let next = self.draft.clone();
+        let mut did_apply = false;
         if let Some(cb) = self.callbacks.on_apply.clone() {
             match cb(
                 next.clone(),
@@ -1494,6 +1502,7 @@ impl SettingsView {
                     self.pending_font_sources.clear();
                     self.pending_theme_fonts.clear();
                     self.sync_controls_from_draft(window, cx);
+                    did_apply = true;
                 }
                 Err(err) => {
                     self.apply_error = Some(format!("Could not apply settings: {err}"));
@@ -1501,8 +1510,15 @@ impl SettingsView {
             }
         } else {
             self.baseline = next;
+            did_apply = true;
         }
         self.is_applying = false;
+        if let Some(cb) = self.callbacks.on_pending_change.clone() {
+            window.defer(cx, move |w, cx| cb(false, w, cx));
+        }
+        if did_apply && let Some(cb) = self.callbacks.on_applied.clone() {
+            window.defer(cx, move |w, cx| cb(w, cx));
+        }
         cx.notify();
     }
 }
@@ -1616,12 +1632,12 @@ impl Render for SettingsView {
         div()
             .flex()
             .flex_col()
-            .w(px(480.0))
+            .w_full()
             .h_full()
             .bg(theme.background)
             .border_1()
             .border_color(theme.border)
-            .rounded(px(10.0))
+            .rounded_xl()
             .shadow_lg()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
@@ -1635,73 +1651,110 @@ impl Render for SettingsView {
                     }
                 }
             }))
-            // Header
+            // Clean Header: Title + subtitle | visible × close button
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
+                    .gap_3()
                     .px_6()
-                    .py_5()
+                    .pt_5()
+                    .pb_4()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Customize appearance, workspace behavior, and templates."),
+                            ),
                     )
                     .child(
-                        Button::new("settings-close")
-                            .ghost()
-                            .small()
-                            .icon(IconName::X)
-                            .disabled(locked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.is_locked()
-                                    && let Some(cb) = this.callbacks.on_close.clone()
-                                {
-                                    window.defer(cx, move |window, cx| cb(window, cx));
-                                }
+                        div().flex_shrink_0().child(
+                            Button::new("settings-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::X)
+                                .tooltip("Close settings")
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if !this.is_locked()
+                                        && let Some(cb) = this.callbacks.on_close.clone()
+                                    {
+                                        window.defer(cx, move |window, cx| cb(window, cx));
+                                    }
+                                })),
+                        ),
+                    ),
+            )
+            // Segmented 3-tab bar (Appearance, Behavior, Templates — NO Shortcuts tab)
+            .child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .gap_1()
+                            .p_1()
+                            .rounded_lg()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .children(SettingsTab::ALL.iter().copied().map(|tab| {
+                                let active = self.active_tab == tab;
+                                Button::new(SharedString::from(format!(
+                                    "settings-tab-{}",
+                                    tab.label()
+                                )))
+                                .ghost()
+                                .small()
+                                .flex_1()
+                                .min_w_0()
+                                .label(tab.label())
+                                .disabled(locked)
+                                .when(active, |b| {
+                                    b.bg(theme.background)
+                                        .text_color(theme.foreground)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .shadow_xs()
+                                })
+                                .when(!active, |b| b.text_color(theme.muted_foreground))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab = tab;
+                                    cx.notify();
+                                }))
                             })),
                     ),
             )
-            // 3 category tabs ONLY (Appearance, Behavior, Templates — NO Shortcuts tab)
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .bg(theme.secondary)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .children(SettingsTab::ALL.iter().copied().map(|tab| {
-                        let active = self.active_tab == tab;
-                        Button::new(SharedString::from(format!("settings-tab-{}", tab.label())))
-                            .ghost()
-                            .small()
-                            .flex_1()
-                            .label(tab.label())
-                            .disabled(locked)
-                            .when(active, |b| b.bg(theme.background).border_1().border_color(theme.border))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_tab = tab;
-                                cx.notify();
-                            }))
-                    })),
-            )
-            // Body
+            // Scrollable Body
             .child(
                 div()
                     .id("settings-body")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_6()
+                    .p_5()
                     .flex()
                     .flex_col()
-                    .gap_6()
+                    .gap_4()
                     .child(match self.active_tab {
                         SettingsTab::Templates => self.templates_view.clone().into_any_element(),
                         SettingsTab::Appearance => {
@@ -1932,25 +1985,34 @@ impl Render for SettingsView {
                                                         ),
                                                 )
                                             })
-                                            // Save / Replace custom theme
+                                            // Save / Replace custom theme card
                                             .child(
                                                 div()
-                                                    .pt_3()
-                                                    .border_t_1()
+                                                    .p_4()
+                                                    .rounded_lg()
+                                                    .border_1()
                                                     .border_color(theme.border)
+                                                    .bg(theme.secondary)
                                                     .flex()
                                                     .flex_col()
-                                                    .gap_2()
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Theme name"))
-                                                    .child(Input::new(&self.theme_name_input).disabled(locked))
+                                                    .gap_3()
                                                     .child(
                                                         div()
                                                             .flex()
-                                                            .flex_wrap()
+                                                            .flex_col()
+                                                            .gap_1()
+                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Custom Themes & Sharing"))
+                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Save your customized palette locally or share it as JSON.")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
                                                             .gap_2()
+                                                            .child(div().flex_1().min_w_0().child(Input::new(&self.theme_name_input).disabled(locked)))
                                                             .child(
                                                                 Button::new("theme-save-new")
-                                                                    .outline()
+                                                                    .primary()
                                                                     .small()
                                                                     .label("Save new")
                                                                     .disabled(locked || validation_err.is_some())
@@ -2069,66 +2131,84 @@ impl Render for SettingsView {
                                                     }
                                                 })
                                             })
-                                            // Import / Export
+                                            // Import / Export card
                                             .child(
                                                 div()
+                                                    .p_3()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.secondary)
                                                     .flex()
-                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
                                                     .gap_2()
                                                     .child(
-                                                        Button::new("theme-export")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Export theme")
-                                                            .disabled(locked)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                if let Some(cb) = this.callbacks.on_export_theme.clone() {
-                                                                    this.is_long_op_pending = true;
-                                                                    cx.notify();
-                                                                    match cb(&this.baseline) {
-                                                                        Ok(()) => this.theme_message = Some("Theme exported successfully!".into()),
-                                                                        Err(err) => this.theme_message = Some(format!("Export failed: {err}")),
-                                                                    }
-                                                                    this.is_long_op_pending = false;
-                                                                    cx.notify();
-                                                                }
-                                                            })),
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("Theme JSON bundle"),
                                                     )
                                                     .child(
-                                                        Button::new("theme-import")
-                                                            .outline()
-                                                            .small()
-                                                            .label("Import theme")
-                                                            .disabled(locked)
-                                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                                if let Some(cb) = this.callbacks.on_import_theme.clone() {
-                                                                    this.is_long_op_pending = true;
-                                                                    cx.notify();
-                                                                    match cb() {
-                                                                        Ok(Some((imported, fonts))) => {
-                                                                            this.pending_font_sources.clear();
-                                                                            this.pending_theme_fonts.clear();
-                                                                            for f in fonts {
-                                                                                this.pending_theme_fonts.insert(f.file_name.clone(), f);
-                                                                            }
-                                                                            let mut merged = this.custom_themes();
-                                                                            for t in imported.custom_themes.clone().unwrap_or_default() {
-                                                                                if !merged.iter().any(|e| e.id == t.id) {
-                                                                                    merged.push(t);
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                Button::new("theme-import")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .label("Import JSON")
+                                                                    .disabled(locked)
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        if let Some(cb) = this.callbacks.on_import_theme.clone() {
+                                                                            this.is_long_op_pending = true;
+                                                                            cx.notify();
+                                                                            match cb() {
+                                                                                Ok(Some((imported, fonts))) => {
+                                                                                    this.pending_font_sources.clear();
+                                                                                    this.pending_theme_fonts.clear();
+                                                                                    for f in fonts {
+                                                                                        this.pending_theme_fonts.insert(f.file_name.clone(), f);
+                                                                                    }
+                                                                                    let mut merged = this.custom_themes();
+                                                                                    for t in imported.custom_themes.clone().unwrap_or_default() {
+                                                                                        if !merged.iter().any(|e| e.id == t.id) {
+                                                                                            merged.push(t);
+                                                                                        }
+                                                                                    }
+                                                                                    this.draft = imported;
+                                                                                    this.draft.custom_themes = (!merged.is_empty()).then_some(merged);
+                                                                                    this.sync_controls_from_draft(window, cx);
+                                                                                    this.theme_message = Some("Theme imported into draft. Click Apply to save.".into());
                                                                                 }
+                                                                                Ok(None) => {}
+                                                                                Err(err) => this.theme_message = Some(format!("Import failed: {err}")),
                                                                             }
-                                                                            this.draft = imported;
-                                                                            this.draft.custom_themes = (!merged.is_empty()).then_some(merged);
-                                                                            this.sync_controls_from_draft(window, cx);
-                                                                            this.theme_message = Some("Theme imported into draft. Click Apply to save.".into());
+                                                                            this.is_long_op_pending = false;
+                                                                            cx.notify();
                                                                         }
-                                                                        Ok(None) => {}
-                                                                        Err(err) => this.theme_message = Some(format!("Import failed: {err}")),
-                                                                    }
-                                                                    this.is_long_op_pending = false;
-                                                                    cx.notify();
-                                                                }
-                                                            })),
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                Button::new("theme-export")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .label("Export JSON")
+                                                                    .disabled(locked)
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        if let Some(cb) = this.callbacks.on_export_theme.clone() {
+                                                                            this.is_long_op_pending = true;
+                                                                            cx.notify();
+                                                                            match cb(&this.baseline) {
+                                                                                Ok(()) => this.theme_message = Some("Theme exported successfully!".into()),
+                                                                                Err(err) => this.theme_message = Some(format!("Export failed: {err}")),
+                                                                            }
+                                                                            this.is_long_op_pending = false;
+                                                                            cx.notify();
+                                                                        }
+                                                                    })),
+                                                            ),
                                                     ),
                                             )
                                             .into_any_element()
@@ -2139,35 +2219,86 @@ impl Render for SettingsView {
                                             .flex()
                                             .flex_col()
                                             .gap_4()
+                                            // Fonts card (2-column)
                                             .child(
-                                                div().flex().flex_col().gap_1()
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Body font"))
-                                                    .child(Select::new(&self.body_font_select).disabled(locked)),
-                                            )
-                                            .child(
-                                                div().flex().flex_col().gap_1()
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Code font"))
-                                                    .child(Select::new(&self.mono_font_select).disabled(locked)),
-                                            )
-                                            .child(
-                                                div().flex().gap_3()
+                                                div()
+                                                    .p_4()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.secondary)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_3()
                                                     .child(
-                                                        div().flex_1().flex().flex_col().gap_1()
-                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Line height"))
-                                                            .child(NumberInput::new(&self.line_height_input).disabled(locked)),
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .child("Fonts"),
                                                     )
                                                     .child(
-                                                        div().flex_1().flex().flex_col().gap_1()
-                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Font scale"))
-                                                            .child(NumberInput::new(&self.font_scale_input).disabled(locked)),
+                                                        div()
+                                                            .flex()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_1()
+                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Body font"))
+                                                                    .child(Select::new(&self.body_font_select).disabled(locked)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap_1()
+                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Code font"))
+                                                                    .child(Select::new(&self.mono_font_select).disabled(locked)),
+                                                            ),
                                                     ),
                                             )
+                                            // Sizing & Spacing card
                                             .child(
-                                                div().flex().gap_2()
-                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H1 (em)")).child(Input::new(&self.h1_input).disabled(locked)))
-                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H2 (em)")).child(Input::new(&self.h2_input).disabled(locked)))
-                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H3 (em)")).child(Input::new(&self.h3_input).disabled(locked)))
-                                                    .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H4 (em)")).child(Input::new(&self.h4_input).disabled(locked))),
+                                                div()
+                                                    .p_4()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.secondary)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .child("Sizing & Spacing"),
+                                                    )
+                                                    .child(
+                                                        div().flex().gap_3()
+                                                            .child(
+                                                                div().flex_1().flex().flex_col().gap_1()
+                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Line height"))
+                                                                    .child(NumberInput::new(&self.line_height_input).disabled(locked)),
+                                                            )
+                                                            .child(
+                                                                div().flex_1().flex().flex_col().gap_1()
+                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Font scale"))
+                                                                    .child(NumberInput::new(&self.font_scale_input).disabled(locked)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div().flex().gap_2()
+                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H1 (em)")).child(Input::new(&self.h1_input).disabled(locked)))
+                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H2 (em)")).child(Input::new(&self.h2_input).disabled(locked)))
+                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H3 (em)")).child(Input::new(&self.h3_input).disabled(locked)))
+                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H4 (em)")).child(Input::new(&self.h4_input).disabled(locked))),
+                                                    ),
                                             )
                                             // Custom fonts management
                                             .child(
@@ -2324,86 +2455,204 @@ impl Render for SettingsView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_5()
+                                .gap_4()
+                                // Editor Layout card
                                 .child(
-                                    div().flex().flex_col().gap_3()
-                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Note layout"))
-                                        .child(Select::new(&self.layout_select).disabled(locked))
+                                    div()
+                                        .p_4()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Editor Layout"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Control reading width and tab bar sizing."),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(theme.muted_foreground).child("Layout mode"))
+                                                .child(Select::new(&self.layout_select).disabled(locked)),
+                                        )
                                         .when(centered, |col| {
                                             col.child(
-                                                div().flex().flex_col().gap_1()
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Column width · {:.0}px", note_width)))
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(div().text_xs().text_color(theme.foreground).child("Column width"))
+                                                            .child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded_sm()
+                                                                    .bg(theme.background)
+                                                                    .border_1()
+                                                                    .border_color(theme.border)
+                                                                    .text_xs()
+                                                                    .text_color(theme.muted_foreground)
+                                                                    .child(format!("{:.0} px", note_width)),
+                                                            ),
+                                                    )
                                                     .child(Slider::new(&self.note_width_slider).disabled(locked)),
                                             )
                                         })
                                         .child(
-                                            div().flex().flex_col().gap_1()
-                                                .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Tab width · {:.0}px", tab_width)))
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(div().text_xs().text_color(theme.foreground).child("Tab width"))
+                                                        .child(
+                                                            div()
+                                                                .px_2()
+                                                                .py_1()
+                                                                .rounded_sm()
+                                                                .bg(theme.background)
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(format!("{:.0} px", tab_width)),
+                                                        ),
+                                                )
                                                 .child(Slider::new(&self.tab_width_slider).disabled(locked)),
                                         ),
                                 )
+                                // Workspace & Highlights card
                                 .child(
-                                    div().flex().flex_col().gap_3()
-                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Sidebar"))
+                                    div()
+                                        .p_4()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.secondary)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_4()
                                         .child(
-                                            Switch::new("sidebar-hover-reveal")
-                                                .checked(hover_reveal)
-                                                .label("Reveal hidden sidebar on hover")
-                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                    if !this.is_locked() {
-                                                        this.draft.sidebar_hover_reveal = Some(*checked);
-                                                        cx.notify();
-                                                    }
-                                                })),
-                                        )
-                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Move to the left edge to reveal it temporarily. Move away to hide it, or pin it to keep it open.")),
-                                )
-                                .child(
-                                    div().flex().flex_col().gap_3()
-                                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Word highlights"))
-                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words when you place the cursor on a word."))
-                                        .child(
-                                            Switch::new("hl-code")
-                                                .checked(hl_code)
-                                                .label("Code")
-                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                    if !this.is_locked() {
-                                                        this.draft.highlight_code_occurrences = Some(*checked);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("Workspace & Highlights"),
                                         )
                                         .child(
-                                            Switch::new("hl-md")
-                                                .checked(hl_md)
-                                                .label("Markdown")
-                                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                    if !this.is_locked() {
-                                                        this.draft.highlight_markdown_occurrences = Some(*checked);
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Reveal hidden sidebar on hover"))
+                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Move to the left edge to reveal the sidebar temporarily.")),
+                                                )
+                                                .child(
+                                                    Switch::new("sidebar-hover-reveal")
+                                                        .checked(hover_reveal)
+                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                            if !this.is_locked() {
+                                                                this.draft.sidebar_hover_reveal = Some(*checked);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        )
+                                        .child(div().h(px(1.0)).w_full().bg(theme.border))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Highlight code occurrences"))
+                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words under the cursor in code files.")),
+                                                )
+                                                .child(
+                                                    Switch::new("hl-code")
+                                                        .checked(hl_code)
+                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                            if !this.is_locked() {
+                                                                this.draft.highlight_code_occurrences = Some(*checked);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Highlight Markdown occurrences"))
+                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words under the cursor in Markdown notes.")),
+                                                )
+                                                .child(
+                                                    Switch::new("hl-md")
+                                                        .checked(hl_md)
+                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                                            if !this.is_locked() {
+                                                                this.draft.highlight_markdown_occurrences = Some(*checked);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
                                         ),
                                 )
                                 .into_any_element()
                         }
-                    })
-                    .when(self.active_tab != SettingsTab::Templates, |body| {
-                        body.child(
-                            Button::new("settings-reset-all")
-                                .outline()
-                                .w_full()
-                                .label("Reset to default settings")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.draft = reset_settings_preserving_library(&this.draft);
-                                    this.sync_controls_from_draft(window, cx);
-                                    cx.notify();
-                                })),
-                        )
                     }),
             )
-            // Footer
+            // Sticky Footer: Reset defaults (left) | Cancel & Apply (right)
             .child(
                 div()
                     .px_5()
@@ -2445,29 +2694,71 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .items_center()
+                            .justify_between()
                             .gap_2()
                             .child(
-                                Button::new("settings-cancel")
-                                    .outline()
-                                    .label("Cancel")
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if !this.is_locked()
-                                            && let Some(cb) = this.callbacks.on_close.clone()
-                                        {
-                                            window.defer(cx, move |window, cx| cb(window, cx));
-                                        }
-                                    })),
+                                div().child(if self.active_tab != SettingsTab::Templates {
+                                    Button::new("settings-reset-all")
+                                        .ghost()
+                                        .small()
+                                        .label("Reset defaults")
+                                        .text_color(theme.muted_foreground)
+                                        .disabled(locked)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.draft = reset_settings_preserving_library(&this.draft);
+                                            this.sync_controls_from_draft(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                }),
                             )
                             .child(
-                                Button::new("settings-apply")
-                                    .primary()
-                                    .label(if self.is_applying { "Applying…" } else { "Apply" })
-                                    .disabled(!can_apply)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.handle_apply(window, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(is_dirty, |row| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(theme.primary),
+                                                )
+                                                .child("Unsaved"),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("settings-cancel")
+                                            .outline()
+                                            .label("Cancel")
+                                            .disabled(locked)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if !this.is_locked()
+                                                    && let Some(cb) = this.callbacks.on_close.clone()
+                                                {
+                                                    window.defer(cx, move |window, cx| cb(window, cx));
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-apply")
+                                            .primary()
+                                            .label(if self.is_applying { "Applying…" } else { "Apply" })
+                                            .disabled(!can_apply)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.handle_apply(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )

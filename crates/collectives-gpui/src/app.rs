@@ -12,10 +12,11 @@
 
 use crate::dialogs::{
     Announcer, ChartEditorDialog, ContentSearchDialog, ContentSearchMatch, ContentSearchPage,
-    ModalLayerView, ModalStack, MoveEntryDialog, MoveRelinkPromptDialog, MoveTargetOption,
-    NoteLinkCandidateItem, NoteLinkCandidatesDialog, QuickOpenCandidate, QuickOpenDialog,
-    RecoveryDialog, RecoveryDraftItem, SimpleDialogMode, SimpleDialogView, ZipConflictDialog,
-    ZipConflictItem, ZipResolution, render_editor_conflict_banner, render_save_notice_banner,
+    ModalLayerView, ModalPlacement, ModalStack, MoveEntryDialog, MoveRelinkPromptDialog,
+    MoveTargetOption, NoteLinkCandidateItem, NoteLinkCandidatesDialog, QuickOpenCandidate,
+    QuickOpenDialog, RecoveryDialog, RecoveryDraftItem, SimpleDialogMode, SimpleDialogView,
+    ZipConflictDialog, ZipConflictItem, ZipResolution, render_editor_conflict_banner,
+    render_save_notice_banner,
 };
 use crate::editor::{
     CustomTemplateEntry, EditorView, EditorViewEvent, WikiLinkStatus, WikiLinkToken,
@@ -42,9 +43,12 @@ use crate::types::{
     BacklinkItem, DocumentConflictKind, DocumentFileKind, ModalKind, NoticeSeverity,
     OutlineHeading, QuickNoteSaveStatus, TabItem, ThemeTokens, WikiLinkFragment,
 };
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Task, Window, div,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1648,7 +1652,7 @@ impl CollectivesApp {
                 let w = make();
                 Some(Rc::new(move |_win, cx| {
                     w.upgrade()
-                        .map(|entity| entity.read(cx).render_editor_slot_content(cx))
+                        .map(|entity| entity.read(cx).render_editor_slot_content(w.clone(), cx))
                         .unwrap_or_else(|| div().into_any_element())
                 }))
             },
@@ -1658,7 +1662,11 @@ impl CollectivesApp {
             .update(cx, |shell, _| shell.set_callbacks(callbacks));
     }
 
-    fn render_editor_slot_content(&self, cx: &App) -> AnyElement {
+    fn render_editor_slot_content(
+        &self,
+        app_weak: gpui_kit::WeakEntity<Self>,
+        cx: &App,
+    ) -> AnyElement {
         let ctrl = self.controller.borrow();
         let save_notice = ctrl.store.document.save_notice.clone();
         let conflict_kind = ctrl.store.document.conflict_kind;
@@ -1678,15 +1686,15 @@ impl CollectivesApp {
             let shell = self.shell.clone();
             container = container.child(div().px_4().pt_2().child(render_save_notice_banner(
                 notice_msg,
-                move |_win, cx| {
-                    ctrl_dismiss
-                        .borrow_mut()
-                        .store
-                        .document
-                        .dismiss_save_notice();
-                    shell.update(cx, |s, cx| {
-                        let c = ctrl_dismiss.borrow();
-                        s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                move |win, cx| {
+                    let ctrl = ctrl_dismiss.clone();
+                    let shell = shell.clone();
+                    win.defer(cx, move |_win, cx| {
+                        ctrl.borrow_mut().store.document.dismiss_save_notice();
+                        shell.update(cx, |s, cx| {
+                            let c = ctrl.borrow();
+                            s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                        });
                     });
                 },
                 cx,
@@ -1697,13 +1705,12 @@ impl CollectivesApp {
             let is_file_conflict = conflict_kind == Some(DocumentConflictKind::File);
             let ctrl_retry = self.controller.clone();
             let ctrl_copy = self.controller.clone();
-            let ctrl_compare = self.controller.clone();
+            let app_weak_compare = app_weak;
             let ctrl_keep = self.controller.clone();
             let ctrl_reload = self.controller.clone();
             let editor_reload = self.editor.clone();
             let shell_retry = self.shell.clone();
             let shell_copy = self.shell.clone();
-            let shell_compare = self.shell.clone();
             let shell_keep = self.shell.clone();
             let shell_reload = self.shell.clone();
 
@@ -1711,83 +1718,95 @@ impl CollectivesApp {
                 is_file_conflict,
                 doc_error.as_deref(),
                 is_saving,
-                move |_win, cx| {
-                    let _ = ctrl_retry.borrow_mut().save_active_document();
-                    let c = ctrl_retry.borrow();
-                    shell_retry.update(cx, |s, cx| {
-                        s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
-                    });
-                },
-                move |_win, cx| {
-                    let default_name = ctrl_copy
-                        .borrow()
-                        .store
-                        .document
-                        .current_file_name()
-                        .map(|n| format!("{n}-copy.md"))
-                        .unwrap_or_else(|| "note-copy.md".into());
-                    if let Some(dest) = NativeDialogs::save_document_dialog(
-                        "Save a copy of your draft",
-                        &default_name,
-                    ) {
-                        let dest_str = path_to_string(&dest);
-                        if let Err(err) = ctrl_copy.borrow_mut().save_conflict_draft_copy(&dest_str)
-                        {
-                            ctrl_copy.borrow_mut().store.set_notice(
-                                "Could not save copy",
-                                err,
-                                NoticeSeverity::Error,
-                            );
-                        }
-                        let c = ctrl_copy.borrow();
-                        shell_copy.update(cx, |s, cx| {
+                move |win, cx| {
+                    let ctrl = ctrl_retry.clone();
+                    let shell = shell_retry.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let _ = ctrl.borrow_mut().save_active_document();
+                        let c = ctrl.borrow();
+                        shell.update(cx, |s, cx| {
                             s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
                         });
-                    }
-                },
-                move |_win, cx| {
-                    // Compare & overwrite disk version with current draft after reviewing.
-                    if let Err(err) = ctrl_compare.borrow_mut().overwrite_external_conflict() {
-                        ctrl_compare.borrow_mut().store.set_notice(
-                            "Overwrite conflict",
-                            err,
-                            NoticeSeverity::Error,
-                        );
-                    }
-                    let c = ctrl_compare.borrow();
-                    shell_compare.update(cx, |s, cx| {
-                        s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
-                    });
-                },
-                move |_win, cx| {
-                    ctrl_keep.borrow_mut().store.document.keep_editing();
-                    let c = ctrl_keep.borrow();
-                    shell_keep.update(cx, |s, cx| {
-                        s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
                     });
                 },
                 move |win, cx| {
-                    if let Ok(true) = ctrl_reload.borrow_mut().reload_external_conflict() {
-                        let (sk, path, kind, content, ro) = {
-                            let c = ctrl_reload.borrow();
-                            (
-                                c.store.document.session_key(),
-                                c.store.document.open_file_path.clone(),
-                                c.store
-                                    .document
-                                    .file_kind
-                                    .unwrap_or(DocumentFileKind::Markdown),
-                                c.store.document.current_content.clone(),
-                                c.store.document.is_read_only,
-                            )
-                        };
-                        editor_reload.update(cx, |ed, cx| {
-                            ed.open_document(sk, path, kind, content, ro, win, cx);
+                    let ctrl = ctrl_copy.clone();
+                    let shell = shell_copy.clone();
+                    win.defer(cx, move |_win, cx| {
+                        let default_name = ctrl
+                            .borrow()
+                            .store
+                            .document
+                            .current_file_name()
+                            .map(|n| format!("{n}-copy.md"))
+                            .unwrap_or_else(|| "note-copy.md".into());
+                        if let Some(dest) = NativeDialogs::save_document_dialog(
+                            "Save a copy of your draft",
+                            &default_name,
+                        ) {
+                            let dest_str = path_to_string(&dest);
+                            if let Err(err) = ctrl.borrow_mut().save_conflict_draft_copy(&dest_str)
+                            {
+                                ctrl.borrow_mut().store.set_notice(
+                                    "Could not save copy",
+                                    err,
+                                    NoticeSeverity::Error,
+                                );
+                            }
+                            let c = ctrl.borrow();
+                            shell.update(cx, |s, cx| {
+                                s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                            });
+                        }
+                    });
+                },
+                move |win, cx| {
+                    // DEC-006: open explicit Draft vs. Disk comparison modal instead of overwriting disk directly.
+                    let w = app_weak_compare.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_conflict_compare_modal(win, cx);
                         });
-                    }
-                    let c = ctrl_reload.borrow();
-                    shell_reload.update(cx, |s, cx| {
-                        s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                    });
+                },
+                move |win, cx| {
+                    let ctrl = ctrl_keep.clone();
+                    let shell = shell_keep.clone();
+                    win.defer(cx, move |_win, cx| {
+                        ctrl.borrow_mut().store.document.keep_editing();
+                        let c = ctrl.borrow();
+                        shell.update(cx, |s, cx| {
+                            s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                        });
+                    });
+                },
+                move |win, cx| {
+                    let ctrl = ctrl_reload.clone();
+                    let editor = editor_reload.clone();
+                    let shell = shell_reload.clone();
+                    win.defer(cx, move |win, cx| {
+                        if let Ok(true) = ctrl.borrow_mut().reload_external_conflict() {
+                            let (sk, path, kind, content, ro) = {
+                                let c = ctrl.borrow();
+                                (
+                                    c.store.document.session_key(),
+                                    c.store.document.open_file_path.clone(),
+                                    c.store
+                                        .document
+                                        .file_kind
+                                        .unwrap_or(DocumentFileKind::Markdown),
+                                    c.store.document.current_content.clone(),
+                                    c.store.document.is_read_only,
+                                )
+                            };
+                            editor.update(cx, |ed, cx| {
+                                ed.open_document(sk, path, kind, content, ro, win, cx);
+                            });
+                        }
+                        let c = ctrl.borrow();
+                        shell.update(cx, |s, cx| {
+                            s.sync_from_store(&c.store, c.theme_tokens.clone(), cx);
+                        });
                     });
                 },
                 cx,
@@ -1882,12 +1901,36 @@ impl CollectivesApp {
                 content,
             } => {
                 self.synced_content = content.clone();
+                let before = {
+                    let ctrl = self.controller.borrow();
+                    (
+                        ctrl.store.document.is_dirty,
+                        ctrl.store.document.is_saving,
+                        ctrl.store.document.conflict_kind,
+                        ctrl.store.navigation.active_outline.clone(),
+                    )
+                };
                 if self.controller.borrow_mut().on_editor_content_changed(
                     &session_key,
                     content,
                     Instant::now(),
                 ) {
-                    self.sync_shell_from_store(cx);
+                    let changed = {
+                        let ctrl = self.controller.borrow();
+                        let after = (
+                            ctrl.store.document.is_dirty,
+                            ctrl.store.document.is_saving,
+                            ctrl.store.document.conflict_kind,
+                            &ctrl.store.navigation.active_outline,
+                        );
+                        before.0 != after.0
+                            || before.1 != after.1
+                            || before.2 != after.2
+                            || &before.3 != after.3
+                    };
+                    if changed {
+                        self.sync_shell_from_store(cx);
+                    }
                 }
             }
             EditorViewEvent::ModeChanged { mode } => {
@@ -1975,16 +2018,37 @@ impl CollectivesApp {
         content_builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.present_modal_with_placement(
+            ModalPlacement::Centered,
+            kind,
+            max_width,
+            content_builder,
+            cx,
+        );
+    }
+
+    fn present_modal_with_placement(
+        &mut self,
+        placement: ModalPlacement,
+        kind: ModalKind,
+        max_width: f32,
+        content_builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.controller.borrow_mut().store.set_modal(kind);
         self.modal_stack.acquire(Some(self.focus_handle.clone()));
         self.shell.update(cx, |s, _| s.set_modal_open(true));
         let app_weak = cx.entity().downgrade();
         let layer = cx.new(|cx| {
-            ModalLayerView::new(
+            ModalLayerView::with_placement(
+                placement,
                 false,
                 max_width,
                 move |window, cx| {
-                    let _ = app_weak.update(cx, |this, cx| this.dismiss_modal(window, cx));
+                    let w = app_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = w.update(cx, |this, cx| this.dismiss_modal(window, cx));
+                    });
                 },
                 content_builder,
                 cx,
@@ -1992,6 +2056,234 @@ impl CollectivesApp {
         });
         self.modal_layer = Some(layer);
         cx.notify();
+    }
+
+    /// Explicit side-by-side Draft vs. Disk comparison modal (`DEC-006`).
+    fn open_conflict_compare_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (path, draft_content, disk_result) = {
+            let ctrl = self.controller.borrow();
+            let path = ctrl
+                .store
+                .document
+                .open_file_path
+                .clone()
+                .unwrap_or_default();
+            let draft = ctrl.store.document.current_content.clone();
+            let disk = if path.is_empty() {
+                Err("No active file path.".to_string())
+            } else {
+                services::read_file(&ctrl.store.runtime.services, path.clone())
+                    .map(|f| f.content)
+                    .map_err(|e| format!("{}: {}", e.code, e.message))
+            };
+            (path, draft, disk)
+        };
+        let disk_text =
+            disk_result.unwrap_or_else(|err| format!("(Could not read disk file: {err})"));
+        let app_overwrite = cx.entity().downgrade();
+        let app_reload = cx.entity().downgrade();
+        let app_save_copy = cx.entity().downgrade();
+        let app_cancel = cx.entity().downgrade();
+
+        self.present_modal(
+            ModalKind::Confirm,
+            1080.0,
+            move |_, cx| {
+                let theme = cx.theme().clone();
+                let app_ow = app_overwrite.clone();
+                let app_rl = app_reload.clone();
+                let app_sc = app_save_copy.clone();
+                let app_cn = app_cancel.clone();
+                div()
+                    .w_full()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Compare versions"),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                SharedString::from(format!(
+                                    "Review your draft against the version on disk: {path}"
+                                )),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .h(px(380.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Your draft"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("compare-draft-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(SharedString::from(draft_content.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Disk version"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("compare-disk-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .p_3()
+                                            .rounded_md()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(SharedString::from(disk_text.clone())),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(Button::new("cmp-cancel").ghost().label("Cancel").on_click(
+                                move |_, win, cx| {
+                                    let w = app_cn.clone();
+                                    win.defer(cx, move |win, cx| {
+                                        let _ = w.update(cx, |this, cx| {
+                                            this.dismiss_modal(win, cx);
+                                        });
+                                    });
+                                },
+                            ))
+                            .child(
+                                Button::new("cmp-save-copy")
+                                    .outline()
+                                    .label("Save a copy")
+                                    .on_click(move |_, win, cx| {
+                                        let w = app_sc.clone();
+                                        win.defer(cx, move |win, cx| {
+                                            let _ = w.update(cx, |this, cx| {
+                                                let default_name = this
+                                                    .controller
+                                                    .borrow()
+                                                    .store
+                                                    .document
+                                                    .current_file_name()
+                                                    .map(|n| format!("{n}-copy.md"))
+                                                    .unwrap_or_else(|| "note-copy.md".into());
+                                                if let Some(dest) =
+                                                    NativeDialogs::save_document_dialog(
+                                                        "Save a copy of your draft",
+                                                        &default_name,
+                                                    )
+                                                {
+                                                    let dest_str = path_to_string(&dest);
+                                                    let _ = this
+                                                        .controller
+                                                        .borrow_mut()
+                                                        .save_conflict_draft_copy(&dest_str);
+                                                    this.sync_shell_from_store(cx);
+                                                }
+                                                let _ = win;
+                                            });
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("cmp-reload-disk")
+                                    .outline()
+                                    .label("Reload disk version")
+                                    .on_click(move |_, win, cx| {
+                                        let w = app_rl.clone();
+                                        win.defer(cx, move |win, cx| {
+                                            let _ = w.update(cx, |this, cx| {
+                                                let _ = this
+                                                    .controller
+                                                    .borrow_mut()
+                                                    .reload_external_conflict();
+                                                this.dismiss_modal(win, cx);
+                                                this.sync_all_views(win, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("cmp-keep-draft")
+                                    .primary()
+                                    .label("Keep my draft (overwrite disk)")
+                                    .on_click(move |_, win, cx| {
+                                        let w = app_ow.clone();
+                                        win.defer(cx, move |win, cx| {
+                                            let _ = w.update(cx, |this, cx| {
+                                                if let Err(err) = this
+                                                    .controller
+                                                    .borrow_mut()
+                                                    .overwrite_external_conflict()
+                                                {
+                                                    this.controller.borrow_mut().store.set_notice(
+                                                        "Overwrite conflict",
+                                                        err,
+                                                        NoticeSeverity::Error,
+                                                    );
+                                                }
+                                                this.dismiss_modal(win, cx);
+                                                this.sync_all_views(win, cx);
+                                            });
+                                        });
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        );
     }
 
     fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2073,7 +2365,7 @@ impl CollectivesApp {
 
         self.present_modal(
             ModalKind::QuickOpen,
-            560.0,
+            680.0,
             move |_, _| dialog.clone().into_any_element(),
             cx,
         );
@@ -2137,10 +2429,15 @@ impl CollectivesApp {
                 },
                 move |hit| {
                     *pending_jump.borrow_mut() = Some((hit.line_number, hit.column_utf16));
-                    ctrl_open
-                        .borrow_mut()
+                    let mut ctrl = ctrl_open.borrow_mut();
+                    let target = ctrl
                         .store
-                        .select_entry(Some(hit.entry_id))
+                        .collections
+                        .active_collection()
+                        .and_then(|c| find_entry_by_id(&c.entries, &hit.entry_id))
+                        .map(|_| hit.entry_id.clone())
+                        .unwrap_or_else(|| hit.path.clone());
+                    ctrl.store.select_entry(Some(target))
                 },
                 move |window, cx| {
                     let jump = pending_jump_close.borrow_mut().take();
@@ -2161,7 +2458,7 @@ impl CollectivesApp {
 
         self.present_modal(
             ModalKind::ContentSearch,
-            660.0,
+            820.0,
             move |_, _| dialog.clone().into_any_element(),
             cx,
         );
@@ -2922,9 +3219,25 @@ impl CollectivesApp {
         let app_weak = cx.entity().downgrade();
         let app_weak_close = cx.entity().downgrade();
 
+        let dialog_title = if is_group {
+            "Move Group"
+        } else if self
+            .controller
+            .borrow()
+            .store
+            .collections
+            .active_collection()
+            .and_then(|c| find_entry_by_id(&c.entries, &entry_id))
+            .is_some_and(|e| matches!(e, Entry::FolderRef { .. }))
+        {
+            "Move Folder Reference"
+        } else {
+            "Move File"
+        };
+
         let dialog = cx.new(|_| {
             MoveEntryDialog::new(
-                "Move Entry",
+                dialog_title,
                 label,
                 options,
                 initial_id,
@@ -3161,7 +3474,15 @@ impl CollectivesApp {
                             .controller
                             .borrow_mut()
                             .discard_recovery_draft(&item.id);
+                        let has_more = {
+                            let mut ctrl = this.controller.borrow_mut();
+                            ctrl.store.refresh_recovery_drafts();
+                            !ctrl.store.pending_recovery_drafts.is_empty()
+                        };
                         this.dismiss_modal(window, cx);
+                        if has_more {
+                            this.open_recovery_modal(window, cx);
+                        }
                         this.sync_all_views(window, cx);
                     });
                 },
@@ -3469,6 +3790,8 @@ impl CollectivesApp {
         };
         let templates = self.build_template_callbacks(cx);
         let ctrl_apply = self.controller.clone();
+        let app_weak_applied = cx.entity().downgrade();
+        let app_weak_pending = cx.entity().downgrade();
         let app_weak_close = cx.entity().downgrade();
         let export_dir = app_data_dir.clone();
         let import_dir = app_data_dir;
@@ -3481,8 +3804,8 @@ impl CollectivesApp {
                     imported_theme_fonts,
                 )
             })),
-            on_close: Some(Rc::new(move |window, cx| {
-                let _ = app_weak_close.update(cx, |this, cx| {
+            on_applied: Some(Rc::new(move |window, cx| {
+                let _ = app_weak_applied.update(cx, |this, cx| {
                     let (tokens, fonts, root) = {
                         let ctrl = this.controller.borrow();
                         (
@@ -3495,6 +3818,18 @@ impl CollectivesApp {
                     if !fonts.is_empty() {
                         load_custom_fonts_into_gpui(&fonts, &root, cx);
                     }
+                    this.sync_all_views(window, cx);
+                });
+            })),
+            on_pending_change: Some(Rc::new(move |pending, _window, cx| {
+                let _ = app_weak_pending.update(cx, |this, cx| {
+                    if let Some(layer) = &this.modal_layer {
+                        layer.update(cx, |l, cx| l.set_pending(pending, cx));
+                    }
+                });
+            })),
+            on_close: Some(Rc::new(move |window, cx| {
+                let _ = app_weak_close.update(cx, |this, cx| {
                     this.dismiss_modal(window, cx);
                     this.sync_all_views(window, cx);
                 });
@@ -3520,9 +3855,10 @@ impl CollectivesApp {
 
         let settings_view =
             cx.new(|cx| SettingsView::new(initial, system_is_dark, callbacks, window, cx));
-        self.present_modal(
+        self.present_modal_with_placement(
+            ModalPlacement::RightDrawer,
             ModalKind::Settings,
-            780.0,
+            540.0,
             move |_, _| settings_view.clone().into_any_element(),
             cx,
         );
@@ -3667,7 +4003,11 @@ impl CollectivesApp {
                 let mut ctrl = c_keep.borrow_mut();
                 let repo = ctrl.store.runtime.services.quick_notes.clone();
                 let ui = ctrl.store.runtime.ui_state_store.clone();
-                ctrl.store.quick_notes.keep_draft(&repo, &ui);
+                if !ctrl.store.quick_notes.keep_draft(&repo, &ui) {
+                    return Err(ctrl.store.quick_notes.error.clone().unwrap_or_else(|| {
+                        "Could not replace the saved version with your draft.".into()
+                    }));
+                }
                 ctrl.quick_note_active_state()
                     .ok_or_else(|| "Active quick note missing after rebase.".into())
             })),

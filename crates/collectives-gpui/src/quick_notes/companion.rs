@@ -255,6 +255,7 @@ impl QuickNotesCompanionView {
             EditorState::new(window, cx)
                 .language("markdown")
                 .soft_wrap(true)
+                .line_number(false)
                 .placeholder("Write a quick note…")
                 .default_value(initial_content)
         });
@@ -570,82 +571,91 @@ impl Render for QuickNotesCompanionView {
                     }
                 }
             }))
-            // Custom frameless header: New | blank drag bar | Library + recovery badge | Close
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("qn-new")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .disabled(blocked)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.flush_active(cx) {
-                                    this.window_error = Some("Save needs attention before creating a new note.".into());
-                                    cx.notify();
-                                    return;
-                                }
-                                if let Some(cb) = this.callbacks.on_create.clone() {
-                                    match cb() {
-                                        Ok(note) => this.set_active_note(note, window, cx),
-                                        Err(err) => {
-                                            this.window_error = Some(err);
-                                            cx.notify();
-                                        }
-                                    }
-                                }
-                            })),
-                    )
-                    // Blank draggable title bar region
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(48.0))
-                            .h(px(28.0))
-                            .cursor_grab()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move();
-                            }),
-                    )
+                    // Custom frameless header: New | blank drag bar | Library + recovery badge | Close
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .w_full()
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme.border.alpha(0.5))
                             .child(
-                                Button::new("qn-library-toggle")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::List)
-                                    .when(recovery_count > 0, |b| b.label(format!("{recovery_count}")))
-                                    .disabled(blocked)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.library_open = !this.library_open;
-                                        if this.library_open {
-                                            this.refresh_library(cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("qn-new")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .tooltip("New Quick Note")
+                                        .disabled(blocked)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if !this.flush_active(cx) {
+                                                this.window_error = Some("Save needs attention before creating a new note.".into());
+                                                cx.notify();
+                                                return;
+                                            }
+                                            if let Some(cb) = this.callbacks.on_create.clone() {
+                                                match cb() {
+                                                    Ok(note) => this.set_active_note(note, window, cx),
+                                                    Err(err) => {
+                                                        this.window_error = Some(err);
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }
+                                        })),
+                                ),
+                            )
+                            // Blank draggable title bar region
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(24.0))
+                                    .h(px(28.0))
+                                    .cursor_grab()
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.start_window_move();
+                                    }),
                             )
                             .child(
-                                Button::new("qn-close")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::X)
-                                    .disabled(blocked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_close(window, cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("qn-library-toggle")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::List)
+                                            .tooltip("Notes library")
+                                            .when(recovery_count > 0, |b| b.label(format!("{recovery_count}")))
+                                            .disabled(blocked)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.library_open = !this.library_open;
+                                                if this.library_open {
+                                                    this.refresh_library(cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("qn-close")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::X)
+                                            .tooltip("Close Quick Notes")
+                                            .disabled(blocked)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.request_close(window, cx);
+                                            })),
+                                    ),
                             ),
-                    ),
-            )
+                    )
             // Error banners
             .when_some(self.window_error.clone(), |root, err| {
                 root.child(
@@ -802,16 +812,22 @@ impl Render for QuickNotesCompanionView {
                                         ),
                                 )
                             })
-                            // Built-in GPUI source editor
+                            // Seamless full-height editor (no border, no card box, no line-number gutter)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_h_0()
+                                    .w_full()
                                     .px_2()
                                     .pb_2()
                                     .child(
                                         Editor::new(&self.editor_state)
+                                            .appearance(false)
                                             .bordered(false)
+                                            .h_full()
+                                            .w_full()
+                                            .font_family(theme.font_family.clone())
+                                            .text_size(theme.font_size)
                                             .disabled(blocked),
                                     ),
                             )
@@ -1005,28 +1021,34 @@ impl Render for QuickNotesCompanionView {
                     .gap_2()
                     .px_3()
                     .py_1()
+                    .w_full()
                     .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(theme.border.alpha(0.5))
                     .child(
-                        Button::new("qn-delete")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .disabled(blocked || self.active.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.active.is_some() {
-                                    // Per spec §4.2: flush pending edits before presenting delete confirmation.
-                                    if !this.flush_active(cx) {
-                                        this.window_error = Some(
-                                            "Save needs attention before deleting this note."
-                                                .into(),
-                                        );
+                        div().flex_shrink_0().child(
+                            Button::new("qn-delete")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Trash)
+                                .tooltip("Delete Quick Note")
+                                .disabled(blocked || self.active.is_none())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active.is_some() {
+                                        // Per spec §4.2: flush pending edits before presenting delete confirmation.
+                                        if !this.flush_active(cx) {
+                                            this.window_error = Some(
+                                                "Save needs attention before deleting this note."
+                                                    .into(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.confirm_modal = Some(ConfirmModal::DeleteActive);
                                         cx.notify();
-                                        return;
                                     }
-                                    this.confirm_modal = Some(ConfirmModal::DeleteActive);
-                                    cx.notify();
-                                }
-                            })),
+                                })),
+                        ),
                     )
                     .child(
                         div()

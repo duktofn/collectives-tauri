@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use collectives_gpui::dialogs::{
     AnnouncementPriority, Announcer, CHART_PREVIEW_DEBOUNCE_MS, CONTENT_SEARCH_DEBOUNCE_MS,
-    CONTENT_SEARCH_PAGE_SIZE, ChartDraft, ChartKind, ModalStack, QUICK_OPEN_DEBOUNCE_MS,
+    CONTENT_SEARCH_PAGE_SIZE, ChartDraft, ChartKind, DRAWER_TOP_OFFSET,
+    MODAL_LAYER_DEFERRED_PRIORITY, ModalPlacement, ModalStack, QUICK_OPEN_DEBOUNCE_MS,
     QUICK_OPEN_LIMIT, QuickOpenCandidate, RECOVERY_PREVIEW_MAX_CHARS, ZipConflictItem,
     ZipResolution, announcement_key, apply_bulk_zip_resolution, chart_draft_from_yaml,
     merge_bulk_zip_resolution, pie_shares, rank_quick_open_candidates, serialize_chart_draft,
@@ -457,4 +458,16 @@ fn quick_notes_geometry_title_status_and_close_barrier_match_spec() {
         false,
         false
     ));
+}
+
+#[test]
+fn modal_placement_and_z_order_sit_above_tooltips_and_below_popups() {
+    assert_eq!(ModalPlacement::default(), ModalPlacement::Centered);
+    assert_ne!(ModalPlacement::Centered, ModalPlacement::RightDrawer);
+    assert_eq!(DRAWER_TOP_OFFSET, 41.0);
+    // Strictly above chart tooltip deferred priority (0) and below gpui_base::POPUP_PRIORITY (100).
+    const {
+        assert!(MODAL_LAYER_DEFERRED_PRIORITY > 0);
+        assert!(MODAL_LAYER_DEFERRED_PRIORITY < 100);
+    }
 }

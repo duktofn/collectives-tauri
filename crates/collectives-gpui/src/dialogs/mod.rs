@@ -22,8 +22,9 @@ pub use conflict_dialogs::{
 };
 pub use modal_layer::{
     APP_NOTICE_MAX_WIDTH, APP_NOTICE_TOP_OFFSET, AnnouncementPriority, AnnouncementRecord,
-    Announcer, ModalLayerView, ModalStack, SimpleDialogMode, SimpleDialogView, announcement_key,
-    render_app_notice, render_folder_ref_readiness_notice, render_save_notice_banner,
+    Announcer, DRAWER_TOP_OFFSET, MODAL_LAYER_DEFERRED_PRIORITY, ModalLayerView, ModalPlacement,
+    ModalStack, SimpleDialogMode, SimpleDialogView, announcement_key, render_app_notice,
+    render_folder_ref_readiness_notice, render_save_notice_banner,
 };
 pub use search_dialogs::{
     CONTENT_SEARCH_DEBOUNCE_MS, CONTENT_SEARCH_PAGE_SIZE, ContentSearchDialog, ContentSearchMatch,
