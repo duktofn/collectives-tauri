@@ -16,6 +16,8 @@ blake3 = "1.5.1"
 chrono = { version = "0.4.38", features = ["serde"] }
 uuid = { version = "1.8", features = ["v4"] }
 regex = "1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3.0"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

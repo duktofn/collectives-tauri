@@ -1141,6 +1141,8 @@ dependencies = [
  "blake3",
  "chrono",
  "gpui-kit",
+ "html5ever 0.27.0",
+ "markup5ever_rcdom",
  "open",
  "pulldown-cmark",
  "raw-window-handle",
