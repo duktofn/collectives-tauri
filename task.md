@@ -183,8 +183,53 @@
 | TASK-159 | [Fix Write-mode active line indentation/scroll, smooth Outline scroll, and persistent low-FPS lag](tasks/archive/TASK-159.md) | Done | 2026-12-25 |
 | TASK-160 | [Add manual numeric input for centered column width and tab width in Settings](tasks/archive/TASK-160.md) | Done | 2026-12-25 |
 | TASK-161 | [Fix UI freeze when deleting a file entry or collection](tasks/archive/TASK-161.md) | Done | 2026-12-25 |
+| TASK-162 | [Remove left-sidebar search note content button](tasks/archive/TASK-162.md) | Done | 2026-12-25 |
+| TASK-163 | [Make Quick Notes companion window movable on Windows](tasks/archive/TASK-163.md) | Done | 2026-12-25 |
+| TASK-164 | [Reorganize and redesign Settings UI](tasks/archive/TASK-164.md) | Done | 2026-12-25 |
+| TASK-165 | Implement standalone HTML renderer with embedded CSS styling | On-Going | 2026-12-25 |
+| TASK-166 | [Prevent dynamic sidebar auto-hide over popups and add file Rename/Delete to context menu](tasks/archive/TASK-166.md) | Done | 2026-12-25 |
 
 ## Active
+
+## TASK-165 — Implement standalone HTML renderer with embedded CSS styling
+
+**State:** On-Going
+**Current Step:** Step 1 — Build HTML5 + embedded CSS parser/cascade engine (`html5ever` + `markup5ever_rcdom`) and native GPUI styled renderer with caching, interactive `<details>`, and inline `<svg>` support
+
+### Description
+Replace the plain unstyled `TextView::html` preview for standalone `.html`/`.htm` files with a full HTML5 + embedded CSS rendering engine supporting `<style>` blocks, inline `style="..."` attributes, CSS custom properties (`var(--...)`), CSS selectors & specificity cascade, flex/grid/block layout, colors & linear gradients, borders/radius/shadows, typography, tables, interactive `<details>`/`<summary>`, and inline `<svg>` rendering while preserving strict script-free sandboxing.
+
+### Scope
+- `crates/collectives-gpui/Cargo.toml`
+- `crates/collectives-gpui/src/editor/html_preview.rs`
+- `crates/collectives-gpui/src/editor/view.rs`
+- `crates/collectives-gpui/tests/editor_shell_interactive.rs`
+
+### Related
+- `TASK-135`, `TASK-139`, `TASK-147`, `TASK-153`, `docs/samples/orbital-mission-dashboard.html`
+
+### Requirements
+- [ ] Standalone `.html`/`.htm` in Read (`View`) mode parses HTML5 (`html5ever`) and embedded CSS (`<style>` blocks + inline `style="..."`), resolving CSS custom properties (`var(--...)`), selectors (tag, class, id, attribute, descendant/child/sibling combinators, `:root`, `:first-child`, `:last-child`, `:nth-child`), specificity, and inheritance
+- [ ] Renders styled GPUI layout & visuals: block/flex/inline-flex/inline-block/grid (`repeat(auto-fit, minmax(...))` & explicit columns), padding/margin/`margin: 0 auto`, colors & `linear-gradient(...)`, borders/radius/box-shadow, typography (`font-size`, `font-weight`, `text-align`, `text-transform`, `letter-spacing`, `line-height`, inline `<strong>`/`<em>`/`<code>`/`<kbd>`/`<a>`/`<span>`), styled tables (`thead`/`tbody`/`th`/`td`), interactive `<details>`/`<summary>`, and inline `<svg>` via GPUI `ImageFormat::Svg`
+- [ ] Strict sandbox security preserved: `<script>`, `<iframe>`, `<object>`, `<embed>`, inline `on*=` handlers, and `javascript:` URLs are stripped/never executed; HTML inside `.md` files is never rendered
+- [ ] Parsed/styled HTML tree is cached per document version so scrolling remains smooth; comprehensive unit & showcase (`orbital-mission-dashboard.html`) tests pass on Windows
+
+### Steps
+- [ ] Step 1 — Add `html5ever = "0.27"` and `markup5ever_rcdom = "0.3.0"` (already in `Cargo.lock`) to `crates/collectives-gpui/Cargo.toml` and build CSS parser, selector matcher, cascade, and GPUI styled renderer in `html_preview.rs` → verify: unit tests cover selectors, `var()`, gradients, grid/flex, tables, `<details>`, SVG, and sandbox stripping
+- [ ] Step 2 — Wire stateful cached `HtmlPreviewView` into `EditorView` for interactive `<details>` and zero per-frame re-parsing, and verify against `docs/samples/orbital-mission-dashboard.html` → verify: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `45e6ec1`
+- Uncommitted files: none
+- Next action: Implement after `TASK-164` commits.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-25 — Created from user request.
 
 ## TASK-156 — Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations
 
@@ -336,6 +381,14 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 
 ## Commit log
 
+- TASK-164: `ec1a237` (2026-12-25), redesigned `SettingsView` into a spacious 720px two-pane drawer with left category navigation rail (`Theme & Colors`, `Typography`, `Behavior & Layout`, `Templates`), live mini-workspace preview, live typography preview, direct Light/Dark/Auto mode toggle, quick accent swatches, segmented Centered/Full-width toggle, collapsible Custom Themes & Sharing card, and refined `TemplateManagerView`; Windows `rustc 1.99.0` 135/135 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-164.md`.
+
+- TASK-163: `dde7c73` (2026-12-25), made the Quick Notes companion window natively movable and resizable on Windows via `WindowControlArea::Drag` + `WindowKind::Normal` with transparent `TitlebarOptions`, added live Win32 `SetWindowPos(HWND_TOPMOST/HWND_NOTOPMOST)` toggling via `raw-window-handle`, and fixed outer screen position persistence via `window.window_bounds().get_bounds()` + `observe_window_bounds`; Windows `rustc 1.99.0` 135/135 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-163.md`.
+
+- TASK-166: `72d25d4` (2026-12-25), prevented dynamic left/right hover-reveal sidebars from collapsing when hovering floating popups/context menus inside sidebar bounds by checking live `window.mouse_position()` in `.on_hover(false)` and hide timers, and added `Rename…` (with `F2` support, extension preservation, and collision checks) + permanent `Delete file` (from disk with confirmation) to file context menus across collection entries and FolderRef children; Windows `rustc 1.99.0` 135/135 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-166.md`.
+
+- TASK-162: `92ca103` (2026-12-25), removed the left-sidebar `sidebar-content-search-btn` (`FileSearch`) button and unused `SidebarRenderProps::on_content_search` prop from `sidebar_view.rs` and `app_shell.rs` while keeping `Ctrl+Shift+F` (`ContentSearch`) globally; Windows `rustc 1.99.0` 133/133 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-162.md`.
+
 - TASK-161: `fa380d7` (2026-12-25), released inner `watched_files`/`watched_folders` locks before `watcher.unwatch(...)` in `watcher.rs`, added fast metadata-only snapshot reconciliation + deferred-watch delete/remove helpers in `collections.rs` (skipping redundant full filesystem validation walks), and dispatched OS watcher clear/sync onto `cx.background_executor()` after closing modals in `app.rs`; Windows `rustc 1.99.0` 294/294 workspace tests + fmt/clippy + build passed. Archived to `tasks/archive/TASK-161.md`.
 
 - TASK-160: `d9e654c` (2026-12-25), added two-way synchronized manual numeric `px` inputs alongside the centered column width (`480–1200 px`) and tab width (`100–280 px`) sliders in Settings → Behavior with live in-range sync, blur/Enter clamping, and `Reset defaults` parity; Windows `rustc 1.99.0` 133/133 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-160.md`.
@@ -481,6 +534,85 @@ Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task ch�
 | TASK-101 (hosted hook evidence) | `158344c` | 2026-10-20 |
 
 ## Active
+
+## TASK-165 — Implement standalone HTML renderer with embedded CSS styling
+
+**State:** On-Going
+**Current Step:** Step 1 — Build HTML5 + embedded CSS parser/cascade engine (`html5ever` + `markup5ever_rcdom`) and native GPUI styled renderer with caching, interactive `<details>`, and inline `<svg>` support
+
+### Description
+Replace the plain unstyled `TextView::html` preview for standalone `.html`/`.htm` files with a full HTML5 + embedded CSS rendering engine supporting `<style>` blocks, inline `style="..."` attributes, CSS custom properties (`var(--...)`), CSS selectors & specificity cascade, flex/grid/block layout, colors & linear gradients, borders/radius/shadows, typography, tables, interactive `<details>`/`<summary>`, and inline `<svg>` rendering while preserving strict script-free sandboxing.
+
+### Scope
+- `crates/collectives-gpui/Cargo.toml`
+- `crates/collectives-gpui/src/editor/html_preview.rs`
+- `crates/collectives-gpui/src/editor/view.rs`
+- `crates/collectives-gpui/tests/editor_shell_interactive.rs`
+
+### Related
+- `TASK-135`, `TASK-139`, `TASK-147`, `TASK-153`, `docs/samples/orbital-mission-dashboard.html`
+
+### Requirements
+- [ ] Standalone `.html`/`.htm` in Read (`View`) mode parses HTML5 (`html5ever`) and embedded CSS (`<style>` blocks + inline `style="..."`), resolving CSS custom properties (`var(--...)`), selectors (tag, class, id, attribute, descendant/child/sibling combinators, `:root`, `:first-child`, `:last-child`, `:nth-child`), specificity, and inheritance
+- [ ] Renders styled GPUI layout & visuals: block/flex/inline-flex/inline-block/grid (`repeat(auto-fit, minmax(...))` & explicit columns), padding/margin/`margin: 0 auto`, colors & `linear-gradient(...)`, borders/radius/box-shadow, typography (`font-size`, `font-weight`, `text-align`, `text-transform`, `letter-spacing`, `line-height`, inline `<strong>`/`<em>`/`<code>`/`<kbd>`/`<a>`/`<span>`), styled tables (`thead`/`tbody`/`th`/`td`), interactive `<details>`/`<summary>`, and inline `<svg>` via GPUI `ImageFormat::Svg`
+- [ ] Strict sandbox security preserved: `<script>`, `<iframe>`, `<object>`, `<embed>`, inline `on*=` handlers, and `javascript:` URLs are stripped/never executed; HTML inside `.md` files is never rendered
+- [ ] Parsed/styled HTML tree is cached per document version so scrolling remains smooth; comprehensive unit & showcase (`orbital-mission-dashboard.html`) tests pass on Windows
+
+### Steps
+- [ ] Step 1 — Add `html5ever = "0.27"` and `markup5ever_rcdom = "0.3.0"` (already in `Cargo.lock`) to `crates/collectives-gpui/Cargo.toml` and build CSS parser, selector matcher, cascade, and GPUI styled renderer in `html_preview.rs` → verify: unit tests cover selectors, `var()`, gradients, grid/flex, tables, `<details>`, SVG, and sandbox stripping
+- [ ] Step 2 — Wire stateful cached `HtmlPreviewView` into `EditorView` for interactive `<details>` and zero per-frame re-parsing, and verify against `docs/samples/orbital-mission-dashboard.html` → verify: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `45e6ec1`
+- Uncommitted files: none
+- Next action: Implement after `TASK-164` commits.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-25 — Created from user request.
+
+## TASK-166 — Prevent dynamic sidebar auto-hide over popups and add file Rename/Delete to context menu
+
+**State:** On-Going
+**Current Step:** Step 1 — Keep dynamic hover-reveal sidebars open whenever cursor stays inside sidebar bounds or over sidebar popups, and add Rename + permanent Delete file actions to the file context menu
+
+### Description
+Fix the dynamic hover-reveal sidebar collapsing unexpectedly when the pointer moves onto floating child popups (context menus, collection picker) within the sidebar region, and add `Rename` and permanent `Delete file` (from disk) actions to the right-click context menu on files.
+
+### Scope
+- `crates/collectives-gpui/src/shell/app_shell.rs`
+- `crates/collectives-gpui/src/sidebar/file_tree.rs`
+- `crates/collectives-gpui/src/state/collections.rs`
+- `crates/collectives-gpui/src/app.rs`
+
+### Related
+- `TASK-158`, `TASK-161`
+
+### Requirements
+- [ ] Dynamic left/right hover-reveal sidebars never auto-hide while the pointer remains inside the sidebar bounds (even when hovering deferred context menus or popups) or while a sidebar context menu / picker / inline edit is open
+- [ ] Right-click context menu on file entries (collection files and folder-ref files) includes `Rename` (renames file on disk and updates collection entry/tabs/active session) and `Delete file` (permanently deletes file from disk after explicit confirmation and removes entry/tabs)
+- [ ] Windows `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass
+
+### Steps
+- [ ] Step 1 — Fix dynamic hover-reveal pointer tracking and popup-open guard in `app_shell.rs` → verify: unit tests cover popup-open and in-bounds mouse coordinates
+- [ ] Step 2 — Add `Rename` and permanent `Delete file` actions to file context menus, backend/state update logic, and confirmation/input modals in `app_shell.rs`, `collections.rs`, and `app.rs` → verify: `cargo fmt`, `cargo clippy`, `cargo test --workspace` pass
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `45e6ec1`
+- Uncommitted files: none
+- Next action: Implement right after `TASK-162` commits.
+- Blockers: none
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-25 — Created from user request and screenshot.
 
 ## Batch commit records
 
