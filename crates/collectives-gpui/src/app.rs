@@ -2774,6 +2774,40 @@ impl CollectivesApp {
         );
     }
 
+    fn spawn_background_watch_clear(&self, cx: &mut Context<Self>) {
+        let (services, watch) = {
+            let ctrl = self.controller.borrow();
+            (
+                ctrl.store.runtime.services.clone(),
+                ctrl.store.runtime.watch_state.clone(),
+            )
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = services::clear_watches(&services, &watch);
+            })
+            .detach();
+    }
+
+    fn spawn_background_watch_sync(&self, cx: &mut Context<Self>) {
+        let (services, watch, payload) = {
+            let ctrl = self.controller.borrow();
+            let expanded = ctrl.store.expanded_nodes.clone();
+            (
+                ctrl.store.runtime.services.clone(),
+                ctrl.store.runtime.watch_state.clone(),
+                ctrl.store.collections.active_watch_sync_payload(&expanded),
+            )
+        };
+        if let Some((col_id, specs, _sig)) = payload {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = services::sync_collection_watches(&services, &watch, col_id, specs);
+                })
+                .detach();
+        }
+    }
+
     fn open_delete_collection_modal(
         &mut self,
         collection_id: String,
@@ -2806,21 +2840,31 @@ impl CollectivesApp {
                         let res = {
                             let mut ctrl = this.controller.borrow_mut();
                             let services = ctrl.store.runtime.services.clone();
-                            let watch = ctrl.store.runtime.watch_state.clone();
                             let ui = ctrl.store.runtime.ui_state_store.clone();
                             ctrl.store
                                 .collections
-                                .delete_collection(&services, &watch, &ui, &collection_id)
+                                .delete_collection_deferred_watch(&services, &ui, &collection_id)
                         };
                         match res {
-                            Ok(()) => {
-                                let _ = this.controller.borrow_mut().store.document.close_file(
-                                    &this.controller.borrow().store.runtime.services.clone(),
-                                    &this.controller.borrow().store.runtime.ui_state_store.clone(),
-                                    true,
-                                );
+                            Ok(needs_clear_watches) => {
+                                let (services, ui) = {
+                                    let ctrl = this.controller.borrow();
+                                    (
+                                        ctrl.store.runtime.services.clone(),
+                                        ctrl.store.runtime.ui_state_store.clone(),
+                                    )
+                                };
+                                let _ = this
+                                    .controller
+                                    .borrow_mut()
+                                    .store
+                                    .document
+                                    .close_file(&services, &ui, true);
                                 this.dismiss_modal(window, cx);
                                 this.sync_all_views(window, cx);
+                                if needs_clear_watches {
+                                    this.spawn_background_watch_clear(cx);
+                                }
                             }
                             Err(err) => {
                                 this.controller.borrow_mut().store.set_notice(
@@ -3353,27 +3397,37 @@ impl CollectivesApp {
                         let res = {
                             let mut ctrl = this.controller.borrow_mut();
                             let services = ctrl.store.runtime.services.clone();
-                            let watch = ctrl.store.runtime.watch_state.clone();
-                            let id_cache = ctrl.store.runtime.identity_cache.clone();
-                            let expanded = ctrl.store.expanded_nodes.clone();
-                            ctrl.store.collections.remove_entry(
-                                &services, &watch, &id_cache, &entry_id, &expanded,
-                            )
+                            ctrl.store
+                                .collections
+                                .remove_entry_deferred_watch(&services, &entry_id)
                         };
-                        if let Ok(deltas) = res {
-                            let mut ctrl = this.controller.borrow_mut();
-                            let selected = ctrl.store.selected_entry_id.clone();
-                            let services = ctrl.store.runtime.services.clone();
-                            let ui = ctrl.store.runtime.ui_state_store.clone();
-                            let _ = ctrl.store.document.apply_metadata_continuity(
-                                &services,
-                                &ui,
-                                selected.as_deref(),
-                                &deltas,
-                            );
+                        match res {
+                            Ok(deltas) => {
+                                let mut ctrl = this.controller.borrow_mut();
+                                let selected = ctrl.store.selected_entry_id.clone();
+                                let services = ctrl.store.runtime.services.clone();
+                                let ui = ctrl.store.runtime.ui_state_store.clone();
+                                let _ = ctrl.store.document.apply_metadata_continuity(
+                                    &services,
+                                    &ui,
+                                    selected.as_deref(),
+                                    &deltas,
+                                );
+                                drop(ctrl);
+                                this.dismiss_modal(window, cx);
+                                this.sync_all_views(window, cx);
+                                this.spawn_background_watch_sync(cx);
+                            }
+                            Err(err) => {
+                                this.controller.borrow_mut().store.set_notice(
+                                    "Could not remove entry",
+                                    err,
+                                    NoticeSeverity::Error,
+                                );
+                                this.dismiss_modal(window, cx);
+                                this.sync_shell_from_store(cx);
+                            }
                         }
-                        this.dismiss_modal(window, cx);
-                        this.sync_all_views(window, cx);
                     });
                 },
                 move |window, cx| {
@@ -3418,22 +3472,26 @@ impl CollectivesApp {
                         let res = {
                             let mut ctrl = this.controller.borrow_mut();
                             let services = ctrl.store.runtime.services.clone();
-                            let watch = ctrl.store.runtime.watch_state.clone();
-                            let id_cache = ctrl.store.runtime.identity_cache.clone();
-                            let expanded = ctrl.store.expanded_nodes.clone();
-                            ctrl.store.collections.delete_group_and_promote(
-                                &services, &watch, &id_cache, &group_id, &expanded,
-                            )
+                            ctrl.store
+                                .collections
+                                .delete_group_deferred_watch(&services, &group_id)
                         };
-                        if let Err(err) = res {
-                            this.controller.borrow_mut().store.set_notice(
-                                "Could not delete group",
-                                err,
-                                NoticeSeverity::Error,
-                            );
+                        match res {
+                            Ok(_) => {
+                                this.dismiss_modal(window, cx);
+                                this.sync_all_views(window, cx);
+                                this.spawn_background_watch_sync(cx);
+                            }
+                            Err(err) => {
+                                this.controller.borrow_mut().store.set_notice(
+                                    "Could not delete group",
+                                    err,
+                                    NoticeSeverity::Error,
+                                );
+                                this.dismiss_modal(window, cx);
+                                this.sync_shell_from_store(cx);
+                            }
                         }
-                        this.dismiss_modal(window, cx);
-                        this.sync_all_views(window, cx);
                     });
                 },
                 move |window, cx| {

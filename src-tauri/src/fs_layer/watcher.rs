@@ -321,8 +321,11 @@ impl WatchManager {
             return Err("Watcher not initialized".to_string());
         };
 
-        let mut files = self.watched_files.lock().unwrap();
-        if files.remove(&path).is_some() {
+        let removed = {
+            let mut files = self.watched_files.lock().unwrap();
+            files.remove(&path).is_some()
+        };
+        if removed {
             let _ = watcher.unwatch(&path);
         }
         Ok(())
@@ -348,29 +351,39 @@ impl WatchManager {
             return Err("Watcher not initialized".to_string());
         };
 
-        let mut folders = self.watched_folders.lock().unwrap();
-        if folders.remove(&path).is_some() {
+        let removed = {
+            let mut folders = self.watched_folders.lock().unwrap();
+            folders.remove(&path).is_some()
+        };
+        if removed {
             let _ = watcher.unwatch(&path);
         }
         Ok(())
     }
 
     pub fn clear_all(&mut self) {
+        let file_paths: Vec<PathBuf> = {
+            let mut files = self.watched_files.lock().unwrap();
+            let paths = files.keys().cloned().collect();
+            files.clear();
+            paths
+        };
+        let folder_paths: Vec<PathBuf> = {
+            let mut folders = self.watched_folders.lock().unwrap();
+            let paths = folders.keys().cloned().collect();
+            folders.clear();
+            paths
+        };
+
         let Some(watcher) = &mut self.watcher else {
             return;
         };
-
-        let mut files = self.watched_files.lock().unwrap();
-        for path in files.keys() {
+        for path in &file_paths {
             let _ = watcher.unwatch(path);
         }
-        files.clear();
-
-        let mut folders = self.watched_folders.lock().unwrap();
-        for path in folders.keys() {
+        for path in &folder_paths {
             let _ = watcher.unwatch(path);
         }
-        folders.clear();
     }
 
     pub fn sync_paths(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {

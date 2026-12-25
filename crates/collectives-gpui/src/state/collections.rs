@@ -972,12 +972,29 @@ impl CollectionsState {
         ui_state: &UiStateStore,
         id: &str,
     ) -> Result<(), String> {
+        let needs_clear = self.delete_collection_deferred_watch(services, ui_state, id)?;
+        if needs_clear {
+            let _ = services::clear_watches(services, watch_state);
+        }
+        Ok(())
+    }
+
+    /// Delete a collection and update in-memory/UI state immediately without blocking on OS
+    /// `ReadDirectoryChangesWatcher::unwatch` calls. Returns `true` when the caller should clear
+    /// watches on a background thread.
+    pub fn delete_collection_deferred_watch(
+        &mut self,
+        services: &AppServices,
+        ui_state: &UiStateStore,
+        id: &str,
+    ) -> Result<bool, String> {
         self.error = None;
         services::delete_collection(services, id.to_string()).inspect_err(|e| {
             self.error = Some(e.clone());
         })?;
         self.collections.retain(|c| c.id != id);
         self.normalized_caches.remove(id);
+        let mut needs_clear_watches = false;
         if self.active_collection_id.as_deref() == Some(id) {
             self.active_collection_id = None;
             self.broken_entries.clear();
@@ -987,9 +1004,9 @@ impl CollectionsState {
             let mut persisted = ui_state.load_ui_state();
             persisted.last_active_collection_id = None;
             let _ = ui_state.save_ui_state(&persisted);
-            let _ = services::clear_watches(services, watch_state);
+            needs_clear_watches = true;
         }
-        Ok(())
+        Ok(needs_clear_watches)
     }
 
     /// Execute a revisioned SQLite v2 mutation directly through `AppServices`.
@@ -1146,37 +1163,131 @@ impl CollectionsState {
         &mut self,
         services: &AppServices,
         watch_state: &WatchState,
-        identity_cache: &FileIdentityCache,
+        _identity_cache: &FileIdentityCache,
         entry_id: &str,
         expanded_nodes: &HashMap<String, bool>,
+    ) -> Result<Vec<MetadataEntryDelta>, String> {
+        let deltas = self.remove_entry_deferred_watch(services, entry_id)?;
+        self.watch_active_collection(services, watch_state, expanded_nodes)?;
+        Ok(deltas)
+    }
+
+    /// Remove an entry and reconcile authoritative metadata immediately without blocking the UI
+    /// thread on full filesystem validation or synchronous OS watcher `unwatch` calls.
+    pub fn remove_entry_deferred_watch(
+        &mut self,
+        services: &AppServices,
+        entry_id: &str,
     ) -> Result<Vec<MetadataEntryDelta>, String> {
         let Some(active_id) = self.active_collection_id.clone() else {
             return Err("No active collection".into());
         };
         services::remove_entry(services, active_id.clone(), entry_id.to_string())?;
-        let deltas =
-            self.reconcile_collection_snapshot(services, watch_state, &active_id, expanded_nodes)?;
-        self.validate_collection_entries(services, identity_cache, &active_id)?;
-        self.watch_active_collection(services, watch_state, expanded_nodes)?;
-        Ok(deltas)
+        self.broken_entries.retain(|b| b.id != entry_id);
+        if self
+            .move_prompt
+            .as_ref()
+            .is_some_and(|p| p.entry_id == entry_id)
+        {
+            self.move_prompt = None;
+            self.move_prompt_deferred = false;
+        }
+        self.installed_watch_signature = None;
+        self.reconcile_metadata_only(services, &active_id)
     }
 
     pub fn delete_group_and_promote(
         &mut self,
         services: &AppServices,
         watch_state: &WatchState,
-        identity_cache: &FileIdentityCache,
+        _identity_cache: &FileIdentityCache,
         group_id: &str,
         expanded_nodes: &HashMap<String, bool>,
+    ) -> Result<Vec<MetadataEntryDelta>, String> {
+        let deltas = self.delete_group_deferred_watch(services, group_id)?;
+        self.watch_active_collection(services, watch_state, expanded_nodes)?;
+        Ok(deltas)
+    }
+
+    /// Delete a virtual group (promoting children) without blocking the UI thread on full
+    /// filesystem validation or synchronous OS watcher `unwatch` calls.
+    pub fn delete_group_deferred_watch(
+        &mut self,
+        services: &AppServices,
+        group_id: &str,
     ) -> Result<Vec<MetadataEntryDelta>, String> {
         let Some(active_id) = self.active_collection_id.clone() else {
             return Err("No active collection".into());
         };
         services::delete_group_and_promote(services, active_id.clone(), group_id.to_string())?;
-        let deltas =
-            self.reconcile_collection_snapshot(services, watch_state, &active_id, expanded_nodes)?;
-        self.validate_collection_entries(services, identity_cache, &active_id)?;
-        self.watch_active_collection(services, watch_state, expanded_nodes)?;
+        self.installed_watch_signature = None;
+        self.reconcile_metadata_only(services, &active_id)
+    }
+
+    /// Compute the desired `(collection_id, watch_specs, signature)` for background watcher sync.
+    pub fn active_watch_sync_payload(
+        &self,
+        expanded_nodes: &HashMap<String, bool>,
+    ) -> Option<(String, Vec<WatchSpec>, String)> {
+        let active = self.active_collection()?;
+        let specs = watch_specs_for_collection(active, expanded_nodes);
+        let signature = watch_signature(&active.id, &specs);
+        Some((active.id.clone(), specs, signature))
+    }
+
+    /// Fast metadata-only snapshot reconciliation (reads SQLite/collection state with zero OS
+    /// watcher syscalls).
+    fn reconcile_metadata_only(
+        &mut self,
+        services: &AppServices,
+        collection_id: &str,
+    ) -> Result<Vec<MetadataEntryDelta>, String> {
+        let previous = self.normalized_caches.get(collection_id).cloned();
+        let (collection, revision, cursor) = if let Some(meta) = &services.metadata {
+            let cursor = self
+                .get_folder_ref_watch_cursor(collection_id)
+                .unwrap_or(WatchCursor {
+                    stream_id: String::new(),
+                    subscription_epoch: String::new(),
+                    sequence: 0,
+                });
+            let snap = meta
+                .snapshot(collection_id, cursor)
+                .map_err(|error| error.to_string())?;
+            (snap.collection, snap.revision, snap.cursor)
+        } else {
+            let col = services.collections.load(collection_id)?;
+            let next_rev = previous
+                .as_ref()
+                .map(|p| p.active_revision + 1)
+                .unwrap_or(1);
+            (
+                col,
+                next_rev,
+                WatchCursor {
+                    stream_id: String::new(),
+                    subscription_epoch: String::new(),
+                    sequence: 0,
+                },
+            )
+        };
+        let installed = MetadataCacheState::install_snapshot(
+            &collection,
+            revision,
+            &cursor,
+            previous.as_ref().map(|p| p.fallback_count).unwrap_or(0),
+        );
+        let deltas = previous
+            .as_ref()
+            .map(|prev| prev.derive_deltas_against(&installed))
+            .unwrap_or_default();
+        self.normalized_caches
+            .insert(collection_id.to_string(), installed);
+        for item in &mut self.collections {
+            if item.id == collection_id {
+                *item = collection.clone();
+            }
+        }
         Ok(deltas)
     }
 
@@ -2075,5 +2186,27 @@ mod tests {
             Some(&state.move_prompt.as_ref().unwrap().new_path),
             Some(&renamed_note.to_string_lossy())
         ));
+
+        // Deferred-watch removal clears matching broken entry & move prompt immediately
+        // without blocking on filesystem validation or watcher unwatch.
+        let removed_id = state.broken_entries[0].id.clone();
+        let deltas = state
+            .remove_entry_deferred_watch(&runtime.services, &removed_id)
+            .unwrap();
+        assert!(
+            deltas
+                .iter()
+                .any(|d| d.entry_id == removed_id && d.kind == MetadataDeltaKind::Removed)
+        );
+        assert!(state.broken_entries.is_empty());
+        assert!(state.move_prompt.is_none());
+
+        // Deferred-watch collection deletion clears active collection immediately.
+        let needs_clear = state
+            .delete_collection_deferred_watch(&runtime.services, &runtime.ui_state_store, &col.id)
+            .unwrap();
+        assert!(needs_clear);
+        assert!(state.active_collection_id.is_none());
+        assert!(state.collections.is_empty());
     }
 }
