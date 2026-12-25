@@ -876,7 +876,10 @@ pub struct SettingsView {
     line_height_input: Entity<InputState>,
     font_scale_input: Entity<InputState>,
     note_width_slider: Entity<SliderState>,
+    note_width_input: Entity<InputState>,
     tab_width_slider: Entity<SliderState>,
+    tab_width_input: Entity<InputState>,
+    syncing_width_controls: bool,
     accent_input: Entity<InputState>,
     theme_name_input: Entity<InputState>,
     font_family_input: Entity<InputState>,
@@ -992,12 +995,22 @@ impl SettingsView {
                 .step(STEP_NOTE_WIDTH)
                 .default_value(nw)
         });
+        let note_width_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.0}–{:.0}", MIN_NOTE_WIDTH, MAX_NOTE_WIDTH))
+                .default_value(format!("{nw:.0}"))
+        });
         let tab_width_slider = cx.new(|_| {
             SliderState::new()
                 .min(MIN_TAB_WIDTH)
                 .max(MAX_TAB_WIDTH)
                 .step(STEP_TAB_WIDTH)
                 .default_value(tw)
+        });
+        let tab_width_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("{:.0}–{:.0}", MIN_TAB_WIDTH, MAX_TAB_WIDTH))
+                .default_value(format!("{tw:.0}"))
         });
         let accent_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1157,22 +1170,122 @@ impl SettingsView {
                 }
             }),
         );
-        subs.push(
-            cx.subscribe(&note_width_slider, |this, _, event: &SliderEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &note_width_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                if this.syncing_width_controls {
+                    return;
+                }
                 let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                let v = slider_scalar(val).clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH);
+                let v = slider_scalar(val)
+                    .clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)
+                    .round();
                 this.draft.note_width = Some(v);
+                this.syncing_width_controls = true;
+                this.note_width_input
+                    .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                this.syncing_width_controls = false;
                 cx.notify();
-            }),
-        );
-        subs.push(
-            cx.subscribe(&tab_width_slider, |this, _, event: &SliderEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &note_width_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_width_controls {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let raw = input.read(cx).value().to_string();
+                        if let Some(v) = parse_px_input(&raw)
+                            && (MIN_NOTE_WIDTH..=MAX_NOTE_WIDTH).contains(&v)
+                        {
+                            let rounded = v.round();
+                            this.draft.note_width = Some(rounded);
+                            this.syncing_width_controls = true;
+                            this.note_width_slider
+                                .update(cx, |s, cx| s.set_value(rounded, window, cx));
+                            this.syncing_width_controls = false;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        let raw = input.read(cx).value().to_string();
+                        let next = parse_px_input(&raw)
+                            .map(|v| v.clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH).round())
+                            .unwrap_or_else(|| clamp_note_width(this.draft.note_width).round());
+                        this.draft.note_width = Some(next);
+                        this.syncing_width_controls = true;
+                        this.note_width_slider
+                            .update(cx, |s, cx| s.set_value(next, window, cx));
+                        input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
+                        this.syncing_width_controls = false;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &tab_width_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                if this.syncing_width_controls {
+                    return;
+                }
                 let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                let v = slider_scalar(val).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
+                let v = slider_scalar(val)
+                    .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+                    .round();
                 this.draft.tab_width = Some(v);
+                this.syncing_width_controls = true;
+                this.tab_width_input
+                    .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                this.syncing_width_controls = false;
                 cx.notify();
-            }),
-        );
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &tab_width_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_width_controls {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let raw = input.read(cx).value().to_string();
+                        if let Some(v) = parse_px_input(&raw)
+                            && (MIN_TAB_WIDTH..=MAX_TAB_WIDTH).contains(&v)
+                        {
+                            let rounded = v.round();
+                            this.draft.tab_width = Some(rounded);
+                            this.syncing_width_controls = true;
+                            this.tab_width_slider
+                                .update(cx, |s, cx| s.set_value(rounded, window, cx));
+                            this.syncing_width_controls = false;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        let raw = input.read(cx).value().to_string();
+                        let next = parse_px_input(&raw)
+                            .map(|v| v.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH).round())
+                            .unwrap_or_else(|| clamp_tab_width(this.draft.tab_width).round());
+                        this.draft.tab_width = Some(next);
+                        this.syncing_width_controls = true;
+                        this.tab_width_slider
+                            .update(cx, |s, cx| s.set_value(next, window, cx));
+                        input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
+                        this.syncing_width_controls = false;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        ));
         subs.push(
             cx.subscribe(&accent_input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1245,7 +1358,10 @@ impl SettingsView {
             line_height_input,
             font_scale_input,
             note_width_slider,
+            note_width_input,
             tab_width_slider,
+            tab_width_input,
+            syncing_width_controls: false,
             accent_input,
             theme_name_input,
             font_family_input,
@@ -1417,10 +1533,16 @@ impl SettingsView {
             .size_h4
             .map(|v| format!("{v}"))
             .unwrap_or_default();
+        self.syncing_width_controls = true;
         self.note_width_slider
             .update(cx, |s, cx| s.set_value(nw, window, cx));
+        self.note_width_input
+            .update(cx, |s, cx| s.set_value(format!("{nw:.0}"), window, cx));
         self.tab_width_slider
             .update(cx, |s, cx| s.set_value(tw, window, cx));
+        self.tab_width_input
+            .update(cx, |s, cx| s.set_value(format!("{tw:.0}"), window, cx));
+        self.syncing_width_controls = false;
         self.line_height_input
             .update(cx, |s, cx| s.set_value(format!("{lh}"), window, cx));
         self.font_scale_input
@@ -1540,6 +1662,16 @@ fn parse_size_input(raw: &str) -> Option<f32> {
         .parse::<f32>()
         .ok()
         .filter(|v| v.is_finite())
+}
+
+/// Parse a manual pixel width input (accepting optional trailing `px`, e.g. `"800"` or `"800px"`).
+fn parse_px_input(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let without_unit = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed);
+    parse_size_input(without_unit)
 }
 
 fn build_theme_options(settings: &Settings) -> Vec<ThemeOptionItem> {
@@ -2447,8 +2579,6 @@ impl Render for SettingsView {
                         }
                         SettingsTab::Behavior => {
                             let centered = self.draft.note_layout.as_deref() != Some("wide");
-                            let note_width = clamp_note_width(self.draft.note_width);
-                            let tab_width = clamp_tab_width(self.draft.tab_width);
                             let hover_reveal = self.draft.sidebar_hover_reveal.unwrap_or(true);
                             let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
                             let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
@@ -2507,15 +2637,32 @@ impl Render for SettingsView {
                                                             .child(div().text_xs().text_color(theme.foreground).child("Column width"))
                                                             .child(
                                                                 div()
+                                                                    .w(px(88.0))
+                                                                    .h(px(26.0))
                                                                     .px_2()
-                                                                    .py_1()
                                                                     .rounded_sm()
                                                                     .bg(theme.background)
                                                                     .border_1()
                                                                     .border_color(theme.border)
-                                                                    .text_xs()
-                                                                    .text_color(theme.muted_foreground)
-                                                                    .child(format!("{:.0} px", note_width)),
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div().flex_1().min_w_0().child(
+                                                                            Input::new(&self.note_width_input)
+                                                                                .xsmall()
+                                                                                .appearance(false)
+                                                                                .bordered(false)
+                                                                                .disabled(locked),
+                                                                        ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_xs()
+                                                                            .text_color(theme.muted_foreground)
+                                                                            .child("px"),
+                                                                    ),
                                                             ),
                                                     )
                                                     .child(Slider::new(&self.note_width_slider).disabled(locked)),
@@ -2534,15 +2681,32 @@ impl Render for SettingsView {
                                                         .child(div().text_xs().text_color(theme.foreground).child("Tab width"))
                                                         .child(
                                                             div()
+                                                                .w(px(88.0))
+                                                                .h(px(26.0))
                                                                 .px_2()
-                                                                .py_1()
                                                                 .rounded_sm()
                                                                 .bg(theme.background)
                                                                 .border_1()
                                                                 .border_color(theme.border)
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child(format!("{:.0} px", tab_width)),
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        Input::new(&self.tab_width_input)
+                                                                            .xsmall()
+                                                                            .appearance(false)
+                                                                            .bordered(false)
+                                                                            .disabled(locked),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_xs()
+                                                                        .text_color(theme.muted_foreground)
+                                                                        .child("px"),
+                                                                ),
                                                         ),
                                                 )
                                                 .child(Slider::new(&self.tab_width_slider).disabled(locked)),
@@ -2848,5 +3012,9 @@ mod tests {
         assert_eq!(parse_size_input("2.2"), Some(2.2));
         assert_eq!(parse_size_input("  "), None);
         assert_eq!(parse_size_input("abc"), None);
+        assert_eq!(parse_px_input("840"), Some(840.0));
+        assert_eq!(parse_px_input(" 180px "), Some(180.0));
+        assert_eq!(parse_px_input("200PX"), Some(200.0));
+        assert_eq!(parse_px_input("px"), None);
     }
 }
