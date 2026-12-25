@@ -3454,104 +3454,75 @@ impl CollectivesShellView {
     }
 
     #[inline(never)]
-    fn build_shell_bottom_bar(&self, palette: ShellPalette) -> AnyElement {
+    fn build_preload_floating_island(&self, palette: ShellPalette) -> AnyElement {
         let status = &self.preload_status;
         let pct = status.percent();
-        let track_width = 128.0_f32;
+        let track_width = 96.0_f32;
         let fill_width = (track_width * (pct as f32 / 100.0)).clamp(0.0, track_width);
-        let dot_color = if status.active {
-            palette.accent
-        } else {
-            palette.success
-        };
 
-        let left_label = if status.discovering && status.total_files == 0 {
+        let label = if status.discovering && status.total_files == 0 {
             "Indexing collection…".to_string()
-        } else if status.active {
+        } else {
             let done = status.completed_files.min(status.total_files);
             format!("Loading files · {pct}% ({done}/{})", status.total_files)
-        } else if status.total_files == 0 {
-            "Loaded 100% · 0 files".to_string()
-        } else {
-            let loaded = status.loaded_files.min(status.total_files);
-            format!("Loaded {pct}% · {loaded}/{} files", status.total_files)
         };
 
-        let mem = status.formatted_memory();
-        let right_label = if status.active && status.worker_threads > 0 {
-            format!(
-                "{} threads · {} cached ({mem})",
-                status.worker_threads, status.cached_files
-            )
-        } else if status.evicted_files > 0 {
-            format!(
-                "{} cached ({mem}) · {} freed",
-                status.cached_files, status.evicted_files
-            )
+        let detail = if status.worker_threads > 0 {
+            format!("{}t · {}", status.worker_threads, status.formatted_memory())
         } else {
-            format!("{} cached ({mem})", status.cached_files)
+            status.formatted_memory()
         };
 
         div()
-            .id("collection-preload-status-bar")
-            .w_full()
-            .h(px(24.0))
-            .flex_shrink_0()
-            .px(px(14.0))
-            .bg(rgb(palette.outer_bg))
-            .border_t_1()
-            .border_color(rgb(palette.border))
+            .id("collection-preload-floating-island")
+            .h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(999.0))
+            .bg(rgb(palette.bg_secondary))
+            .border_1()
+            .border_color(rgb(palette.island_surface_edge))
+            .shadow_md()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(12.0))
+            .gap(px(9.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(palette.accent)),
+            )
+            .child(
+                div()
+                    .w(px(track_width))
+                    .h(px(4.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(palette.border))
+                    .overflow_hidden()
                     .child(
                         div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .flex_shrink_0()
+                            .h_full()
+                            .w(px(fill_width))
                             .rounded_full()
-                            .bg(rgb(dot_color)),
-                    )
-                    .child(
-                        div()
-                            .w(px(track_width))
-                            .h(px(4.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(palette.border))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(fill_width))
-                                    .rounded_full()
-                                    .bg(rgb(palette.accent)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.text_secondary))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(SharedString::from(left_label)),
+                            .bg(rgb(palette.accent)),
                     ),
             )
             .child(
                 div()
-                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_primary))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(label)),
+            )
+            .child(
+                div()
                     .text_size(px(11.0))
                     .text_color(rgb(palette.text_muted))
                     .whitespace_nowrap()
-                    .child(SharedString::from(right_label)),
+                    .child(SharedString::from(detail)),
             )
             .into_any_element()
     }
@@ -3693,6 +3664,7 @@ impl Render for CollectivesShellView {
         // Main island wrapper with optional FolderRef readiness notice
         let mut main_island = div()
             .id("app-shell-body")
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -3725,6 +3697,17 @@ impl Render for CollectivesShellView {
                 main_island.child(div().flex_1().min_h_0().w_full().child(workspace_body));
         } else {
             main_island = main_island.child(workspace_body);
+        }
+
+        // Auto-hiding floating preload island (only visible while active collection files load)
+        if self.active_collection_id.is_some() && self.preload_status.active {
+            main_island = main_island.child(
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .bottom(px(16.0))
+                    .child(self.build_preload_floating_island(palette)),
+            );
         }
 
         // Island row: [Animated Left Sidebar] + [Main Island] + [Animated Right Reference Panel]
@@ -3987,9 +3970,10 @@ impl Render for CollectivesShellView {
             }
         }
 
-        // Floating ActivityStatus pill during background hydration
+        // Floating ActivityStatus pill during background hydration (hidden when preload island is shown)
         if !self.startup_progress.blocking_shell
             && self.startup_progress.stage == StartupStage::Hydrating
+            && !(self.active_collection_id.is_some() && self.preload_status.active)
         {
             workspace_row =
                 workspace_row.child(div().absolute().left(px(14.0)).bottom(px(14.0)).child(
@@ -4056,10 +4040,6 @@ impl Render for CollectivesShellView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(topbar)
             .child(workspace_row);
-
-        if self.active_collection_id.is_some() {
-            root = root.child(self.build_shell_bottom_bar(palette));
-        }
 
         if let Some(notice) = &self.notice {
             root = root.child(Self::build_shell_notice(notice, palette, cx));
