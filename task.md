@@ -193,6 +193,7 @@
 | TASK-169 | [Make editor scrollbar faithfully reflect full document length](tasks/archive/TASK-169.md) | Done | 2026-12-25 |
 | TASK-170 | [Replace preload footer bar with auto-hiding floating island](tasks/archive/TASK-170.md) | Done | 2026-12-25 |
 | TASK-171 | Add left/right sub-options for dynamic hover-reveal sidebars | Paused | 2026-12-26 |
+| TASK-172 | [Write detailed Windows CPU, RAM, GPU, and IO benchmark reports (MD + HTML)](tasks/archive/TASK-172.md) | Done | 2026-12-26 |
 
 ## Active
 
