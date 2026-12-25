@@ -10,8 +10,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Context, Entity, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
+    point, px, size,
 };
 
 use crate::platform::{QuickNoteJournalEntry, WindowPosition};
@@ -215,6 +216,62 @@ enum ConfirmModal {
     DiscardOrphan(QuickNoteJournalEntry),
 }
 
+#[cfg(windows)]
+fn apply_windows_topmost(window: &Window, topmost: bool) {
+    use raw_window_handle::RawWindowHandle;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const HWND_TOPMOST: isize = -1;
+    const HWND_NOTOPMOST: isize = -2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        unsafe {
+            SetWindowPos(
+                win32.hwnd.get(),
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_windows_topmost(_window: &Window, _topmost: bool) {}
+
+fn current_window_screen_position(window: &Window) -> WindowPosition {
+    let bounds = window.window_bounds().get_bounds();
+    WindowPosition {
+        x: f64::from(bounds.origin.x),
+        y: f64::from(bounds.origin.y),
+    }
+}
+
 /// Companion Quick Notes view hosted inside the singleton frameless GPUI window.
 pub struct QuickNotesCompanionView {
     pub notes: Vec<QuickNoteSummaryItem>,
@@ -293,6 +350,14 @@ impl QuickNotesCompanionView {
             },
         );
 
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, _cx| {
+            if let Some(save_pos) = &this.callbacks.on_save_position {
+                let _ = save_pos(current_window_screen_position(window));
+            }
+        });
+
+        apply_windows_topmost(window, always_on_top);
+
         Self {
             notes: initial_notes,
             active: initial_active,
@@ -311,7 +376,7 @@ impl QuickNotesCompanionView {
             autosave_gen: 0,
             syncing_editor: false,
             callbacks,
-            _subs: vec![ed_sub, title_sub],
+            _subs: vec![ed_sub, title_sub, bounds_sub],
         }
     }
 
@@ -458,7 +523,7 @@ impl QuickNotesCompanionView {
         cx.notify();
     }
 
-    fn toggle_always_on_top(&mut self, next: bool, cx: &mut Context<Self>) {
+    fn toggle_always_on_top(&mut self, next: bool, window: &Window, cx: &mut Context<Self>) {
         let previous = self.always_on_top;
         self.always_on_top = next;
         self.window_error = None;
@@ -468,7 +533,10 @@ impl QuickNotesCompanionView {
             // Roll back UI state on persistence/platform failure (DEC-025).
             self.always_on_top = previous;
             self.window_error = Some(format!("Could not change Always on top: {err}"));
+            cx.notify();
+            return;
         }
+        apply_windows_topmost(window, next);
         cx.notify();
     }
 
@@ -477,12 +545,8 @@ impl QuickNotesCompanionView {
         if self.busy || self.confirm_modal.is_some() {
             return false;
         }
-        let bounds = window.bounds();
         if let Some(save_pos) = &self.callbacks.on_save_position {
-            let _ = save_pos(WindowPosition {
-                x: f64::from(bounds.origin.x),
-                y: f64::from(bounds.origin.y),
-            });
+            let _ = save_pos(current_window_screen_position(window));
         }
         self.window_error = None;
         loop {
@@ -571,7 +635,7 @@ impl Render for QuickNotesCompanionView {
                     }
                 }
             }))
-                    // Custom frameless header: New | blank drag bar | Library + recovery badge | Close
+                    // Custom frameless header: New | draggable title bar | Library + recovery badge | Close
                     .child(
                         div()
                             .flex()
@@ -579,7 +643,7 @@ impl Render for QuickNotesCompanionView {
                             .justify_between()
                             .gap_2()
                             .px_2()
-                            .py_1()
+                            .h(px(36.0))
                             .w_full()
                             .flex_shrink_0()
                             .border_b_1()
@@ -610,17 +674,38 @@ impl Render for QuickNotesCompanionView {
                                         })),
                                 ),
                             )
-                            // Blank draggable title bar region
-                            .child(
-                                div()
+                            // Native draggable title bar region (`WindowControlArea::Drag` for Windows
+                            // `WM_NCHITTEST -> HTCAPTION` and `start_window_move()` for Linux/Wayland).
+                            .child({
+                                #[allow(unused_mut)]
+                                let mut drag_bar = div()
+                                    .id("qn-drag-bar")
                                     .flex_1()
                                     .min_w(px(24.0))
-                                    .h(px(28.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .window_control_area(WindowControlArea::Drag)
                                     .cursor_grab()
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.start_window_move();
-                                    }),
-                            )
+                                    .child(
+                                        div()
+                                            .w(px(36.0))
+                                            .h(px(4.0))
+                                            .rounded_full()
+                                            .bg(theme.border),
+                                    );
+                                #[cfg(not(windows))]
+                                {
+                                    drag_bar = drag_bar.on_mouse_down(
+                                        MouseButton::Left,
+                                        |_, window, _| {
+                                            window.start_window_move();
+                                        },
+                                    );
+                                }
+                                drag_bar
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1068,8 +1153,8 @@ impl Render for QuickNotesCompanionView {
                             .checked(self.always_on_top)
                             .disabled(blocked)
                             .label("Always on top")
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.toggle_always_on_top(*checked, cx);
+                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                this.toggle_always_on_top(*checked, window, cx);
                             })),
                     ),
             )
@@ -1263,16 +1348,22 @@ pub fn open_or_focus_quick_notes_window(
 
     let geo = compute_quick_notes_geometry(stored_position, &monitors, fallback);
     let options = WindowOptions {
-        kind: if always_on_top {
-            WindowKind::PopUp
-        } else {
+        // Use Normal + transparent titlebar on Windows so Win32 enables WS_SYSMENU | WS_THICKFRAME
+        // (native HTCAPTION drag + edge resize); Always on top is applied live via SetWindowPos.
+        kind: if cfg!(windows) || !always_on_top {
             WindowKind::Normal
+        } else {
+            WindowKind::PopUp
         },
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(geo.x as f32), px(geo.y as f32)),
             size(px(geo.width as f32), px(geo.height as f32)),
         ))),
-        titlebar: None,
+        titlebar: Some(TitlebarOptions {
+            title: Some("Quick Notes".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
         window_min_size: Some(size(px(geo.min_width as f32), px(geo.min_height as f32))),
         is_resizable: true,
         is_movable: true,
