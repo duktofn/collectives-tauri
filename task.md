@@ -189,6 +189,7 @@
 | TASK-165 | [Implement standalone HTML renderer with embedded CSS styling](tasks/archive/TASK-165.md) | Done | 2026-12-25 |
 | TASK-166 | [Prevent dynamic sidebar auto-hide over popups and add file Rename/Delete to context menu](tasks/archive/TASK-166.md) | Done | 2026-12-25 |
 | TASK-167 | [Multi-threaded collection file preloading, bottom progress bar, and automatic memory release](tasks/archive/TASK-167.md) | Done | 2026-12-25 |
+| TASK-168 | [Redesign Chart Editor dialog and preserve editor scroll position after chart edits](tasks/archive/TASK-168.md) | Done | 2026-12-25 |
 
 ## Active
 
