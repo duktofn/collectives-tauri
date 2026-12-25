@@ -445,6 +445,12 @@ impl AppStore {
             .save_ui_state(&self.persisted_ui);
     }
 
+    pub fn set_persisted_selected_entry(&mut self, entry_id: Option<String>) {
+        self.selected_entry_id = entry_id.clone();
+        self.persisted_ui.last_selected_entry_id = entry_id;
+        self.save_persisted_ui();
+    }
+
     pub fn set_notice(
         &mut self,
         title: impl Into<String>,

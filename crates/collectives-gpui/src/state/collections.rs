@@ -1356,6 +1356,60 @@ impl CollectionsState {
         Ok(deltas)
     }
 
+    /// Update a collection entry's path without blocking the UI thread on full filesystem
+    /// validation or synchronous OS watch updates (caller dispatches watch sync in background).
+    pub fn relink_entry_deferred_watch(
+        &mut self,
+        services: &AppServices,
+        entry_id: &str,
+        new_path: &str,
+    ) -> Result<Vec<MetadataEntryDelta>, String> {
+        let Some(mut updated) = self.active_collection().cloned() else {
+            return Err("No active collection".into());
+        };
+        let active_id = updated.id.clone();
+        fn update_path(entries: &mut [Entry], target: &str, next_path: &str) -> bool {
+            for entry in entries {
+                match entry {
+                    Entry::File { id, path } | Entry::FolderRef { id, path } if id == target => {
+                        *path = next_path.to_string();
+                        return true;
+                    }
+                    Entry::Group { children, .. } => {
+                        if update_path(children, target, next_path) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        if !update_path(&mut updated.entries, entry_id, new_path) {
+            return Err(format!("Entry '{entry_id}' not found"));
+        }
+        services::update_collection(services, updated)?;
+        self.broken_entries.retain(|b| b.id != entry_id);
+        self.installed_watch_signature = None;
+        self.reconcile_metadata_only(services, &active_id)
+    }
+
+    /// Refresh a cached FolderRef directory listing if present (used after file rename/delete).
+    pub fn refresh_cached_folder_ref_dir(
+        &mut self,
+        services: &AppServices,
+        dir_path: &str,
+    ) -> Result<(), String> {
+        let key = normalize_path_key(dir_path);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.folder_ref_children.entry(key)
+        {
+            let contents = services::read_folder_children(services, dir_path.to_string())?;
+            entry.insert(contents);
+        }
+        Ok(())
+    }
+
     /// Lazy-load children of a FolderRef directory and cache reconciled entries.
     pub fn load_folder_ref_children(
         &mut self,

@@ -138,6 +138,10 @@ pub struct TreeCallbacks {
     pub on_move_entry:
         Rc<dyn Fn(String, String, bool, Vec<usize>, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_remove_entry: Rc<dyn Fn(String, &mut gpui_kit::Window, &mut gpui_kit::App)>,
+    pub on_rename_file:
+        Rc<dyn Fn(Option<String>, String, &mut gpui_kit::Window, &mut gpui_kit::App)>,
+    pub on_delete_file:
+        Rc<dyn Fn(Option<String>, String, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_new_subgroup: Rc<dyn Fn(String, Vec<usize>, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_start_rename_group:
         Rc<dyn Fn(String, String, &mut gpui_kit::Window, &mut gpui_kit::App)>,
@@ -984,6 +988,17 @@ fn render_tree_row(
                         .icon(ui_icon(UiIcon::Edit, 14.0, palette.text_secondary))
                         .on_click(move |_ev, win, cx| on_relink(id.clone(), false, win, cx)),
                 );
+            } else {
+                let rn_id = entry_id.clone();
+                let rn_path = path.clone();
+                let on_rename = cb_menu.on_rename_file.clone();
+                m = m.item(
+                    PopupMenuItem::new("Rename…")
+                        .icon(ui_icon(UiIcon::Edit, 14.0, palette.text_secondary))
+                        .on_click(move |_ev, win, cx| {
+                            on_rename(Some(rn_id.clone()), rn_path.clone(), win, cx)
+                        }),
+                );
             }
             let copy_path = path.clone();
             let on_copy = cb_menu.on_copy_path.clone();
@@ -1002,16 +1017,27 @@ fn render_tree_row(
                         on_move(mv_id.clone(), mv_label.clone(), false, Vec::new(), win, cx)
                     }),
             );
-            if is_broken {
-                m = m.separator();
-            }
+            m = m.separator();
             let rm_id = entry_id.clone();
             let on_remove = cb_menu.on_remove_entry.clone();
-            m.item(
+            m = m.item(
                 PopupMenuItem::new("Remove from Collection")
-                    .icon(ui_icon(UiIcon::Trash, 14.0, palette.danger))
+                    .icon(ui_icon(UiIcon::Close, 14.0, palette.text_secondary))
                     .on_click(move |_ev, win, cx| on_remove(rm_id.clone(), win, cx)),
-            )
+            );
+            if !is_broken {
+                let del_id = entry_id.clone();
+                let del_path = path.clone();
+                let on_delete = cb_menu.on_delete_file.clone();
+                m = m.item(
+                    PopupMenuItem::new("Delete file")
+                        .icon(ui_icon(UiIcon::Trash, 14.0, palette.danger))
+                        .on_click(move |_ev, win, cx| {
+                            on_delete(Some(del_id.clone()), del_path.clone(), win, cx)
+                        }),
+                );
+            }
+            m
         }
         TreeRowKind::Group {
             entry_id,
@@ -1102,14 +1128,37 @@ fn render_tree_row(
                     .on_click(move |_ev, win, cx| on_remove(rm_id.clone(), win, cx)),
             )
         }
-        TreeRowKind::FolderRefChildDir { path, .. }
-        | TreeRowKind::FolderRefChildFile { path, .. } => {
+        TreeRowKind::FolderRefChildDir { path, .. } => {
             let copy_path = path.clone();
             let on_copy = cb_menu.on_copy_path.clone();
             menu.item(
                 PopupMenuItem::new("Copy path")
                     .icon(ui_icon(UiIcon::Copy, 14.0, palette.text_secondary))
                     .on_click(move |_ev, win, cx| on_copy(copy_path.clone(), win, cx)),
+            )
+        }
+        TreeRowKind::FolderRefChildFile { path, .. } => {
+            let rn_path = path.clone();
+            let on_rename = cb_menu.on_rename_file.clone();
+            let copy_path = path.clone();
+            let on_copy = cb_menu.on_copy_path.clone();
+            let del_path = path.clone();
+            let on_delete = cb_menu.on_delete_file.clone();
+            menu.item(
+                PopupMenuItem::new("Rename…")
+                    .icon(ui_icon(UiIcon::Edit, 14.0, palette.text_secondary))
+                    .on_click(move |_ev, win, cx| on_rename(None, rn_path.clone(), win, cx)),
+            )
+            .item(
+                PopupMenuItem::new("Copy path")
+                    .icon(ui_icon(UiIcon::Copy, 14.0, palette.text_secondary))
+                    .on_click(move |_ev, win, cx| on_copy(copy_path.clone(), win, cx)),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Delete file")
+                    .icon(ui_icon(UiIcon::Trash, 14.0, palette.danger))
+                    .on_click(move |_ev, win, cx| on_delete(None, del_path.clone(), win, cx)),
             )
         }
     })

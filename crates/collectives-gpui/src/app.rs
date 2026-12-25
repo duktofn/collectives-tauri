@@ -1573,6 +1573,28 @@ impl CollectivesApp {
                     });
                 }))
             },
+            on_rename_file: {
+                let w = make();
+                Some(Rc::new(move |entry_id, path, win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_rename_file_modal(entry_id, path, win, cx);
+                        });
+                    });
+                }))
+            },
+            on_delete_file: {
+                let w = make();
+                Some(Rc::new(move |entry_id, path, win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.open_delete_file_modal(entry_id, path, win, cx);
+                        });
+                    });
+                }))
+            },
             on_delete_group: {
                 let w = make();
                 Some(Rc::new(move |group_id, group_name, win, cx| {
@@ -3447,6 +3469,249 @@ impl CollectivesApp {
         );
     }
 
+    fn open_rename_file_modal(
+        &mut self,
+        entry_id: Option<String>,
+        old_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_name = std::path::Path::new(&old_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tab_label_for_path(&old_path));
+        let app_weak = cx.entity().downgrade();
+        let app_weak_close = cx.entity().downgrade();
+        let dialog = cx.new(|cx| {
+            SimpleDialogView::new(
+                "Rename file",
+                Some("Enter a new filename. The file will be renamed on disk.".into()),
+                SimpleDialogMode::Input,
+                Some(current_name.clone()),
+                Some("Filename…".into()),
+                "Rename",
+                "Cancel",
+                move |raw_input, window, cx| {
+                    let Some(raw) = raw_input else {
+                        return;
+                    };
+                    let _ = app_weak.update(cx, |this, cx| {
+                        let old_p = std::path::Path::new(&old_path);
+                        let new_p = match resolve_renamed_file_path(old_p, &raw) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                this.controller.borrow_mut().store.set_notice(
+                                    "Invalid filename",
+                                    err,
+                                    NoticeSeverity::Warning,
+                                );
+                                this.dismiss_modal(window, cx);
+                                this.sync_shell_from_store(cx);
+                                return;
+                            }
+                        };
+                        let new_path = path_to_string(&new_p);
+                        if new_path == old_path {
+                            this.dismiss_modal(window, cx);
+                            return;
+                        }
+                        // Flush active document first if it is the file being renamed and has unsaved edits.
+                        {
+                            let mut ctrl = this.controller.borrow_mut();
+                            let is_open = paths_equal(
+                                ctrl.store.document.open_file_path.as_deref(),
+                                Some(&old_path),
+                            );
+                            if is_open && ctrl.store.document.is_dirty {
+                                let services = ctrl.store.runtime.services.clone();
+                                let ui = ctrl.store.runtime.ui_state_store.clone();
+                                if let Err(err) =
+                                    ctrl.store.document.save_file(&services, &ui, None)
+                                {
+                                    ctrl.store.set_notice(
+                                        "Could not save before renaming",
+                                        err,
+                                        NoticeSeverity::Error,
+                                    );
+                                    drop(ctrl);
+                                    this.dismiss_modal(window, cx);
+                                    this.sync_shell_from_store(cx);
+                                    return;
+                                }
+                            }
+                        }
+                        if let Err(err) = std::fs::rename(&old_path, &new_p) {
+                            this.controller.borrow_mut().store.set_notice(
+                                "Could not rename file",
+                                err.to_string(),
+                                NoticeSeverity::Error,
+                            );
+                            this.dismiss_modal(window, cx);
+                            this.sync_shell_from_store(cx);
+                            return;
+                        }
+                        {
+                            let mut ctrl = this.controller.borrow_mut();
+                            let services = ctrl.store.runtime.services.clone();
+                            if let Some(eid) = &entry_id {
+                                let _ = ctrl
+                                    .store
+                                    .collections
+                                    .relink_entry_deferred_watch(&services, eid, &new_path);
+                            }
+                            if let Some(parent) = old_p.parent() {
+                                let parent_str = path_to_string(parent);
+                                let _ = ctrl
+                                    .store
+                                    .collections
+                                    .refresh_cached_folder_ref_dir(&services, &parent_str);
+                            }
+                            if let Some(col_id) =
+                                ctrl.store.collections.active_collection_id.clone()
+                            {
+                                ctrl.store
+                                    .navigation
+                                    .tabs
+                                    .update_tab_path(&col_id, &old_path, &new_path);
+                            }
+                            if paths_equal(
+                                ctrl.store.document.open_file_path.as_deref(),
+                                Some(&old_path),
+                            ) {
+                                ctrl.store.document.open_file_path = Some(new_path.clone());
+                                ctrl.store.document.file_kind =
+                                    DocumentFileKind::classify_path(&new_path);
+                                if paths_equal(
+                                    ctrl.store.selected_entry_id.as_deref(),
+                                    Some(&old_path),
+                                ) {
+                                    ctrl.store
+                                        .set_persisted_selected_entry(Some(new_path.clone()));
+                                }
+                            }
+                        }
+                        this.shell.update(cx, |shell, cx| {
+                            shell.refresh_folder_cache_for_path(&old_path, cx);
+                        });
+                        this.dismiss_modal(window, cx);
+                        this.sync_all_views(window, cx);
+                        this.spawn_background_watch_sync(cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = app_weak_close.update(cx, |this, cx| this.dismiss_modal(window, cx));
+                },
+                window,
+                cx,
+            )
+        });
+        self.present_modal(
+            ModalKind::Confirm,
+            460.0,
+            move |_, _| dialog.clone().into_any_element(),
+            cx,
+        );
+    }
+
+    fn open_delete_file_modal(
+        &mut self,
+        entry_id: Option<String>,
+        file_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = std::path::Path::new(&file_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tab_label_for_path(&file_path));
+        let app_weak = cx.entity().downgrade();
+        let app_weak_close = cx.entity().downgrade();
+        let dialog = cx.new(|cx| {
+            let mut v = SimpleDialogView::new(
+                "Delete file permanently",
+                Some(format!(
+                    "Permanently delete “{file_name}” from disk? This cannot be undone."
+                )),
+                SimpleDialogMode::Confirm,
+                None,
+                None,
+                "Delete permanently",
+                "Cancel",
+                move |_, window, cx| {
+                    let _ = app_weak.update(cx, |this, cx| {
+                        // Force-close if currently open so autosave never resurrects the deleted file.
+                        {
+                            let mut ctrl = this.controller.borrow_mut();
+                            let services = ctrl.store.runtime.services.clone();
+                            let ui = ctrl.store.runtime.ui_state_store.clone();
+                            if paths_equal(
+                                ctrl.store.document.open_file_path.as_deref(),
+                                Some(&file_path),
+                            ) {
+                                let _ = ctrl.store.document.close_file(&services, &ui, true);
+                                ctrl.store.set_persisted_selected_entry(None);
+                                ctrl.store.navigation.clear_reference_panels();
+                            }
+                            if let Some(col_id) =
+                                ctrl.store.collections.active_collection_id.clone()
+                            {
+                                ctrl.store.navigation.tabs.remove_tab(&col_id, &file_path);
+                            }
+                        }
+                        if let Err(err) = std::fs::remove_file(&file_path)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            this.controller.borrow_mut().store.set_notice(
+                                "Could not delete file",
+                                err.to_string(),
+                                NoticeSeverity::Error,
+                            );
+                            this.dismiss_modal(window, cx);
+                            this.sync_all_views(window, cx);
+                            return;
+                        }
+                        {
+                            let mut ctrl = this.controller.borrow_mut();
+                            let services = ctrl.store.runtime.services.clone();
+                            if let Some(eid) = &entry_id {
+                                let _ = ctrl
+                                    .store
+                                    .collections
+                                    .remove_entry_deferred_watch(&services, eid);
+                            }
+                            if let Some(parent) = std::path::Path::new(&file_path).parent() {
+                                let parent_str = path_to_string(parent);
+                                let _ = ctrl
+                                    .store
+                                    .collections
+                                    .refresh_cached_folder_ref_dir(&services, &parent_str);
+                            }
+                        }
+                        this.shell.update(cx, |shell, cx| {
+                            shell.refresh_folder_cache_for_path(&file_path, cx);
+                        });
+                        this.dismiss_modal(window, cx);
+                        this.sync_all_views(window, cx);
+                        this.spawn_background_watch_sync(cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = app_weak_close.update(cx, |this, cx| this.dismiss_modal(window, cx));
+                },
+                window,
+                cx,
+            );
+            v.destructive = true;
+            v
+        });
+        self.present_modal(
+            ModalKind::Confirm,
+            460.0,
+            move |_, _| dialog.clone().into_any_element(),
+            cx,
+        );
+    }
+
     fn open_delete_group_modal(
         &mut self,
         group_id: String,
@@ -4136,6 +4401,49 @@ impl CollectivesApp {
     }
 }
 
+/// Validate a user-entered rename filename and resolve the destination path in the same folder.
+/// Preserves the original file extension if the user omits one; rejects empty names, path
+/// separators, invalid Windows filename characters, and collisions with existing sibling files
+/// (while allowing case-only renames).
+pub fn resolve_renamed_file_path(
+    old_path: &std::path::Path,
+    raw_name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return Err("Filename cannot be empty.".into());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Filename cannot be '.' or '..'.".into());
+    }
+    if trimmed.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("Filename contains invalid path characters.".into());
+    }
+    let parent = old_path
+        .parent()
+        .ok_or_else(|| "File has no parent directory.".to_string())?;
+    let mut final_name = trimmed.to_string();
+    let has_ext = std::path::Path::new(&final_name).extension().is_some();
+    if !has_ext
+        && let Some(old_ext) = old_path.extension().and_then(|e| e.to_str())
+        && !old_ext.is_empty()
+    {
+        final_name.push('.');
+        final_name.push_str(old_ext);
+    }
+    let dest = parent.join(&final_name);
+    let is_case_only_rename = old_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|old_n| old_n.eq_ignore_ascii_case(&final_name));
+    if !is_case_only_rename && dest.exists() {
+        return Err(format!("A file named “{final_name}” already exists."));
+    }
+    Ok(dest)
+}
+
 impl Render for CollectivesApp {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div().relative().size_full().child(self.shell.clone());
@@ -4145,5 +4453,42 @@ impl Render for CollectivesApp {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_renamed_file_path_validates_preserves_ext_and_detects_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("Hehe.md");
+        let b = tmp.path().join("Other.md");
+        std::fs::write(&a, "# A").unwrap();
+        std::fs::write(&b, "# B").unwrap();
+
+        // Preserves extension when omitted
+        assert_eq!(
+            resolve_renamed_file_path(&a, "Renamed").unwrap(),
+            tmp.path().join("Renamed.md")
+        );
+        // Allows explicit extension change
+        assert_eq!(
+            resolve_renamed_file_path(&a, "Renamed.txt").unwrap(),
+            tmp.path().join("Renamed.txt")
+        );
+        // Allows case-only rename of same file
+        assert_eq!(
+            resolve_renamed_file_path(&a, "hehe.md").unwrap(),
+            tmp.path().join("hehe.md")
+        );
+        // Rejects collision with existing sibling
+        assert!(resolve_renamed_file_path(&a, "Other").is_err());
+        // Rejects invalid / empty / path traversal names
+        assert!(resolve_renamed_file_path(&a, "   ").is_err());
+        assert!(resolve_renamed_file_path(&a, "..").is_err());
+        assert!(resolve_renamed_file_path(&a, "sub/file.md").is_err());
+        assert!(resolve_renamed_file_path(&a, "bad:name.md").is_err());
     }
 }

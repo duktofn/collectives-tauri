@@ -947,6 +947,8 @@ pub struct ShellCallbacks {
     pub on_add_folder: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_move_entry: Option<Rc<dyn Fn(String, String, bool, &mut Window, &mut gpui_kit::App)>>,
     pub on_remove_entry: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_rename_file: Option<Rc<dyn Fn(Option<String>, String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_delete_file: Option<Rc<dyn Fn(Option<String>, String, &mut Window, &mut gpui_kit::App)>>,
     pub on_delete_group: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
     pub on_relink_entry: Option<Rc<dyn Fn(String, bool, &mut Window, &mut gpui_kit::App)>>,
     pub on_toggle_folder_ref: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
@@ -1966,11 +1968,34 @@ impl CollectivesShellView {
         cx.notify();
     }
 
+    /// Refresh cached FolderRef directory listing for the parent directory of `file_path`.
+    pub fn refresh_folder_cache_for_path(&mut self, file_path: &str, cx: &mut Context<Self>) {
+        let Some(parent) = std::path::Path::new(file_path).parent() else {
+            return;
+        };
+        let parent_norm = parent.to_string_lossy().replace('\\', "/").to_lowercase();
+        let matching_keys: Vec<String> = self
+            .folder_ref_children
+            .keys()
+            .filter(|k| k.replace('\\', "/").to_lowercase() == parent_norm)
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Ok(children) =
+                services::read_folder_children(&self.runtime.services, key.clone())
+            {
+                self.folder_ref_children.insert(key, children);
+            }
+        }
+        cx.notify();
+    }
+
     fn schedule_hover_timer(
         &mut self,
         reveal: bool,
         viewport_h: f32,
         gap: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let generation = if reveal {
@@ -1983,18 +2008,31 @@ impl CollectivesShellView {
         } else {
             HOVER_HIDE_DELAY
         };
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
+            let live_pos = win_handle
+                .update(cx, |_, window, _| {
+                    let pos = window.mouse_position();
+                    let vp = window.viewport_size();
+                    (f32::from(pos.x), f32::from(pos.y), f32::from(vp.height))
+                })
+                .ok();
             let _ = this.update(cx, |view, cx| {
+                let eff_vh = live_pos.map(|(_, _, h)| h).unwrap_or(viewport_h);
+                if !reveal && let Some((mx, my, _)) = live_pos {
+                    view.hover_reveal.last_pointer_x = mx;
+                    view.hover_reveal.last_pointer_y = my;
+                }
                 let changed = if reveal {
-                    view.hover_reveal.complete_reveal(generation, viewport_h)
+                    view.hover_reveal.complete_reveal(generation, eff_vh)
                 } else {
                     view.hover_reveal.complete_hide(
                         generation,
-                        viewport_h,
+                        eff_vh,
                         view.sidebar_width + gap,
                         40.0 + gap,
-                        (viewport_h - gap).max(40.0),
+                        (eff_vh - gap).max(40.0),
                     )
                 };
                 if changed {
@@ -2011,6 +2049,7 @@ impl CollectivesShellView {
         reveal: bool,
         viewport_h: f32,
         gap: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let generation = if reveal {
@@ -2023,19 +2062,36 @@ impl CollectivesShellView {
         } else {
             HOVER_HIDE_DELAY
         };
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
+            let live_pos = win_handle
+                .update(cx, |_, window, _| {
+                    let pos = window.mouse_position();
+                    let vp = window.viewport_size();
+                    (
+                        f32::from(pos.x),
+                        f32::from(pos.y),
+                        f32::from(vp.width),
+                        f32::from(vp.height),
+                    )
+                })
+                .ok();
             let _ = this.update(cx, |view, cx| {
+                let eff_vh = live_pos.map(|(_, _, _, h)| h).unwrap_or(viewport_h);
+                if !reveal && let Some((mx, my, vw, _)) = live_pos {
+                    view.right_hover_reveal.last_pointer_x = (vw - mx).max(0.0);
+                    view.right_hover_reveal.last_pointer_y = my;
+                }
                 let changed = if reveal {
-                    view.right_hover_reveal
-                        .complete_reveal(generation, viewport_h)
+                    view.right_hover_reveal.complete_reveal(generation, eff_vh)
                 } else {
                     view.right_hover_reveal.complete_hide(
                         generation,
-                        viewport_h,
+                        eff_vh,
                         REFERENCE_PANEL_WIDTH + gap,
                         40.0 + gap,
-                        (viewport_h - gap).max(40.0),
+                        (eff_vh - gap).max(40.0),
                     )
                 };
                 if changed {
@@ -2074,7 +2130,7 @@ impl CollectivesShellView {
             40.0 + gap,
             vh - gap,
         ) {
-            self.schedule_hover_timer(reveal, vh, gap, cx);
+            self.schedule_hover_timer(reveal, vh, gap, window, cx);
         }
         let mirrored_x = (vw - x).max(0.0);
         if let Some(reveal) = self.right_hover_reveal.on_pointer_move(
@@ -2085,7 +2141,7 @@ impl CollectivesShellView {
             40.0 + gap,
             vh - gap,
         ) {
-            self.schedule_right_hover_timer(reveal, vh, gap, cx);
+            self.schedule_right_hover_timer(reveal, vh, gap, window, cx);
         }
     }
 
@@ -2218,8 +2274,8 @@ impl CollectivesShellView {
                             }
                         }
                     },
-                    TreeKeyAction::RenameRow(row) => {
-                        if let TreeRowKind::Group { entry_id, name, .. } = row.kind {
+                    TreeKeyAction::RenameRow(row) => match row.kind {
+                        TreeRowKind::Group { entry_id, name, .. } => {
                             self.start_inline_edit(
                                 InlineTreeEdit::RenameGroup {
                                     entry_id,
@@ -2230,7 +2286,18 @@ impl CollectivesShellView {
                                 cx,
                             );
                         }
-                    }
+                        TreeRowKind::File { entry_id, path } if !row.is_broken => {
+                            if let Some(cb) = self.callbacks.on_rename_file.clone() {
+                                cb(Some(entry_id), path, window, cx);
+                            }
+                        }
+                        TreeRowKind::FolderRefChildFile { path, .. } if !row.is_broken => {
+                            if let Some(cb) = self.callbacks.on_rename_file.clone() {
+                                cb(None, path, window, cx);
+                            }
+                        }
+                        _ => {}
+                    },
                     TreeKeyAction::DeleteRow(row) => {
                         if let Some(col_id) = self.active_collection_id.clone() {
                             match row.kind {
@@ -2549,6 +2616,26 @@ impl CollectivesShellView {
                                 this.open_file_kind = None;
                             }
                             this.reload_collections(cx);
+                        }
+                    });
+                })
+            },
+            on_rename_file: {
+                let v = make_view();
+                Rc::new(move |entry_id, path, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_rename_file.clone() {
+                            cb(entry_id, path, win, cx);
+                        }
+                    });
+                })
+            },
+            on_delete_file: {
+                let v = make_view();
+                Rc::new(move |entry_id, path, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        if let Some(cb) = this.callbacks.on_delete_file.clone() {
+                            cb(entry_id, path, win, cx);
                         }
                     });
                 })
@@ -3612,7 +3699,7 @@ impl Render for CollectivesShellView {
                                 40.0 + gap,
                                 vh - gap,
                             ) {
-                                this.schedule_right_hover_timer(reveal, vh, gap, cx);
+                                this.schedule_right_hover_timer(reveal, vh, gap, window, cx);
                             }
                         }))
                         .on_mouse_move(cx.listener(Self::handle_pointer_move)),
@@ -3641,18 +3728,35 @@ impl Render for CollectivesShellView {
                             } else if this.right_hover_reveal.peeking
                                 && !this.right_hover_reveal.is_suppressed()
                             {
+                                let vw: f32 = window.viewport_size().width.into();
                                 let vh: f32 = window.viewport_size().height.into();
-                                let gap =
-                                    island_gap_for_viewport(window.viewport_size().width.into());
+                                let gap = island_gap_for_viewport(vw);
+                                let pos = window.mouse_position();
+                                let mx: f32 = pos.x.into();
+                                let my: f32 = pos.y.into();
+                                let mirrored_x = (vw - mx).max(0.0);
+                                if this.right_hover_reveal.is_inside_sidebar(
+                                    mirrored_x,
+                                    my,
+                                    REFERENCE_PANEL_WIDTH + gap,
+                                    40.0 + gap,
+                                    vh - gap,
+                                ) {
+                                    this.right_hover_reveal.last_pointer_x = mirrored_x;
+                                    this.right_hover_reveal.last_pointer_y = my;
+                                    this.right_hover_reveal.hide_generation =
+                                        this.right_hover_reveal.hide_generation.wrapping_add(1);
+                                    return;
+                                }
                                 if let Some(reveal) = this.right_hover_reveal.on_pointer_move(
-                                    REFERENCE_PANEL_WIDTH + gap + 32.0,
-                                    (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                    mirrored_x,
+                                    my,
                                     vh,
                                     REFERENCE_PANEL_WIDTH + gap,
                                     40.0 + gap,
                                     vh - gap,
                                 ) {
-                                    this.schedule_right_hover_timer(reveal, vh, gap, cx);
+                                    this.schedule_right_hover_timer(reveal, vh, gap, window, cx);
                                 }
                             }
                         }))
@@ -3689,7 +3793,7 @@ impl Render for CollectivesShellView {
                                 40.0 + gap,
                                 vh - gap,
                             ) {
-                                this.schedule_hover_timer(reveal, vh, gap, cx);
+                                this.schedule_hover_timer(reveal, vh, gap, window, cx);
                             }
                         }))
                         .on_mouse_move(cx.listener(Self::handle_pointer_move)),
@@ -3717,20 +3821,36 @@ impl Render for CollectivesShellView {
                             } else if this.hover_reveal.peeking
                                 && !this.hover_reveal.is_suppressed()
                             {
+                                let vw: f32 = window.viewport_size().width.into();
                                 let vh: f32 = window.viewport_size().height.into();
-                                let gap =
-                                    island_gap_for_viewport(window.viewport_size().width.into());
-                                // Place synthetic pointer past sidebar edge so hide timer retracts
-                                // cleanly if pointer didn't emit a follow-up move outside.
+                                let gap = island_gap_for_viewport(vw);
+                                // Check real window mouse coordinates first so moving onto a floating
+                                // context menu or small popup inside the sidebar never collapses it.
+                                let pos = window.mouse_position();
+                                let mx: f32 = pos.x.into();
+                                let my: f32 = pos.y.into();
+                                if this.hover_reveal.is_inside_sidebar(
+                                    mx,
+                                    my,
+                                    this.sidebar_width + gap,
+                                    40.0 + gap,
+                                    vh - gap,
+                                ) {
+                                    this.hover_reveal.last_pointer_x = mx;
+                                    this.hover_reveal.last_pointer_y = my;
+                                    this.hover_reveal.hide_generation =
+                                        this.hover_reveal.hide_generation.wrapping_add(1);
+                                    return;
+                                }
                                 if let Some(reveal) = this.hover_reveal.on_pointer_move(
-                                    this.sidebar_width + gap + 32.0,
-                                    (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                    mx,
+                                    my,
                                     vh,
                                     this.sidebar_width + gap,
                                     40.0 + gap,
                                     vh - gap,
                                 ) {
-                                    this.schedule_hover_timer(reveal, vh, gap, cx);
+                                    this.schedule_hover_timer(reveal, vh, gap, window, cx);
                                 }
                             }
                         }))
@@ -3981,5 +4101,30 @@ Subtitle
         let hide_gen = right_hr.hide_generation;
         assert!(right_hr.complete_hide(hide_gen, vh, 272.0, 52.0, 788.0));
         assert!(!right_hr.peeking);
+    }
+
+    #[test]
+    fn hover_reveal_never_hides_when_live_pointer_remains_inside_sidebar_bounds() {
+        let mut hr = HoverRevealState::new(true, true);
+        let vh = 800.0_f32;
+        assert_eq!(
+            hr.on_pointer_move(4.0, 200.0, vh, 292.0, 52.0, 788.0),
+            Some(true)
+        );
+        let rev = hr.reveal_generation;
+        assert!(hr.complete_reveal(rev, vh));
+        assert!(hr.peeking);
+
+        // Even if a hide timer was somehow armed, updating last_pointer to an in-bounds coordinate
+        // (such as moving over a context menu inside the sidebar) aborts hiding.
+        assert_eq!(
+            hr.on_pointer_move(400.0, 200.0, vh, 292.0, 52.0, 788.0),
+            Some(false)
+        );
+        let hide_gen = hr.hide_generation;
+        hr.last_pointer_x = 140.0;
+        hr.last_pointer_y = 320.0;
+        assert!(!hr.complete_hide(hide_gen, vh, 292.0, 52.0, 788.0));
+        assert!(hr.peeking);
     }
 }
