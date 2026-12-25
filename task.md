@@ -190,6 +190,8 @@
 | TASK-166 | [Prevent dynamic sidebar auto-hide over popups and add file Rename/Delete to context menu](tasks/archive/TASK-166.md) | Done | 2026-12-25 |
 | TASK-167 | [Multi-threaded collection file preloading, bottom progress bar, and automatic memory release](tasks/archive/TASK-167.md) | Done | 2026-12-25 |
 | TASK-168 | [Redesign Chart Editor dialog and preserve editor scroll position after chart edits](tasks/archive/TASK-168.md) | Done | 2026-12-25 |
+| TASK-169 | [Make editor scrollbar faithfully reflect full document length](tasks/archive/TASK-169.md) | Done | 2026-12-25 |
+| TASK-170 | [Replace preload footer bar with auto-hiding floating island](tasks/archive/TASK-170.md) | Done | 2026-12-25 |
 
 ## Active
 
