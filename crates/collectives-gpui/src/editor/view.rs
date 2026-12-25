@@ -231,6 +231,26 @@ pub fn smooth_scroll_ease_out(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+/// Clamp a saved `ListOffset` safely to the new virtualized block count so in-place edits
+/// (such as saving a chart) never snap back to the top of the document.
+pub fn clamp_preserved_list_offset(offset: ListOffset, item_count: usize) -> ListOffset {
+    if item_count == 0 {
+        return ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+    }
+    let clamped_ix = offset.item_ix.min(item_count.saturating_sub(1));
+    ListOffset {
+        item_ix: clamped_ix,
+        offset_in_item: if clamped_ix == offset.item_ix {
+            offset.offset_in_item
+        } else {
+            px(0.0)
+        },
+    }
+}
+
 /// Interpolate a virtualized `ListState` scroll position between `start` and `target_item_ix`.
 pub fn interpolate_list_scroll(
     start_item_ix: usize,
@@ -564,6 +584,53 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Update the active document's content in place (e.g., after editing a chart) while
+    /// preserving the current scroll offset, editor mode, and undo history.
+    pub fn update_document_content_preserving_scroll(
+        &mut self,
+        content: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_source = content.into();
+        if self.source == next_source {
+            return;
+        }
+        let prev_scroll = self.block_list_state.logical_scroll_top();
+        let prev_count = self.list_item_count();
+
+        self.source = next_source;
+        self.render_version = self.render_version.wrapping_add(1);
+        self.active_block_index = None;
+        self.active_block_deco_fingerprint = None;
+        self.scroll_anim_task = None;
+        self.slash_query = None;
+        self.slash_items.clear();
+        self.table_widgets.clear();
+        self.chart_widgets.clear();
+        self.block_markdown_cache.clear();
+        self.widget_subscriptions.clear();
+        self.html_preview_cache = None;
+        self.html_details_open.clear();
+        self.rebuild_derived_state();
+
+        let new_count = self.list_item_count();
+        if new_count != prev_count {
+            self.block_list_state.reset(new_count);
+        } else if new_count > 0 {
+            self.block_list_state.remeasure_items(0..new_count);
+        }
+        self.block_list_state
+            .scroll_to(clamp_preserved_list_offset(prev_scroll, new_count));
+
+        self.suppress_editor_sync = true;
+        self.source_editor.update(cx, |state, cx| {
+            state.set_value(self.source.clone(), window, cx);
+        });
+        self.suppress_editor_sync = false;
+        cx.notify();
+    }
+
     pub fn set_theme_tokens(&mut self, tokens: ThemeTokens, cx: &mut Context<Self>) {
         if self.theme_tokens == tokens {
             return;
@@ -652,8 +719,10 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Cleanly refresh rendered Markdown or HTML preview without losing document text or undo history.
+    /// Cleanly refresh rendered Markdown or HTML preview without losing document text, scroll position, or undo history.
     pub fn refresh_render(&mut self, cx: &mut Context<Self>) {
+        let prev_scroll = self.block_list_state.logical_scroll_top();
+        let prev_count = self.list_item_count();
         self.render_version = self.render_version.wrapping_add(1);
         self.scroll_anim_task = None;
         self.rebuild_derived_state();
@@ -663,7 +732,14 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
-        self.block_list_state.reset(self.list_item_count());
+        let new_count = self.list_item_count();
+        if new_count != prev_count {
+            self.block_list_state.reset(new_count);
+        } else if new_count > 0 {
+            self.block_list_state.remeasure_items(0..new_count);
+        }
+        self.block_list_state
+            .scroll_to(clamp_preserved_list_offset(prev_scroll, new_count));
         cx.notify();
     }
 
@@ -1033,10 +1109,14 @@ impl EditorView {
         }
         self.slash_query = None;
         self.slash_items.clear();
+        let prev_scroll = self.block_list_state.logical_scroll_top();
         let prev_len = self.blocks.len();
         self.rebuild_derived_state();
         if self.blocks.len() != prev_len {
-            self.block_list_state.reset(self.list_item_count());
+            let new_count = self.list_item_count();
+            self.block_list_state.reset(new_count);
+            self.block_list_state
+                .scroll_to(clamp_preserved_list_offset(prev_scroll, new_count));
         } else if block_idx < self.blocks.len() {
             self.block_list_state
                 .remeasure_items(block_idx..block_idx + 1);
@@ -2783,5 +2863,38 @@ mod tests {
         let (rev_end, rev_off) = interpolate_list_scroll(40, 0.0, 0, 1.0, 44.0);
         assert_eq!(rev_end, 0);
         assert_eq!(rev_off, 0.0);
+    }
+
+    #[test]
+    fn clamp_preserved_list_offset_keeps_exact_scroll_and_clamps_bounds() {
+        let exact = clamp_preserved_list_offset(
+            ListOffset {
+                item_ix: 18,
+                offset_in_item: px(24.5),
+            },
+            30,
+        );
+        assert_eq!(exact.item_ix, 18);
+        assert_eq!(exact.offset_in_item, px(24.5));
+
+        let clamped = clamp_preserved_list_offset(
+            ListOffset {
+                item_ix: 42,
+                offset_in_item: px(16.0),
+            },
+            10,
+        );
+        assert_eq!(clamped.item_ix, 9);
+        assert_eq!(clamped.offset_in_item, px(0.0));
+
+        let empty = clamp_preserved_list_offset(
+            ListOffset {
+                item_ix: 5,
+                offset_in_item: px(12.0),
+            },
+            0,
+        );
+        assert_eq!(empty.item_ix, 0);
+        assert_eq!(empty.offset_in_item, px(0.0));
     }
 }

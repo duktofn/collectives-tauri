@@ -1937,7 +1937,8 @@ impl CollectivesApp {
             )
         };
 
-        let needs_reopen = self.synced_session_key != session_key || self.synced_content != content;
+        let session_changed = self.synced_session_key != session_key;
+        let content_changed = self.synced_content != content;
         let wikilinks_changed = self.synced_wikilink_statuses.as_ref() != Some(&link_map);
         self.synced_session_key = session_key.clone();
         self.synced_content = content.clone();
@@ -1960,8 +1961,13 @@ impl CollectivesApp {
             if let Some(resolver) = next_resolver {
                 ed.set_wikilink_status_resolver(resolver, cx);
             }
-            if needs_reopen {
+            if session_changed {
                 ed.open_document(session_key, path, file_kind, content, read_only, window, cx);
+                if ed.mode() != mode {
+                    ed.set_mode(mode, window, cx);
+                }
+            } else if content_changed {
+                ed.update_document_content_preserving_scroll(content, window, cx);
                 if ed.mode() != mode {
                     ed.set_mode(mode, window, cx);
                 }
@@ -4027,6 +4033,7 @@ impl CollectivesApp {
                 },
                 move |window, cx| {
                     let _ = app_weak_close.update(cx, |this, cx| {
+                        this.pending_chart_edit = None;
                         this.dismiss_modal(window, cx);
                         this.sync_all_views(window, cx);
                     });
@@ -4038,7 +4045,7 @@ impl CollectivesApp {
         });
         self.present_modal(
             ModalKind::ChartEditor,
-            840.0,
+            960.0,
             move |_, _| dialog.clone().into_any_element(),
             cx,
         );
