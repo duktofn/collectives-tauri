@@ -179,9 +179,10 @@
 | TASK-155 | Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog | Not Started | 2026-12-21 |
 | TASK-156 | Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations | Paused | 2026-12-22 |
 | TASK-157 | Fix Quick Notes missing buttons/seamless editor, right-anchored Settings drawer with z-order guard, and redesigned Settings UX | Paused | 2026-12-22 |
-| TASK-158 | Sidebar, topbar, dynamic right sidebar, and icon UX updates from USER_REVIEW | Not Started | 2026-12-22 |
-| TASK-159 | Fix Write-mode active line indentation/scroll, smooth Outline scroll, and persistent low-FPS lag | Not Started | 2026-12-22 |
-| TASK-160 | Clarify and implement Settings column/tab width manual input request | Not Started | 2026-12-22 |
+| TASK-158 | [Sidebar, topbar, dynamic right sidebar, right search bar, and icon UX updates from USER_REVIEW](tasks/archive/TASK-158.md) | Done | 2026-12-25 |
+| TASK-159 | [Fix Write-mode active line indentation/scroll, smooth Outline scroll, and persistent low-FPS lag](tasks/archive/TASK-159.md) | Done | 2026-12-25 |
+| TASK-160 | [Add manual numeric input for centered column width and tab width in Settings](tasks/archive/TASK-160.md) | Done | 2026-12-25 |
+| TASK-161 | [Fix UI freeze when deleting a file entry or collection](tasks/archive/TASK-161.md) | Done | 2026-12-25 |
 
 ## Active
 
@@ -288,122 +289,6 @@ User visual review of the live GPUI app revealed two secondary-surface UX defect
 - 2026-12-22 — Fixed `USER_REVIEW.md` crash (`gpui-pre-0.3.12/src/elements/div.rs:867: hover style already set`) by removing `.hover(...)` chained onto `Button::new("qn-close")`, `Button::new("qn-delete")`, and `Button::new("settings-reset-all")`; also landed `app.rs` `ContentChanged` repaint guard.
 - 2026-12-22 — Verified workspace checks (290/290) and live smoke (0 stderr); committed `85af3ff`. Left `Paused` pending visual user verification that Settings drawer and Quick Notes open without crash.
 
-## TASK-158 — Sidebar, topbar, dynamic right sidebar, and icon UX updates from USER_REVIEW
-
-**State:** Not Started
-**Current Step:** Step 1 — Implement sidebar layout, dynamic right sidebar, and icon swaps from `USER_REVIEW.md`
-
-### Description
-Apply the UI layout and icon modifications requested in `USER_REVIEW.md` (with reference images `Group 3.png`, `Pasted image 20261221174915.png`, `Pasted image 20261221175008.png`, `Pasted image 20261221175548.png`, and `Pasted image 20261221181923.png`). **Assigned tier:** `Gemini Neon (High)` for layout/design, `Gemini Helium (High)` for straightforward icon swaps.
-
-### Scope
-- `crates/collectives-gpui/src/shell/`
-- `crates/collectives-gpui/src/sidebar/`
-- `crates/collectives-gpui/src/editor/` (only mode switcher and table toolbar icons; coordinate with `TASK-159`)
-- `crates/collectives-gpui/src/quick_notes/` (icon reference if shared)
-- `crates/collectives-gpui/src/app.rs` (coordinate with `TASK-159`)
-
-### Related
-- `USER_REVIEW.md`, `Group 3.png`, `TASK-156`, `TASK-157`
-
-### Requirements
-- [ ] Sidebar matches `Group 3.png`: `"Search Files…"` field with new-file / new-folder / `+` icons, `FILES` header with icon + `"+ Note"` pill
-- [ ] Remove the duplicate search icons and the star (`Pasted image 20261221174915.png`)
-- [ ] Replace the Quick Notes icon with the pen icon (`Pasted image 20261221181923.png`)
-- [ ] Remove the open-sidebar button inside the peeking dynamic sidebar (the topbar already has one)
-- [ ] Make the right sidebar dynamic hover-reveal as well, with its topbar button behaving the same as the left one (just for the right side)
-- [ ] Replace the `Read` / `Write` / `Source` text switcher (`Pasted image 20261221175548.png`) with icons
-- [ ] Replace the table `+ Row − Row + Col − Col Align` text toolbar (`Pasted image 20261221175008.png`) with a friendlier icon toolbar
-
-### Steps
-- [ ] Step 1 — Implement sidebar layout (`Group 3.png`), remove duplicate search/star and peeking open-sidebar button, and make the right sidebar dynamic hover-reveal → verify: `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace` pass
-- [ ] Step 2 — Swap Quick Notes, mode switcher, and table toolbar controls to clean icons → verify: tests and live visual check pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `85af3ff`
-- Uncommitted files: none
-- Next action: Run in parallel with `TASK-159` with disjoint ownership (`TASK-158` owns `src/shell/`, `src/sidebar/`, Quick Notes icon; `TASK-159` owns `src/editor/` — coordinate `app.rs` and editor mode/table toolbar edits).
-- Blockers: none
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-22 — Created verbatim from `USER_REVIEW.md`.
-
-## TASK-159 — Fix Write-mode active line indentation/scroll, smooth Outline scroll, and persistent low-FPS lag
-
-**State:** Not Started
-**Current Step:** Step 1 — Reproduce and profile Write-mode active line behavior, Outline jump scrolling, and low-FPS lag
-
-### Description
-Follow up on remaining editor and performance issues reported in `USER_REVIEW.md` after `TASK-156`: active line in Write mode still shifts indentation and remains scrollable instead of matching Obsidian (`Pasted image 20261221175101.png`, `175124.png`, `175302.png`), Outline clicks snap instead of scrolling smoothly/quickly, and low-FPS lag persists. **Assigned tier:** `Gemini Neon (High)`.
-
-### Scope
-- `crates/collectives-gpui/src/editor/`
-- `crates/collectives-gpui/src/app.rs` (if profiling implicates root repainting)
-
-### Related
-- `USER_REVIEW.md`, `TASK-156`, `decisions.md → DEC-001, DEC-002`
-
-### Requirements
-- [ ] Write-mode active line keeps the exact same indentation/height as its rendered state and is NOT scrollable (Obsidian parity: `Pasted image 20261221175101.png` → `175124.png` vs expected `175302.png`)
-- [ ] Clicking an item in the Outline scrolls quickly and smoothly to that line instead of snapping
-- [ ] Investigate and eliminate persistent low-FPS lag (measure frame times and compare debug vs `--release`)
-
-### Steps
-- [ ] Step 1 — Fix Write-mode active line indentation/height/non-scrollable sizing and add regression test → verify: matches rendered geometry without inner scrollbar
-- [ ] Step 2 — Animate Outline click scroll smoothly and quickly to target line → verify: smooth scroll behavior verified live
-- [ ] Step 3 — Profile frame times (debug vs `--release`), fix remaining hot paths → verify: measured improvement recorded with `cargo test --workspace` green
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `85af3ff`
-- Uncommitted files: none
-- Next action: Execute via `Gemini Neon (High)` in parallel with `TASK-158` (`TASK-159` owns `src/editor/`; coordinate `app.rs` and editor icon toolbar hunks).
-- Blockers: none
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-22 — Created from `USER_REVIEW.md` as follow-up to paused `TASK-156`.
-
-## TASK-160 — Clarify and implement Settings column/tab width manual input request
-
-**State:** Not Started
-**Current Step:** Step 1 — Ask user to clarify wording before implementing
-
-### Description
-`USER_REVIEW.md` states: `"When user changing the centered collumn width, or the tab width, let theme type manual"`. Wording is ambiguous (likely "let them type manually", i.e. numeric text input alongside the sliders for centered column width and tab width, OR possibly a theme-related setting). **Assigned tier:** `Gemini Helium (High)`.
-
-### Scope
-- `crates/collectives-gpui/src/theme/settings_view.rs`
-
-### Related
-- `USER_REVIEW.md`, `TASK-157`
-
-### Requirements
-- [ ] Confirm with user what `"When user changing the centered collumn width, or the tab width, let theme type manual"` means before implementing
-
-### Steps
-- [ ] Step 1 — Ask user to clarify requirement → verify: unambiguous spec recorded
-- [ ] Step 2 — Implement and test the confirmed change → verify: `cargo fmt`, `cargo clippy -D warnings`, `cargo test --workspace` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `85af3ff`
-- Uncommitted files: none
-- Next action: Ask user to clarify before implementing (likely manual numeric input for centered column width and tab width in Settings → Behavior).
-- Blockers: Awaiting user clarification.
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-22 — Created from `USER_REVIEW.md`; kept `Not Started` pending user clarification.
-
 ## TASK-155 — Build and verify Windows release GPUI binary, embed application icon, clean unused files, and finalize docs/changelog
 
 **State:** Not Started
@@ -450,6 +335,14 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-161: `fa380d7` (2026-12-25), released inner `watched_files`/`watched_folders` locks before `watcher.unwatch(...)` in `watcher.rs`, added fast metadata-only snapshot reconciliation + deferred-watch delete/remove helpers in `collections.rs` (skipping redundant full filesystem validation walks), and dispatched OS watcher clear/sync onto `cx.background_executor()` after closing modals in `app.rs`; Windows `rustc 1.99.0` 294/294 workspace tests + fmt/clippy + build passed. Archived to `tasks/archive/TASK-161.md`.
+
+- TASK-160: `d9e654c` (2026-12-25), added two-way synchronized manual numeric `px` inputs alongside the centered column width (`480–1200 px`) and tab width (`100–280 px`) sliders in Settings → Behavior with live in-range sync, blur/Enter clamping, and `Reset defaults` parity; Windows `rustc 1.99.0` 133/133 `collectives-gpui` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-160.md`.
+
+- TASK-159: `7b5ebd8` (2026-12-25), replaced Write-mode active `EditorState` with native auto-grow `TextareaState` (zero gutter shift via `-4px` `XSmall` alignment, zero inner scroll, theme-matched live Markdown decorations), virtualized Write & Read Markdown rendering with `gpui::list` (`ListState`) so off-screen blocks/charts/tables do zero per-frame work, and added 200ms cubic ease-out `smooth_scroll_to_line` for Outline clicks; Windows `rustc 1.99.0` 294/294 workspace tests + fmt/clippy passed. Archived to `tasks/archive/TASK-159.md`.
+
+- TASK-158: `b600ede` (2026-12-25), rebuilt left sidebar to match `Group 3.png` with live `"Search Files…"` filtering across collection entries/collapsed groups/FolderRefs and `FILES` header (`FileSearch` + `+ Note` pill), removed duplicate search icons, star, and peeking sidebar pin button, fixed Lucide icons (`pen-line` for Quick Notes, `file-plus`, `folder-plus`, `file-search`, `pin`), made the right sidebar dynamic hover-reveal mirroring the left sidebar with an in-document `Ctrl+F` search bar displaying matches in Outline, and replaced editor mode switcher & table text toolbars with clean Lucide icon toolbars; Windows `rustc 1.99.0` 293/293 workspace tests + fmt/clippy passed. Archived to `tasks/archive/TASK-158.md`.
 
 - TASK-157: `85af3ff` (2026-12-22), switched `CollectivesAssets` to `AllAssets` for full Lucide icons, made Quick Notes seamless/borderless with header & footer buttons, added `ModalPlacement::RightDrawer` (`deferred` priority 50 + `occlude()`), redesigned `SettingsView` with equal 3-tab bar and section cards, wired `app.rs` fixes (`DEC-006` compare modal, immediate `Apply`, dialog widths `680`/`820`, `folder-ref-file` search routing, `Move` titles, multi-draft discard, `Window::defer`, `ContentChanged` repaint guard), and removed duplicate `.hover()` calls on `Button` builders (`qn-close`, `qn-delete`, `settings-reset-all`); Windows `rustc 1.99.0` 290/290 workspace tests + fmt/clippy + build + live smoke (0 stderr) passed. `Paused` pending visual user popup verification.
 
