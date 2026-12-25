@@ -65,9 +65,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
-    prelude::FluentBuilder as _, px, relative, transparent_black,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, div, list, prelude::FluentBuilder as _, px, relative, transparent_black,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -221,6 +221,53 @@ struct UndoEntry {
     selection: Range<usize>,
 }
 
+/// Maximum block count measured eagerly via `ListState::measure_all()` so the vertical
+/// scrollbar thumb faithfully reflects exact full-file length from frame 1.
+/// Documents exceeding this limit fall back to a content-derived uniform height estimate.
+pub const MEASURE_ALL_BLOCK_LIMIT: usize = 400;
+
+/// Heuristic height (px) for a single Markdown block used when estimating scrollbar length
+/// for huge documents exceeding `MEASURE_ALL_BLOCK_LIMIT`.
+pub fn estimate_block_height(kind: &MarkdownBlockKind) -> f32 {
+    match kind {
+        MarkdownBlockKind::Heading { level: 1, .. } => 64.0,
+        MarkdownBlockKind::Heading { level: 2, .. } => 48.0,
+        MarkdownBlockKind::Heading { .. } => 36.0,
+        MarkdownBlockKind::Table(t) => (40.0 + t.rows.len() as f32 * 36.0).clamp(80.0, 600.0),
+        MarkdownBlockKind::Chart { .. } => 320.0,
+        MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => 140.0,
+        MarkdownBlockKind::Blockquote { .. } => 56.0,
+        MarkdownBlockKind::ListItem { .. } => 32.0,
+        _ => 44.0,
+    }
+}
+
+/// Content-derived average block height (px) for proportional initial scrollbars on huge files.
+pub fn estimate_average_block_height(blocks: &[MarkdownBlock]) -> f32 {
+    if blocks.is_empty() {
+        return 44.0;
+    }
+    let sum: f32 = blocks.iter().map(|b| estimate_block_height(&b.kind)).sum();
+    (sum / blocks.len() as f32).clamp(24.0, 240.0)
+}
+
+fn build_block_list_state(blocks: &[MarkdownBlock]) -> (ListState, bool) {
+    let item_count = blocks.len() + 1;
+    if item_count <= MEASURE_ALL_BLOCK_LIMIT {
+        (
+            ListState::new(item_count, ListAlignment::Top, px(300.0)).measure_all(),
+            true,
+        )
+    } else {
+        let est = estimate_average_block_height(blocks);
+        (
+            ListState::new(item_count, ListAlignment::Top, px(300.0))
+                .with_uniform_item_height(px(est)),
+            false,
+        )
+    }
+}
+
 /// Smooth Outline/jump scroll animation duration (`200ms`).
 pub const SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(200);
 
@@ -277,6 +324,8 @@ pub fn interpolate_list_scroll(
 pub struct EditorView {
     focus_handle: FocusHandle,
     block_list_state: ListState,
+    block_list_measures_all: bool,
+    html_scroll_handle: ScrollHandle,
     scroll_anim_task: Option<Task<()>>,
 
     session_key: String,
@@ -346,8 +395,8 @@ impl EditorView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let initial_blocks = parse_markdown_blocks("");
-        let block_list_state =
-            ListState::new(initial_blocks.len() + 1, ListAlignment::Top, px(300.0));
+        let (block_list_state, block_list_measures_all) = build_block_list_state(&initial_blocks);
+        let html_scroll_handle = ScrollHandle::new();
 
         let source_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -433,6 +482,8 @@ impl EditorView {
         Self {
             focus_handle,
             block_list_state,
+            block_list_measures_all,
+            html_scroll_handle,
             scroll_anim_task: None,
             session_key: String::new(),
             file_path: None,
@@ -512,8 +563,11 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
+        self.html_scroll_handle = ScrollHandle::new();
         self.rebuild_derived_state();
-        self.block_list_state.reset(self.list_item_count());
+        let (list_state, measures_all) = build_block_list_state(&self.blocks);
+        self.block_list_state = list_state;
+        self.block_list_measures_all = measures_all;
 
         let lang = match file_kind {
             DocumentFileKind::Markdown => "markdown",
@@ -597,7 +651,6 @@ impl EditorView {
             return;
         }
         let prev_scroll = self.block_list_state.logical_scroll_top();
-        let prev_count = self.list_item_count();
 
         self.source = next_source;
         self.render_version = self.render_version.wrapping_add(1);
@@ -614,14 +667,7 @@ impl EditorView {
         self.html_details_open.clear();
         self.rebuild_derived_state();
 
-        let new_count = self.list_item_count();
-        if new_count != prev_count {
-            self.block_list_state.reset(new_count);
-        } else if new_count > 0 {
-            self.block_list_state.remeasure_items(0..new_count);
-        }
-        self.block_list_state
-            .scroll_to(clamp_preserved_list_offset(prev_scroll, new_count));
+        self.sync_block_list_state(true, Some(prev_scroll));
 
         self.suppress_editor_sync = true;
         self.source_editor.update(cx, |state, cx| {
@@ -635,9 +681,18 @@ impl EditorView {
         if self.theme_tokens == tokens {
             return;
         }
+        let layout_changed = (self.theme_tokens.font_scale - tokens.font_scale).abs() > 0.001
+            || (self.theme_tokens.line_height - tokens.line_height).abs() > 0.001
+            || (self.theme_tokens.note_width - tokens.note_width).abs() > 0.5
+            || self.theme_tokens.note_layout_wide != tokens.note_layout_wide
+            || self.theme_tokens.font_body != tokens.font_body
+            || self.theme_tokens.font_mono != tokens.font_mono;
         self.theme_tokens = tokens;
         self.active_block_deco_fingerprint = None;
         self.update_active_block_decorations(cx);
+        if layout_changed {
+            self.block_list_state.remeasure();
+        }
         cx.notify();
     }
 
@@ -713,7 +768,8 @@ impl EditorView {
         if next == EditorMode::EditSource {
             self.sync_source_editor_from_doc(window, cx);
         } else {
-            self.block_list_state.reset(self.list_item_count());
+            let prev_scroll = self.block_list_state.logical_scroll_top();
+            self.sync_block_list_state(true, Some(prev_scroll));
         }
         cx.emit(EditorViewEvent::ModeChanged { mode: next });
         cx.notify();
@@ -722,7 +778,6 @@ impl EditorView {
     /// Cleanly refresh rendered Markdown or HTML preview without losing document text, scroll position, or undo history.
     pub fn refresh_render(&mut self, cx: &mut Context<Self>) {
         let prev_scroll = self.block_list_state.logical_scroll_top();
-        let prev_count = self.list_item_count();
         self.render_version = self.render_version.wrapping_add(1);
         self.scroll_anim_task = None;
         self.rebuild_derived_state();
@@ -732,15 +787,35 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
-        let new_count = self.list_item_count();
-        if new_count != prev_count {
-            self.block_list_state.reset(new_count);
-        } else if new_count > 0 {
-            self.block_list_state.remeasure_items(0..new_count);
-        }
-        self.block_list_state
-            .scroll_to(clamp_preserved_list_offset(prev_scroll, new_count));
+        self.sync_block_list_state(true, Some(prev_scroll));
         cx.notify();
+    }
+
+    fn sync_block_list_state(&mut self, remeasure_all: bool, preserve_scroll: Option<ListOffset>) {
+        let prev_count = self.block_list_state.item_count();
+        let desired_count = self.list_item_count();
+        let should_measure_all = desired_count <= MEASURE_ALL_BLOCK_LIMIT;
+
+        if should_measure_all != self.block_list_measures_all {
+            let (list_state, measures_all) = build_block_list_state(&self.blocks);
+            self.block_list_state = list_state;
+            self.block_list_measures_all = measures_all;
+        } else if should_measure_all {
+            if desired_count != prev_count {
+                self.block_list_state.reset(desired_count);
+            } else if remeasure_all && desired_count > 0 {
+                self.block_list_state.remeasure_items(0..desired_count);
+            }
+        } else if desired_count != prev_count || remeasure_all {
+            let est = estimate_average_block_height(&self.blocks);
+            self.block_list_state
+                .reset_with_uniform_height(desired_count, px(est));
+        }
+
+        if let Some(prev_scroll) = preserve_scroll {
+            self.block_list_state
+                .scroll_to(clamp_preserved_list_offset(prev_scroll, desired_count));
+        }
     }
 
     fn list_item_count(&self) -> usize {
@@ -1238,7 +1313,8 @@ impl EditorView {
             self.chart_widgets.clear();
         }
         if self.blocks.len() != prev_len {
-            self.block_list_state.reset(self.list_item_count());
+            let prev_scroll = self.block_list_state.logical_scroll_top();
+            self.sync_block_list_state(false, Some(prev_scroll));
         }
     }
 
@@ -1996,7 +2072,7 @@ impl EditorView {
     ) -> AnyElement {
         let desired_count = self.list_item_count();
         if self.block_list_state.item_count() != desired_count {
-            self.block_list_state.reset(desired_count);
+            self.sync_block_list_state(false, None);
         }
         let editor_entity = cx.entity().clone();
         let list_id = if is_write_mode {
@@ -2696,11 +2772,12 @@ impl Render for EditorView {
                     });
                 });
             let (_, _, doc) = self.html_preview_cache.as_ref().unwrap();
-            doc.render_to_gpui(
+            doc.render_to_gpui_with_scroll(
                 self.render_version,
                 vp_w.max(360.0),
                 &self.html_details_open,
                 Some(on_toggle_details),
+                Some(&self.html_scroll_handle),
             )
         } else if self.file_kind == DocumentFileKind::Markdown {
             match self.mode {
@@ -2712,9 +2789,33 @@ impl Render for EditorView {
             self.render_source_surface(cx)
         };
 
-        let show_scrollbar = !is_html_preview
-            && self.file_kind == DocumentFileKind::Markdown
-            && self.mode != EditorMode::EditSource;
+        let scrollbar_el: Option<AnyElement> = if is_html_preview {
+            Some(
+                div()
+                    .absolute()
+                    .top(px(24.0))
+                    .bottom(px(24.0))
+                    .right(px(4.0))
+                    .w(px(12.0))
+                    .child(Scrollbar::vertical(&self.html_scroll_handle))
+                    .into_any_element(),
+            )
+        } else if self.file_kind == DocumentFileKind::Markdown
+            && self.mode != EditorMode::EditSource
+        {
+            Some(
+                div()
+                    .absolute()
+                    .top(px(24.0))
+                    .bottom(px(24.0))
+                    .right(px(4.0))
+                    .w(px(12.0))
+                    .child(Scrollbar::vertical(&self.block_list_state))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let root = div()
             .id("collectives-editor-root")
@@ -2728,15 +2829,7 @@ impl Render for EditorView {
         let root = Self::attach_command_actions(root, cx);
 
         root.child(main_surface)
-            .children(show_scrollbar.then(|| {
-                div()
-                    .absolute()
-                    .top(px(24.0))
-                    .bottom(px(24.0))
-                    .right(px(4.0))
-                    .w(px(12.0))
-                    .child(Scrollbar::vertical(&self.block_list_state))
-            }))
+            .children(scrollbar_el)
             .child(self.render_mode_switcher(cx))
             .children(self.render_slash_popup(cx))
             .children(self.render_wikilink_preview_popover(cx))
@@ -2896,5 +2989,16 @@ mod tests {
         );
         assert_eq!(empty.item_ix, 0);
         assert_eq!(empty.offset_in_item, px(0.0));
+    }
+
+    #[test]
+    fn estimate_average_block_height_reflects_headings_charts_and_tables() {
+        assert_eq!(estimate_average_block_height(&[]), 44.0);
+
+        let md = "# Title\n\nParagraph text.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n```chart\ntype: bar\ndata:\n  labels: [A]\n  datasets:\n    - label: S\n      data: [1]\n```";
+        let blocks = parse_markdown_blocks(md);
+        let avg = estimate_average_block_height(&blocks);
+        assert!(avg > 80.0 && avg < 240.0, "unexpected avg height: {avg}");
+        assert!(blocks.len() < MEASURE_ALL_BLOCK_LIMIT);
     }
 }

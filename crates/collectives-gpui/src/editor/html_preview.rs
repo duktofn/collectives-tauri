@@ -15,9 +15,9 @@ use gpui_kit::{
     CursorStyle, DefiniteLength, Display, Fill, FlexDirection, FlexWrap, FontStyle, FontWeight,
     GridTemplate, GridTemplateMinSize, HighlightStyle, Hsla, Image, ImageFormat,
     InteractiveElement as _, IntoElement, JustifyContent, Length, ObjectFit, Overflow,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
-    Styled as _, StyledImage as _, StyledText, TextAlign, UnderlineStyle, WhiteSpace, Window, div,
-    hsla, img, linear_color_stop, linear_gradient, px, relative, rgb,
+    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled as _, StyledImage as _, StyledText, TextAlign, UnderlineStyle,
+    WhiteSpace, Window, div, hsla, img, linear_color_stop, linear_gradient, px, relative, rgb,
 };
 use html5ever::tendril::TendrilSink;
 use html5ever::{ParseOpts, parse_document};
@@ -797,6 +797,24 @@ impl HtmlPreviewDocument {
         details_overrides: &HashMap<usize, bool>,
         on_toggle_details: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
     ) -> AnyElement {
+        self.render_to_gpui_with_scroll(
+            render_version,
+            viewport_width,
+            details_overrides,
+            on_toggle_details,
+            None,
+        )
+    }
+
+    /// Render the styled HTML document into a native scrollable GPUI element tree tracked by `scroll_handle`.
+    pub fn render_to_gpui_with_scroll(
+        &self,
+        render_version: u64,
+        viewport_width: f32,
+        details_overrides: &HashMap<usize, bool>,
+        on_toggle_details: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
+        scroll_handle: Option<&ScrollHandle>,
+    ) -> AnyElement {
         let body_idx = self.body_idx.or(self.html_idx);
         let body_style = body_idx
             .map(|i| self.nodes[i].style.clone())
@@ -822,6 +840,9 @@ impl HtmlPreviewDocument {
             .text_color(body_style.color)
             .text_size(px(body_style.font_size))
             .overflow_y_scroll();
+        if let Some(handle) = scroll_handle {
+            surface = surface.track_scroll(handle);
+        }
 
         let mut inner = div()
             .w_full()
