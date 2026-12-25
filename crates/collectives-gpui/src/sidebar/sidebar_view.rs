@@ -57,7 +57,6 @@ pub struct SidebarRenderProps<'a> {
     pub tree_rows: Vec<FlattenedTreeRow>,
     pub tree_scroll_handle: &'a UniformListScrollHandle,
     pub on_new_note: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
-    pub on_content_search: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_clear_file_search: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_add_files: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_add_folder: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
@@ -374,7 +373,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
             );
         }
 
-        // Sticky `FILES` action bar (`Group 3.png`: FILES | content-search icon + "+ Note" pill)
+        // Sticky `FILES` action bar (`FILES` label + "+ Note" pill)
         let on_new_note = props.on_new_note;
         content = content.child(
             div()
@@ -399,40 +398,26 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 )
                 .child(
                     div()
+                        .id("sidebar-new-note-btn")
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(palette.accent))
+                        .text_color(rgb(palette.on_accent))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(sidebar_icon_btn(
-                            "sidebar-content-search-btn",
-                            UiIcon::FileSearch,
-                            14.0,
-                            24.0,
-                            palette,
-                            props.on_content_search,
-                        ))
-                        .child(
-                            div()
-                                .id("sidebar-new-note-btn")
-                                .h(px(24.0))
-                                .px(px(9.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(palette.accent))
-                                .text_color(rgb(palette.on_accent))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(4.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(palette.accent_hover)))
-                                .on_click(move |ev, win, cx| {
-                                    cx.stop_propagation();
-                                    on_new_note(ev, win, cx);
-                                })
-                                .child(ui_icon(UiIcon::Plus, 12.0, palette.on_accent))
-                                .child("Note"),
-                        ),
+                        .justify_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(palette.accent_hover)))
+                        .on_click(move |ev, win, cx| {
+                            cx.stop_propagation();
+                            on_new_note(ev, win, cx);
+                        })
+                        .child(ui_icon(UiIcon::Plus, 12.0, palette.on_accent))
+                        .child("Note"),
                 ),
         );
 

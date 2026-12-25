@@ -2946,14 +2946,6 @@ impl CollectivesShellView {
                     }
                 })
             },
-            on_content_search: {
-                let cb = self.callbacks.on_content_search.clone();
-                Rc::new(move |_ev, win, cx| {
-                    if let Some(f) = &cb {
-                        f(win, cx);
-                    }
-                })
-            },
             on_clear_file_search: {
                 let v = view.clone();
                 Rc::new(move |_ev, win, cx| {
