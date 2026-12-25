@@ -15,9 +15,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use tauri_app_lib::settings::{CustomFont, CustomTheme, Settings, ThemePalette};
 use tauri_app_lib::theme_io::ImportedThemeFont;
@@ -28,11 +28,22 @@ use super::engine::{
     DEFAULT_SIZE_H4, MAX_NOTE_WIDTH, MAX_TAB_WIDTH, MIN_FONT_SCALE, MIN_LINE_HEIGHT,
     MIN_NOTE_WIDTH, MIN_TAB_WIDTH, STEP_FONT_SCALE, STEP_LINE_HEIGHT, STEP_NOTE_WIDTH,
     STEP_TAB_WIDTH, apply_palette, builtin_themes, capture_theme, clamp_note_width,
-    clamp_tab_width, default_code_colors, default_interface_colors, effective_is_dark,
-    find_duplicate_themes, hsla_from_css, normalize_accent_color,
-    reset_settings_preserving_library, stable_settings_key, step_setting_value, use_default_theme,
-    validate_settings,
+    clamp_tab_width, effective_is_dark, find_duplicate_themes, hsla_from_css,
+    normalize_accent_color, reset_settings_preserving_library, stable_settings_key,
+    step_setting_value, use_default_theme, validate_settings,
 };
+
+/// Curated one-click accent presets shown in Settings → Theme & Colors.
+const QUICK_ACCENT_SWATCHES: &[(&str, &str)] = &[
+    ("Indigo", "#6366f1"),
+    ("Blue", "#3b82f6"),
+    ("Cyan", "#06b6d4"),
+    ("Emerald", "#10b981"),
+    ("Amber", "#f59e0b"),
+    ("Coral", "#f97316"),
+    ("Rose", "#f43f5e"),
+    ("Violet", "#8b5cf6"),
+];
 
 /// Top-level Settings categories. Intentionally excludes Shortcuts per `TASK-004`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -533,23 +544,30 @@ impl Render for TemplateManagerView {
         let locked = self.state.pending || self.state.confirmation.is_some();
         let has_selected = self.state.selected().is_some();
         let name_empty = self.state.name.trim().is_empty();
+        let template_count = self.state.templates.len();
 
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .child(
                 div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Global templates, available in every collection. Changes save immediately. Insert with /name or /template:name."),
+                    .child("Global templates are shared across every collection and save immediately. Insert anywhere with /name or /template:name."),
             )
             .when_some(self.state.error.clone(), |this, err| {
                 this.child(
                     div()
                         .px_3()
                         .py_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .border_1()
                         .border_color(theme.danger)
                         .bg(theme.danger.alpha(0.12))
@@ -561,6 +579,12 @@ impl Render for TemplateManagerView {
             .when_some(self.state.notice.clone(), |this, notice| {
                 this.child(
                     div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.success.alpha(0.4))
+                        .bg(theme.success.alpha(0.1))
                         .text_xs()
                         .text_color(theme.success)
                         .child(notice),
@@ -569,205 +593,350 @@ impl Render for TemplateManagerView {
             .when(!self.state.selection_mode, |this| {
                 this.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("tpl-new")
-                                .outline()
-                                .small()
-                                .label("New template")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.state.choose(None);
-                                    this.name_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.content_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("tpl-refresh")
-                                .ghost()
-                                .small()
-                                .label("Refresh library")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("tpl-list")
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .max_h(px(180.0))
-                        .overflow_y_scroll()
-                        .p_1()
-                        .rounded_md()
+                        .p_4()
+                        .rounded_xl()
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.secondary)
-                        .when(self.state.templates.is_empty(), |list| {
-                            list.child(
-                                div()
-                                    .p_2()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No custom templates yet."),
-                            )
-                        })
-                        .children(self.state.templates.iter().map(|tpl| {
-                            let is_active = self.state.selected_id.as_deref() == Some(tpl.id.as_str());
-                            let cloned = tpl.clone();
-                            Button::new(SharedString::from(format!("tpl-item-{}", tpl.id)))
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .label(tpl.name.clone())
-                                .disabled(locked)
-                                .when(is_active, |b| b.bg(theme.accent))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.state.choose(Some(cloned.clone()));
-                                    let n = this.state.name.clone();
-                                    let c = this.state.content.clone();
-                                    this.name_input.update(cx, |s, cx| s.set_value(n, window, cx));
-                                    this.content_input.update(cx, |s, cx| s.set_value(c, window, cx));
-                                    cx.notify();
-                                }))
-                        })),
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child("Saved Templates"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(SharedString::from(format!("{template_count}"))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("tpl-refresh")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("Refresh library")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                                        )
+                                        .child(
+                                            Button::new("tpl-new")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label("New")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.state.choose(None);
+                                                    this.name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                    this.content_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("tpl-list")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .max_h(px(164.0))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .when(self.state.templates.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .py_4()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No custom templates yet. Create one below."),
+                                    )
+                                })
+                                .children(self.state.templates.iter().map(|tpl| {
+                                    let is_active =
+                                        self.state.selected_id.as_deref() == Some(tpl.id.as_str());
+                                    let cloned = tpl.clone();
+                                    Button::new(SharedString::from(format!("tpl-item-{}", tpl.id)))
+                                        .ghost()
+                                        .small()
+                                        .w_full()
+                                        .label(tpl.name.clone())
+                                        .disabled(locked)
+                                        .when(is_active, |b| {
+                                            b.bg(theme.accent).text_color(theme.accent_foreground)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.state.choose(Some(cloned.clone()));
+                                            let n = this.state.name.clone();
+                                            let c = this.state.content.clone();
+                                            this.name_input
+                                                .update(cx, |s, cx| s.set_value(n, window, cx));
+                                            this.content_input
+                                                .update(cx, |s, cx| s.set_value(c, window, cx));
+                                            cx.notify();
+                                        }))
+                                })),
+                        ),
                 )
             })
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Template name"))
-                    .child(Input::new(&self.name_input).disabled(locked)),
-            )
-            .child(if self.state.selection_mode {
-                div()
-                    .id("tpl-preview")
-                    .p_3()
-                    .rounded_md()
+                    .p_4()
+                    .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .child(SharedString::from(self.state.content.clone()))
-                    .into_any_element()
-            } else {
-                div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Template source"))
-                    .child(Textarea::new(&self.content_input).h(px(180.0)).disabled(locked))
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .when(!has_selected, |row| {
-                        row.child(
-                            Button::new("tpl-save")
-                                .primary()
-                                .label("Save template")
-                                .disabled(locked || name_empty)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(cb) = this.callbacks.on_create.clone() else {
-                                        this.state.error = Some("Template persistence handler is not connected.".into());
-                                        cx.notify();
-                                        return;
-                                    };
-                                    this.set_pending(true, cx);
-                                    match cb(this.state.name.clone(), this.state.content.clone()) {
-                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
-                                        Err(err) => this.state.error = Some(err),
-                                    }
-                                    this.set_pending(false, cx);
-                                })),
-                        )
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(if has_selected {
+                                "Edit Template"
+                            } else {
+                                "Create Template"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Template name"),
+                            )
+                            .child(Input::new(&self.name_input).disabled(locked)),
+                    )
+                    .child(if self.state.selection_mode {
+                        div()
+                            .id("tpl-preview")
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .max_h(px(220.0))
+                            .overflow_y_scroll()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .child(SharedString::from(self.state.content.clone()))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Markdown source"),
+                            )
+                            .child(Textarea::new(&self.content_input).h(px(176.0)).disabled(locked))
+                            .into_any_element()
                     })
-                    .when(has_selected, |row| {
-                        row.child(
-                            Button::new("tpl-save-content")
-                                .primary()
-                                .label("Save content")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(tpl) = this.state.selected().cloned() else { return; };
-                                    let Some(cb) = this.callbacks.on_update.clone() else {
-                                        this.state.error = Some("Template persistence handler is not connected.".into());
-                                        cx.notify();
-                                        return;
-                                    };
-                                    this.set_pending(true, cx);
-                                    match cb(tpl.id, tpl.revision, this.state.content.clone()) {
-                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
-                                        Err(err) => this.state.error = Some(err),
-                                    }
-                                    this.set_pending(false, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("tpl-rename")
-                                .outline()
-                                .label("Rename template")
-                                .disabled(locked || name_empty)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(tpl) = this.state.selected().cloned() else { return; };
-                                    let Some(cb) = this.callbacks.on_rename.clone() else {
-                                        this.state.error = Some("Template persistence handler is not connected.".into());
-                                        cx.notify();
-                                        return;
-                                    };
-                                    this.set_pending(true, cx);
-                                    match cb(tpl.id, tpl.revision, this.state.name.clone()) {
-                                        Ok(outcome) => this.apply_and_sync_inputs(outcome, window, cx),
-                                        Err(err) => this.state.error = Some(err),
-                                    }
-                                    this.set_pending(false, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("tpl-delete")
-                                .outline()
-                                .label("Delete template")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(target) = this.state.selected().cloned() {
-                                        this.state.confirmation =
-                                            Some(TemplateConfirmation::Delete { target });
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!has_selected, |row| {
+                                        row.child(
+                                            Button::new("tpl-save")
+                                                .primary()
+                                                .small()
+                                                .label("Save template")
+                                                .disabled(locked || name_empty)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let Some(cb) = this.callbacks.on_create.clone()
+                                                    else {
+                                                        this.state.error = Some(
+                                                            "Template persistence handler is not connected."
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    };
+                                                    this.set_pending(true, cx);
+                                                    match cb(
+                                                        this.state.name.clone(),
+                                                        this.state.content.clone(),
+                                                    ) {
+                                                        Ok(outcome) => this
+                                                            .apply_and_sync_inputs(
+                                                                outcome, window, cx,
+                                                            ),
+                                                        Err(err) => this.state.error = Some(err),
+                                                    }
+                                                    this.set_pending(false, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(has_selected, |row| {
+                                        row.child(
+                                            Button::new("tpl-save-content")
+                                                .primary()
+                                                .small()
+                                                .label("Save content")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let Some(tpl) = this.state.selected().cloned()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let Some(cb) = this.callbacks.on_update.clone()
+                                                    else {
+                                                        this.state.error = Some(
+                                                            "Template persistence handler is not connected."
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    };
+                                                    this.set_pending(true, cx);
+                                                    match cb(
+                                                        tpl.id,
+                                                        tpl.revision,
+                                                        this.state.content.clone(),
+                                                    ) {
+                                                        Ok(outcome) => this
+                                                            .apply_and_sync_inputs(
+                                                                outcome, window, cx,
+                                                            ),
+                                                        Err(err) => this.state.error = Some(err),
+                                                    }
+                                                    this.set_pending(false, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("tpl-rename")
+                                                .outline()
+                                                .small()
+                                                .label("Rename")
+                                                .disabled(locked || name_empty)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let Some(tpl) = this.state.selected().cloned()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let Some(cb) = this.callbacks.on_rename.clone()
+                                                    else {
+                                                        this.state.error = Some(
+                                                            "Template persistence handler is not connected."
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    };
+                                                    this.set_pending(true, cx);
+                                                    match cb(
+                                                        tpl.id,
+                                                        tpl.revision,
+                                                        this.state.name.clone(),
+                                                    ) {
+                                                        Ok(outcome) => this
+                                                            .apply_and_sync_inputs(
+                                                                outcome, window, cx,
+                                                            ),
+                                                        Err(err) => this.state.error = Some(err),
+                                                    }
+                                                    this.set_pending(false, cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(has_selected, |row| {
+                                row.child(
+                                    Button::new("tpl-delete")
+                                        .danger()
+                                        .small()
+                                        .icon(IconName::Trash)
+                                        .label("Delete")
+                                        .disabled(locked)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(target) = this.state.selected().cloned() {
+                                                this.state.confirmation =
+                                                    Some(TemplateConfirmation::Delete { target });
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .when_some(self.state.confirmation.clone(), |this, confirm| {
                 this.child(
                     div()
                         .p_4()
-                        .rounded_lg()
+                        .rounded_xl()
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(div().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(confirm.title()))
-                        .child(div().text_xs().text_color(theme.muted_foreground).child(confirm.body()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(confirm.title()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(confirm.body()),
+                        )
                         .child(
                             div()
                                 .id("tpl-confirm-preview")
                                 .p_2()
-                                .max_h(px(180.0))
+                                .max_h(px(160.0))
                                 .overflow_y_scroll()
                                 .rounded_md()
                                 .border_1()
@@ -872,7 +1041,6 @@ pub struct SettingsView {
     theme_select: Entity<SelectState<SearchableVec<ThemeOptionItem>>>,
     body_font_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
     mono_font_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
-    layout_select: Entity<SelectState<SearchableVec<SimpleOption>>>,
     line_height_input: Entity<InputState>,
     font_scale_input: Entity<InputState>,
     note_width_slider: Entity<SliderState>,
@@ -955,25 +1123,6 @@ impl SettingsView {
                 cx,
             )
         });
-        let layout_opts = vec![
-            SimpleOption {
-                value: "centered".into(),
-                label: "Centered column".into(),
-            },
-            SimpleOption {
-                value: "wide".into(),
-                label: "Full width".into(),
-            },
-        ];
-        let layout_ix = Some(gpui_kit::component::IndexPath::default().row(
-            if initial.note_layout.as_deref() == Some("wide") {
-                1
-            } else {
-                0
-            },
-        ));
-        let layout_select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(layout_opts), layout_ix, window, cx));
 
         let lh = initial.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
         let fs = if initial.font_scale.is_finite() && initial.font_scale > 0.0 {
@@ -1088,15 +1237,6 @@ impl SettingsView {
                     return;
                 };
                 this.draft.font_mono = (!val.is_empty()).then(|| val.clone());
-                cx.notify();
-            }),
-        );
-        subs.push(
-            cx.subscribe(&layout_select, |this, _, event: &SelectEvent<_>, cx| {
-                let SelectEvent::Confirm(Some(val)) = event else {
-                    return;
-                };
-                this.draft.note_layout = Some(val.clone());
                 cx.notify();
             }),
         );
@@ -1354,7 +1494,6 @@ impl SettingsView {
             theme_select,
             body_font_select,
             mono_font_select,
-            layout_select,
             line_height_input,
             font_scale_input,
             note_width_slider,
@@ -1414,7 +1553,6 @@ impl SettingsView {
             self.draft = apply_palette(&self.draft, &custom.palette, id);
         }
         self.theme_message = None;
-        self.editing_colors = true;
         cx.notify();
     }
 
@@ -1492,18 +1630,6 @@ impl SettingsView {
     fn sync_controls_from_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_theme_select(window, cx);
         self.refresh_font_selects(window, cx);
-        let layout_row = if self.draft.note_layout.as_deref() == Some("wide") {
-            1
-        } else {
-            0
-        };
-        self.layout_select.update(cx, |s, cx| {
-            s.set_selected_index(
-                Some(gpui_kit::component::IndexPath::default().row(layout_row)),
-                window,
-                cx,
-            );
-        });
         let nw = clamp_note_width(self.draft.note_width);
         let tw = clamp_tab_width(self.draft.tab_width);
         let lh = self.draft.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
@@ -1750,6 +1876,2113 @@ fn build_font_options(
     opts
 }
 
+impl SettingsView {
+    #[inline(never)]
+    fn render_nav_rail(&self, locked: bool, is_dirty: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let active_is_theme = self.active_tab == SettingsTab::Appearance
+            && self.appearance_section == AppearanceSection::Theme;
+        let active_is_typo = self.active_tab == SettingsTab::Appearance
+            && self.appearance_section == AppearanceSection::Typography;
+        let active_is_behavior = self.active_tab == SettingsTab::Behavior;
+        let active_is_templates = self.active_tab == SettingsTab::Templates;
+
+        let nav_item = |id: &'static str,
+                        label: &'static str,
+                        icon: IconName,
+                        active: bool,
+                        target_tab: SettingsTab,
+                        target_sec: Option<AppearanceSection>,
+                        cx: &mut Context<Self>| {
+            let mut item = div()
+                .id(id)
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .rounded_lg()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .text_xs()
+                .font_weight(if active {
+                    gpui_kit::FontWeight::SEMIBOLD
+                } else {
+                    gpui_kit::FontWeight::MEDIUM
+                })
+                .when(active, |el| {
+                    el.bg(theme.background)
+                        .text_color(theme.foreground)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_xs()
+                })
+                .when(!active, |el| {
+                    el.border_1()
+                        .border_color(theme.secondary)
+                        .text_color(theme.muted_foreground)
+                        .when(!locked, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
+                        })
+                })
+                .child(Icon::new(icon).xsmall().text_color(if active {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(label));
+
+            if !locked {
+                item = item.on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = target_tab;
+                    if let Some(sec) = target_sec {
+                        this.appearance_section = sec;
+                    }
+                    cx.notify();
+                }));
+            }
+            item
+        };
+
+        let group_label = |text: &'static str| {
+            div()
+                .px_2p5()
+                .pt_2()
+                .pb_1()
+                .text_size(px(10.5))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+
+        div()
+            .w(px(188.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.secondary)
+            .border_r_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .pt_1()
+                            .pb_3()
+                            .mb_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .small()
+                                    .text_color(theme.primary),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Settings"),
+                            ),
+                    )
+                    .child(group_label("APPEARANCE"))
+                    .child(nav_item(
+                        "settings-nav-theme",
+                        "Theme & Colors",
+                        IconName::Palette,
+                        active_is_theme,
+                        SettingsTab::Appearance,
+                        Some(AppearanceSection::Theme),
+                        cx,
+                    ))
+                    .child(nav_item(
+                        "settings-nav-typography",
+                        "Typography",
+                        IconName::Type,
+                        active_is_typo,
+                        SettingsTab::Appearance,
+                        Some(AppearanceSection::Typography),
+                        cx,
+                    ))
+                    .child(group_label("WORKSPACE"))
+                    .child(nav_item(
+                        "settings-nav-behavior",
+                        "Behavior & Layout",
+                        IconName::SlidersHorizontal,
+                        active_is_behavior,
+                        SettingsTab::Behavior,
+                        None,
+                        cx,
+                    ))
+                    .child(group_label("LIBRARY"))
+                    .child(nav_item(
+                        "settings-nav-templates",
+                        "Templates",
+                        IconName::LayoutTemplate,
+                        active_is_templates,
+                        SettingsTab::Templates,
+                        None,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(7.0)).rounded_full().bg(if is_dirty {
+                                theme.primary
+                            } else {
+                                theme.success
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_dirty {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(if is_dirty {
+                                        "Unsaved changes"
+                                    } else {
+                                        "All changes saved"
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_theme_panel(
+        &self,
+        locked: bool,
+        is_dark: bool,
+        preview: &ThemePalette,
+        custom_themes: &[CustomTheme],
+        validation_err: &Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_default_preset = self
+            .draft
+            .active_theme_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("default:"));
+        let show_custom_section =
+            self.editing_colors || self.theme_message.is_some() || self.theme_modal.is_some();
+
+        let pv_bg = hsla_from_css(
+            preview.interface.background.as_deref().unwrap_or("#191816"),
+            theme.background,
+        );
+        let pv_surface = hsla_from_css(
+            preview.interface.surface.as_deref().unwrap_or("#23211e"),
+            theme.secondary,
+        );
+        let pv_border = hsla_from_css(
+            preview.interface.border.as_deref().unwrap_or("#33312e"),
+            theme.border,
+        );
+        let pv_text = hsla_from_css(
+            preview.interface.text.as_deref().unwrap_or("#e6e3dd"),
+            theme.foreground,
+        );
+        let pv_muted = hsla_from_css(
+            preview
+                .interface
+                .secondary_text
+                .as_deref()
+                .unwrap_or("#a8a29e"),
+            theme.muted_foreground,
+        );
+        let pv_accent = hsla_from_css(&preview.accent, theme.primary);
+        let pv_code_bg = hsla_from_css(
+            preview.code.background.as_deref().unwrap_or("#141311"),
+            theme.secondary,
+        );
+        let pv_code_str = hsla_from_css(
+            preview.code.string.as_deref().unwrap_or("#98c379"),
+            theme.success,
+        );
+        let pv_h1 = preview
+            .note
+            .get("colorH1")
+            .map(|c| hsla_from_css(c, pv_text))
+            .unwrap_or(pv_text);
+
+        let swatches = [
+            preview.interface.background.clone().unwrap_or_default(),
+            preview.interface.surface.clone().unwrap_or_default(),
+            preview.accent.clone(),
+            preview.code.r#type.clone().unwrap_or_default(),
+            preview.code.string.clone().unwrap_or_default(),
+        ];
+
+        let current_accent_hex = self
+            .draft
+            .color_accent
+            .as_deref()
+            .and_then(normalize_accent_color)
+            .unwrap_or_else(|| {
+                if is_dark {
+                    DEFAULT_DARK_ACCENT.to_string()
+                } else {
+                    DEFAULT_LIGHT_ACCENT.to_string()
+                }
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // 1. Live Mini-Workspace Preview Card
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(116.0))
+                            .p_2p5()
+                            .bg(pv_bg)
+                            .flex()
+                            .gap_2p5()
+                            // Mini sidebar
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .h_full()
+                                    .rounded_lg()
+                                    .bg(pv_surface)
+                                    .border_1()
+                                    .border_color(pv_border)
+                                    .p_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(pv_muted)
+                                            .child("FILES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(2.0))
+                                            .rounded_sm()
+                                            .bg(pv_accent.alpha(0.18))
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(pv_accent)
+                                            .truncate()
+                                            .child("Roadmap"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .text_size(px(10.5))
+                                            .text_color(pv_muted)
+                                            .truncate()
+                                            .child("Design Spec"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .text_size(px(10.5))
+                                            .text_color(pv_muted)
+                                            .truncate()
+                                            .child("Journal"),
+                                    ),
+                            )
+                            // Mini editor canvas
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .rounded_lg()
+                                    .bg(pv_bg)
+                                    .border_1()
+                                    .border_color(pv_border)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .text_color(pv_h1)
+                                                    .truncate()
+                                                    .child("Project Roadmap"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(pv_text)
+                                                    .truncate()
+                                                    .child("Crisp readability for notes & code."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_sm()
+                                                    .bg(pv_code_bg)
+                                                    .border_1()
+                                                    .border_color(pv_border)
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_size(px(10.0))
+                                                    .text_color(pv_code_str)
+                                                    .child("\"ready\""),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(pv_accent)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(if preview.mode == "dark" {
+                                                        pv_bg
+                                                    } else {
+                                                        gpui_kit::white()
+                                                    })
+                                                    .child("+ Note"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Preview footer metadata + swatches
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(self.active_theme_label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(if preview.mode == "dark" {
+                                                "Dark"
+                                            } else {
+                                                "Light"
+                                            }),
+                                    ),
+                            )
+                            .child(div().flex().items_center().gap_1p5().children(
+                                swatches.into_iter().map(|hex| {
+                                    div()
+                                        .size(px(14.0))
+                                        .rounded_full()
+                                        .bg(hsla_from_css(&hex, theme.primary))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                }),
+                            )),
+                    ),
+            )
+            // 2. Theme Preset & Color Mode Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    // Preset row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Theme preset"),
+                                    )
+                                    .when(is_default_preset, |row| {
+                                        row.child(
+                                            Button::new("theme-reset-preset")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset preset")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(id) =
+                                                        this.draft.active_theme_id.clone()
+                                                    {
+                                                        this.select_theme_id(&id, cx);
+                                                    }
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(Select::new(&self.theme_select).disabled(locked)),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    // Color mode row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Color mode"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Switch between light, dark, or OS appearance."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .children(
+                                        [
+                                            ("light", "Light", IconName::Sun),
+                                            ("dark", "Dark", IconName::Moon),
+                                            ("system", "Auto", IconName::Monitor),
+                                        ]
+                                        .into_iter()
+                                        .map(|(mode, label, icon)| {
+                                            let active = self.draft.theme == mode;
+                                            Button::new(SharedString::from(format!("mode-{mode}")))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(icon)
+                                                .label(label)
+                                                .disabled(locked)
+                                                .when(active, |b| {
+                                                    b.bg(theme.secondary)
+                                                        .text_color(theme.foreground)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                })
+                                                .when(!active, |b| {
+                                                    b.text_color(theme.muted_foreground)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.draft.theme = mode.to_string();
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    // Accent color row with quick-pick swatches
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Accent color"),
+                                    )
+                                    .child(
+                                        Button::new("accent-default")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Use theme default")
+                                            .disabled(locked || self.draft.color_accent.is_none())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.draft.color_accent = None;
+                                                this.accent_input
+                                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(QUICK_ACCENT_SWATCHES.iter().map(|(name, hex)| {
+                                        let selected = current_accent_hex.eq_ignore_ascii_case(hex);
+                                        let hex_owned = (*hex).to_string();
+                                        let mut dot = div()
+                                            .id(SharedString::from(format!("accent-swatch-{name}")))
+                                            .size(px(22.0))
+                                            .rounded_full()
+                                            .bg(hsla_from_css(hex, theme.primary))
+                                            .border_2()
+                                            .border_color(if selected {
+                                                theme.foreground
+                                            } else {
+                                                theme.background
+                                            });
+                                        if !locked {
+                                            dot = dot.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.draft.color_accent =
+                                                        Some(hex_owned.clone());
+                                                    this.accent_input.update(cx, |s, cx| {
+                                                        s.set_value(hex_owned.clone(), window, cx)
+                                                    });
+                                                    cx.notify();
+                                                },
+                                            ));
+                                        }
+                                        dot
+                                    }))
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .w(px(128.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .size(px(22.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(hsla_from_css(
+                                                        &current_accent_hex,
+                                                        theme.primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Input::new(&self.accent_input)
+                                                        .small()
+                                                        .disabled(locked),
+                                                ),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            // 3. Collapsible Custom Themes & JSON Bundle Card
+            .child(
+                div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("theme-custom-toggle")
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(!locked, |el| {
+                                el.cursor_pointer().hover(|s| s.bg(theme.list_hover))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_locked() {
+                                    this.editing_colors = !this.editing_colors;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Custom Themes & Sharing"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Save palette presets locally or import/export JSON bundles."),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(if show_custom_section {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                            ),
+                    )
+                    .when(show_custom_section, |card| {
+                        card.child(
+                            div()
+                                .px_4()
+                                .pb_4()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.theme_name_input).disabled(locked),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("theme-save-new")
+                                                .primary()
+                                                .small()
+                                                .label("Save new")
+                                                .disabled(locked || validation_err.is_some())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let name = this
+                                                        .theme_name_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if name.is_empty() {
+                                                        this.theme_message =
+                                                            Some("Enter a theme name.".into());
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    let pal = capture_theme(
+                                                        &this.draft,
+                                                        effective_is_dark(
+                                                            &this.draft,
+                                                            this.system_is_dark,
+                                                        ),
+                                                    );
+                                                    let matches = find_duplicate_themes(
+                                                        &pal,
+                                                        &this.custom_themes(),
+                                                    );
+                                                    if !matches.is_empty() {
+                                                        let target_id = matches
+                                                            .iter()
+                                                            .find(|(id, _)| {
+                                                                !id.starts_with("default:")
+                                                            })
+                                                            .map(|(id, _)| id.clone())
+                                                            .unwrap_or_default();
+                                                        this.theme_modal =
+                                                            Some(ThemeModalState::Duplicate {
+                                                                name,
+                                                                palette: Box::new(pal),
+                                                                matches,
+                                                                target_id,
+                                                            });
+                                                        cx.notify();
+                                                    } else {
+                                                        this.save_custom_theme(
+                                                            pal, &name, None, window, cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("theme-replace")
+                                                .outline()
+                                                .small()
+                                                .label("Replace")
+                                                .disabled(
+                                                    locked
+                                                        || custom_themes.is_empty()
+                                                        || validation_err.is_some(),
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let custom = this.custom_themes();
+                                                    let target_id = custom
+                                                        .iter()
+                                                        .find(|t| {
+                                                            Some(t.id.as_str())
+                                                                == this
+                                                                    .draft
+                                                                    .active_theme_id
+                                                                    .as_deref()
+                                                        })
+                                                        .or_else(|| custom.first())
+                                                        .map(|t| t.id.clone())
+                                                        .unwrap_or_default();
+                                                    this.theme_modal =
+                                                        Some(ThemeModalState::Replace {
+                                                            target_id,
+                                                        });
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.theme_message.clone(), |this, msg| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(msg),
+                                    )
+                                })
+                                .when_some(self.theme_modal.clone(), |this, modal| {
+                                    this.child(match modal {
+                                        ThemeModalState::Replace { target_id } => div()
+                                            .p_3()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.popover)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Replace custom theme?"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_2()
+                                                    .justify_end()
+                                                    .child(
+                                                        Button::new("tr-cancel")
+                                                            .outline()
+                                                            .small()
+                                                            .label("Cancel")
+                                                            .disabled(locked)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.theme_modal = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("tr-confirm")
+                                                            .primary()
+                                                            .small()
+                                                            .label("Replace")
+                                                            .disabled(locked)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let pal = capture_theme(
+                                                                        &this.draft,
+                                                                        effective_is_dark(
+                                                                            &this.draft,
+                                                                            this.system_is_dark,
+                                                                        ),
+                                                                    );
+                                                                    this.save_custom_theme(
+                                                                        pal,
+                                                                        "",
+                                                                        Some(&target_id),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                        ThemeModalState::Duplicate {
+                                            name,
+                                            palette,
+                                            matches,
+                                            target_id,
+                                        } => {
+                                            let names = matches
+                                                .iter()
+                                                .map(|(_, n)| format!("“{n}”"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let can_replace = !target_id.is_empty();
+                                            div()
+                                                .p_3()
+                                                .rounded_lg()
+                                                .border_1()
+                                                .border_color(theme.warning)
+                                                .bg(theme.warning.alpha(0.12))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Matching colors"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .child(format!("Same colors as {names}.")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .justify_end()
+                                                        .child(
+                                                            Button::new("td-cancel")
+                                                                .outline()
+                                                                .small()
+                                                                .label("Cancel")
+                                                                .disabled(locked)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.theme_modal = None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .when(can_replace, |row| {
+                                                            let pal = (*palette).clone();
+                                                            let tid = target_id.clone();
+                                                            let nm = name.clone();
+                                                            row.child(
+                                                                Button::new("td-replace")
+                                                                    .outline()
+                                                                    .small()
+                                                                    .label("Replace existing")
+                                                                    .disabled(locked)
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.save_custom_theme(
+                                                                                pal.clone(),
+                                                                                &nm,
+                                                                                Some(&tid),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            Button::new("td-save")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Save anyway")
+                                                                .disabled(locked)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.save_custom_theme(
+                                                                            (*palette).clone(),
+                                                                            &name,
+                                                                            None,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                        }
+                                    })
+                                })
+                                .child(div().h(px(1.0)).w_full().bg(theme.border))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Share or back up as JSON"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("theme-import")
+                                                        .outline()
+                                                        .small()
+                                                        .icon(IconName::Upload)
+                                                        .label("Import")
+                                                        .disabled(locked)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                if let Some(cb) = this
+                                                                    .callbacks
+                                                                    .on_import_theme
+                                                                    .clone()
+                                                                {
+                                                                    this.is_long_op_pending = true;
+                                                                    cx.notify();
+                                                                    match cb() {
+                                                                        Ok(Some((
+                                                                            imported,
+                                                                            fonts,
+                                                                        ))) => {
+                                                                            this.pending_font_sources
+                                                                                .clear();
+                                                                            this.pending_theme_fonts
+                                                                                .clear();
+                                                                            for f in fonts {
+                                                                                this.pending_theme_fonts
+                                                                                    .insert(
+                                                                                        f.file_name
+                                                                                            .clone(),
+                                                                                        f,
+                                                                                    );
+                                                                            }
+                                                                            let mut merged =
+                                                                                this.custom_themes();
+                                                                            for t in imported
+                                                                                .custom_themes
+                                                                                .clone()
+                                                                                .unwrap_or_default()
+                                                                            {
+                                                                                if !merged
+                                                                                    .iter()
+                                                                                    .any(|e| {
+                                                                                        e.id == t.id
+                                                                                    })
+                                                                                {
+                                                                                    merged.push(t);
+                                                                                }
+                                                                            }
+                                                                            this.draft = imported;
+                                                                            this.draft
+                                                                                .custom_themes =
+                                                                                (!merged.is_empty())
+                                                                                    .then_some(
+                                                                                        merged,
+                                                                                    );
+                                                                            this.sync_controls_from_draft(
+                                                                                window, cx,
+                                                                            );
+                                                                            this.theme_message = Some(
+                                                                                "Theme imported into draft. Click Apply to save."
+                                                                                    .into(),
+                                                                            );
+                                                                        }
+                                                                        Ok(None) => {}
+                                                                        Err(err) => {
+                                                                            this.theme_message =
+                                                                                Some(format!(
+                                                                                    "Import failed: {err}"
+                                                                                ));
+                                                                        }
+                                                                    }
+                                                                    this.is_long_op_pending = false;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("theme-export")
+                                                        .outline()
+                                                        .small()
+                                                        .icon(IconName::Download)
+                                                        .label("Export")
+                                                        .disabled(locked)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(cb) = this
+                                                                .callbacks
+                                                                .on_export_theme
+                                                                .clone()
+                                                            {
+                                                                this.is_long_op_pending = true;
+                                                                cx.notify();
+                                                                match cb(&this.baseline) {
+                                                                    Ok(()) => {
+                                                                        this.theme_message = Some(
+                                                                            "Theme exported successfully!"
+                                                                                .into(),
+                                                                        );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        this.theme_message =
+                                                                            Some(format!(
+                                                                                "Export failed: {err}"
+                                                                            ));
+                                                                    }
+                                                                }
+                                                                this.is_long_op_pending = false;
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_typography_panel(&self, locked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let fonts = self.draft.custom_fonts.clone().unwrap_or_default();
+        let fs = if self.draft.font_scale.is_finite() && self.draft.font_scale > 0.0 {
+            self.draft.font_scale.clamp(0.7, 1.8)
+        } else {
+            DEFAULT_FONT_SCALE
+        };
+        let h1_mult = self
+            .draft
+            .size_h1
+            .unwrap_or(DEFAULT_SIZE_H1)
+            .clamp(1.0, 3.0);
+        let h2_mult = self
+            .draft
+            .size_h2
+            .unwrap_or(DEFAULT_SIZE_H2)
+            .clamp(1.0, 2.5);
+        let sample_body_font = self
+            .draft
+            .font_body
+            .clone()
+            .filter(|s| !s.is_empty())
+            .map(SharedString::from)
+            .unwrap_or_else(|| theme.font_family.clone());
+        let sample_mono_font = self
+            .draft
+            .font_mono
+            .clone()
+            .filter(|s| !s.is_empty())
+            .map(SharedString::from)
+            .unwrap_or_else(|| theme.mono_font_family.clone());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // 1. Live Typography Sample Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("LIVE PREVIEW"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(format!(
+                                        "{:.0}% · LH {:.2}",
+                                        fs * 100.0,
+                                        self.draft.line_height.unwrap_or(DEFAULT_LINE_HEIGHT)
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .font_family(sample_body_font)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px((13.5 * fs * h1_mult).clamp(16.0, 32.0)))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .truncate()
+                                    .child("Heading 1 — Field Notes"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px((13.5 * fs * h2_mult).clamp(14.0, 26.0)))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child("Section Heading"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px((13.5 * fs).clamp(11.0, 22.0)))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Clear spacing and rhythm make long notes effortless to scan."),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .font_family(sample_mono_font)
+                                    .text_size(px((12.0 * fs).clamp(10.0, 19.0)))
+                                    .child("fn render_note(scale: f32) -> &str"),
+                            ),
+                    ),
+            )
+            // 2. Font Families Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Font Families"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Body font"),
+                                    )
+                                    .child(Select::new(&self.body_font_select).disabled(locked)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Code font"),
+                                    )
+                                    .child(Select::new(&self.mono_font_select).disabled(locked)),
+                            ),
+                    ),
+            )
+            // 3. Scale & Headings Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Sizing & Heading Scale"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Font scale"),
+                                    )
+                                    .child(NumberInput::new(&self.font_scale_input).disabled(locked)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Line height"),
+                                    )
+                                    .child(NumberInput::new(&self.line_height_input).disabled(locked)),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("H1 (em)"),
+                                    )
+                                    .child(Input::new(&self.h1_input).small().disabled(locked)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("H2 (em)"),
+                                    )
+                                    .child(Input::new(&self.h2_input).small().disabled(locked)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("H3 (em)"),
+                                    )
+                                    .child(Input::new(&self.h3_input).small().disabled(locked)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("H4 (em)"),
+                                    )
+                                    .child(Input::new(&self.h4_input).small().disabled(locked)),
+                            ),
+                    ),
+            )
+            // 4. Custom Fonts Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Custom Fonts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(SharedString::from(format!("{}", fonts.len()))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("font-add-toggle")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(if self.importing_font { "Cancel" } else { "Add font" })
+                                    .disabled(locked)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.importing_font = !this.importing_font;
+                                        this.import_font_error = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.importing_font, |col| {
+                        let file_label = self
+                            .import_font_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Select .ttf, .otf, .woff, .woff2".into());
+                        col.child(
+                            div()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when_some(self.import_font_error.clone(), |box_, e| {
+                                    box_.child(div().text_xs().text_color(theme.danger).child(e))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(file_label),
+                                        )
+                                        .child(
+                                            Button::new("font-browse")
+                                                .outline()
+                                                .small()
+                                                .label("Browse")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(pick) = &this.callbacks.on_pick_font
+                                                        && let Some(path) = pick()
+                                                    {
+                                                        let stem = path
+                                                            .file_stem()
+                                                            .map(|s| {
+                                                                s.to_string_lossy()
+                                                                    .replace(['_', '-'], " ")
+                                                            })
+                                                            .unwrap_or_else(|| "CustomFont".into());
+                                                        let first = stem
+                                                            .split_whitespace()
+                                                            .next()
+                                                            .unwrap_or("CustomFont")
+                                                            .to_string();
+                                                        this.import_font_path = Some(path);
+                                                        this.font_family_input.update(cx, |s, cx| {
+                                                            s.set_value(first, window, cx)
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                .child(Input::new(&self.font_family_input).small().disabled(locked))
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    [
+                                        ("300", "300 Light"),
+                                        ("400", "400 Regular"),
+                                        ("700", "700 Bold"),
+                                        ("900", "900 Black"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(w, label)| {
+                                        let active = self.import_font_weight == w;
+                                        Button::new(SharedString::from(format!("font-w-{w}")))
+                                            .outline()
+                                            .xsmall()
+                                            .label(label)
+                                            .disabled(locked)
+                                            .when(active, |b| b.bg(theme.secondary))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.import_font_weight = w.into();
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(div().flex().gap_1().children(
+                                            ["normal", "italic"].into_iter().map(|st| {
+                                                let active = self.import_font_style == st;
+                                                Button::new(SharedString::from(format!(
+                                                    "font-st-{st}"
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .label(st)
+                                                .disabled(locked)
+                                                .when(active, |b| b.bg(theme.secondary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.import_font_style = st.into();
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        ))
+                                        .child(
+                                            Button::new("font-import-confirm")
+                                                .primary()
+                                                .small()
+                                                .label("Import font")
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let Some(src) = this.import_font_path.clone()
+                                                    else {
+                                                        this.import_font_error =
+                                                            Some("Please select a font file".into());
+                                                        cx.notify();
+                                                        return;
+                                                    };
+                                                    let fam = this
+                                                        .font_family_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if fam.is_empty() {
+                                                        this.import_font_error = Some(
+                                                            "Family name cannot be empty".into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    let ext = src
+                                                        .extension()
+                                                        .and_then(|e| e.to_str())
+                                                        .unwrap_or("ttf")
+                                                        .to_ascii_lowercase();
+                                                    let pending_name = format!(
+                                                        "pending-{}.{}",
+                                                        uuid::Uuid::new_v4(),
+                                                        ext
+                                                    );
+                                                    this.pending_font_sources
+                                                        .insert(pending_name.clone(), src);
+                                                    let list = this
+                                                        .draft
+                                                        .custom_fonts
+                                                        .get_or_insert_with(Vec::new);
+                                                    list.push(CustomFont {
+                                                        family: fam,
+                                                        file_name: pending_name,
+                                                        weight: this.import_font_weight.clone(),
+                                                        style: this.import_font_style.clone(),
+                                                    });
+                                                    this.importing_font = false;
+                                                    this.import_font_path = None;
+                                                    this.import_font_error = None;
+                                                    this.font_family_input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("fonts-list")
+                            .max_h(px(148.0))
+                            .overflow_y_scroll()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .when(fonts.is_empty(), |box_| {
+                                box_.child(
+                                    div()
+                                        .p_3()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No custom fonts imported."),
+                                )
+                            })
+                            .children(fonts.into_iter().map(|font| {
+                                let fname = font.file_name.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .child(font.family),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!(
+                                                        "{} / {}",
+                                                        font.weight, font.style
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("font-del-{fname}")))
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(IconName::Trash))
+                                            .disabled(locked)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.pending_font_sources.remove(&fname);
+                                                if let Some(list) = &mut this.draft.custom_fonts {
+                                                    list.retain(|item| item.file_name != fname);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_behavior_panel(&self, locked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let centered = self.draft.note_layout.as_deref() != Some("wide");
+        let hover_reveal = self.draft.sidebar_hover_reveal.unwrap_or(true);
+        let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
+        let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // 1. Editor Layout Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Editor Layout"),
+                    )
+                    // Segmented Layout Mode row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("Reading width"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Center prose in a readable column or span full width."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        Button::new("layout-centered")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Columns2)
+                                            .label("Centered")
+                                            .disabled(locked)
+                                            .when(centered, |b| {
+                                                b.bg(theme.secondary)
+                                                    .text_color(theme.foreground)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                            })
+                                            .when(!centered, |b| {
+                                                b.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.draft.note_layout = Some("centered".into());
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("layout-wide")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Maximize2)
+                                            .label("Full width")
+                                            .disabled(locked)
+                                            .when(!centered, |b| {
+                                                b.bg(theme.secondary)
+                                                    .text_color(theme.foreground)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                            })
+                                            .when(centered, |b| {
+                                                b.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.draft.note_layout = Some("wide".into());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(centered, |col| {
+                        col.child(div().h(px(1.0)).w_full().bg(theme.border)).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .child("Centered column width"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("480 – 1200 px"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(92.0))
+                                                .h(px(28.0))
+                                                .px_2()
+                                                .rounded_md()
+                                                .bg(theme.background)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(div().flex_1().min_w_0().child(
+                                                    Input::new(&self.note_width_input)
+                                                        .xsmall()
+                                                        .appearance(false)
+                                                        .bordered(false)
+                                                        .disabled(locked),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("px"),
+                                                ),
+                                        ),
+                                )
+                                .child(Slider::new(&self.note_width_slider).disabled(locked)),
+                        )
+                    })
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .child("Open tab width"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("100 – 280 px"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(92.0))
+                                            .h(px(28.0))
+                                            .px_2()
+                                            .rounded_md()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(div().flex_1().min_w_0().child(
+                                                Input::new(&self.tab_width_input)
+                                                    .xsmall()
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .disabled(locked),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("px"),
+                                            ),
+                                    ),
+                            )
+                            .child(Slider::new(&self.tab_width_slider).disabled(locked)),
+                    ),
+            )
+            // 2. Navigation & Sidebars Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Navigation & Sidebars"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("Dynamic hover-reveal sidebars"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Move to the left or right edge to peek collapsed sidebars."),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("sidebar-hover-reveal")
+                                    .checked(hover_reveal)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        if !this.is_locked() {
+                                            this.draft.sidebar_hover_reveal = Some(*checked);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            // 3. Editor Highlights Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Editor Highlights"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("Highlight code occurrences"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Highlight matching whole words under the cursor in code files."),
+                                    ),
+                            )
+                            .child(Switch::new("hl-code").checked(hl_code).on_change(
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    if !this.is_locked() {
+                                        this.draft.highlight_code_occurrences = Some(*checked);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(theme.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("Highlight Markdown occurrences"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Highlight matching whole words under the cursor in Markdown notes."),
+                                    ),
+                            )
+                            .child(Switch::new("hl-md").checked(hl_md).on_change(
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    if !this.is_locked() {
+                                        this.draft.highlight_markdown_occurrences = Some(*checked);
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -1761,9 +3994,44 @@ impl Render for SettingsView {
         let validation_err = self.validation_error();
         let is_dirty = self.is_dirty();
 
+        let (page_title, page_subtitle) = match (self.active_tab, self.appearance_section) {
+            (SettingsTab::Appearance, AppearanceSection::Theme) => (
+                "Theme & Colors",
+                "Pick a workspace palette, color mode, and accent color.",
+            ),
+            (SettingsTab::Appearance, AppearanceSection::Typography) => (
+                "Typography",
+                "Tune fonts, reading scale, line rhythm, and heading sizes.",
+            ),
+            (SettingsTab::Behavior, _) => (
+                "Behavior & Layout",
+                "Configure reading width, tab sizing, sidebars, and editor highlights.",
+            ),
+            (SettingsTab::Templates, _) => (
+                "Templates",
+                "Manage reusable Markdown snippets triggered with slash commands.",
+            ),
+        };
+
+        let nav_rail = self.render_nav_rail(locked, is_dirty, cx);
+        let active_body: AnyElement = match self.active_tab {
+            SettingsTab::Appearance => match self.appearance_section {
+                AppearanceSection::Theme => self.render_theme_panel(
+                    locked,
+                    is_dark,
+                    &preview,
+                    &custom_themes,
+                    &validation_err,
+                    cx,
+                ),
+                AppearanceSection::Typography => self.render_typography_panel(locked, cx),
+            },
+            SettingsTab::Behavior => self.render_behavior_panel(locked, cx),
+            SettingsTab::Templates => self.templates_view.clone().into_any_element(),
+        };
+
         div()
             .flex()
-            .flex_col()
             .w_full()
             .h_full()
             .bg(theme.background)
@@ -1783,1145 +4051,186 @@ impl Render for SettingsView {
                     }
                 }
             }))
-            // Clean Header: Title + subtitle | visible × close button
+            // Left Category Navigation Rail
+            .child(nav_rail)
+            // Right Content Column (Header + Scrollable Body + Sticky Footer)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .px_6()
-                    .pt_5()
-                    .pb_4()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .flex_col()
+                    .overflow_hidden()
+                    // Content Header
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(theme.border)
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Settings"),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(page_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(page_subtitle),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Customize appearance, workspace behavior, and templates."),
-                            ),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Button::new("settings-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::X)
-                                .tooltip("Close settings")
-                                .disabled(locked)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if !this.is_locked()
-                                        && let Some(cb) = this.callbacks.on_close.clone()
-                                    {
-                                        window.defer(cx, move |window, cx| cb(window, cx));
-                                    }
-                                })),
-                        ),
-                    ),
-            )
-            // Segmented 3-tab bar (Appearance, Behavior, Templates — NO Shortcuts tab)
-            .child(
-                div()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .gap_1()
-                            .p_1()
-                            .rounded_lg()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border)
-                            .children(SettingsTab::ALL.iter().copied().map(|tab| {
-                                let active = self.active_tab == tab;
-                                Button::new(SharedString::from(format!(
-                                    "settings-tab-{}",
-                                    tab.label()
-                                )))
-                                .ghost()
-                                .small()
-                                .flex_1()
-                                .min_w_0()
-                                .label(tab.label())
-                                .disabled(locked)
-                                .when(active, |b| {
-                                    b.bg(theme.background)
-                                        .text_color(theme.foreground)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .shadow_xs()
-                                })
-                                .when(!active, |b| b.text_color(theme.muted_foreground))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.active_tab = tab;
-                                    cx.notify();
-                                }))
-                            })),
-                    ),
-            )
-            // Scrollable Body
-            .child(
-                div()
-                    .id("settings-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(match self.active_tab {
-                        SettingsTab::Templates => self.templates_view.clone().into_any_element(),
-                        SettingsTab::Appearance => {
-                            let is_default_preset = self
-                                .draft
-                                .active_theme_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("default:"));
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_5()
-                                // Sub-section pills
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_1()
-                                        .pb_3()
-                                        .border_b_1()
-                                        .border_color(theme.border)
-                                        .children([AppearanceSection::Theme, AppearanceSection::Typography].into_iter().map(|sec| {
-                                            let active = self.appearance_section == sec;
-                                            Button::new(SharedString::from(format!("app-sec-{}", sec.label())))
-                                                .ghost()
-                                                .small()
-                                                .label(sec.label())
-                                                .disabled(locked)
-                                                .when(active, |b| b.bg(theme.accent).text_color(theme.accent_foreground))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.appearance_section = sec;
-                                                    cx.notify();
-                                                }))
-                                        })),
-                                )
-                                .child(match self.appearance_section {
-                                    AppearanceSection::Theme => {
-                                        let swatches = [
-                                            preview.interface.background.clone().unwrap_or_default(),
-                                            preview.interface.surface.clone().unwrap_or_default(),
-                                            preview.accent.clone(),
-                                            preview.code.r#type.clone().unwrap_or_default(),
-                                            preview.code.string.clone().unwrap_or_default(),
-                                        ];
-                                        let default_ui = default_interface_colors(is_dark);
-                                        let default_code = default_code_colors(is_dark);
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_4()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Theme"))
-                                                    .child(Select::new(&self.theme_select).disabled(locked)),
-                                            )
-                                            // Preview card
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .p_3()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(hsla_from_css(
-                                                        preview.interface.border.as_deref().unwrap_or("#33312e"),
-                                                        theme.border,
-                                                    ))
-                                                    .bg(hsla_from_css(
-                                                        preview.interface.background.as_deref().unwrap_or("#191816"),
-                                                        theme.background,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_1()
-                                                            .child(
-                                                                div()
-                                                                    .text_sm()
-                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                    .text_color(hsla_from_css(
-                                                                        preview.interface.text.as_deref().unwrap_or("#e6e3dd"),
-                                                                        theme.foreground,
-                                                                    ))
-                                                                    .child(self.active_theme_label()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(theme.muted_foreground)
-                                                                    .child(if preview.mode == "dark" { "Dark" } else { "Light" }),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div().flex().gap_1().children(swatches.into_iter().map(|hex| {
-                                                            div()
-                                                                .size(px(18.0))
-                                                                .rounded_full()
-                                                                .bg(hsla_from_css(&hex, theme.primary))
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                        })),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_2()
-                                                    .child(
-                                                        Button::new("theme-edit-colors")
-                                                            .outline()
-                                                            .small()
-                                                            .label(if self.editing_colors { "Hide colors" } else { "Edit colors" })
-                                                            .disabled(locked)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.editing_colors = !this.editing_colors;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .when(is_default_preset, |row| {
-                                                        row.child(
-                                                            Button::new("theme-reset-preset")
-                                                                .outline()
-                                                                .small()
-                                                                .label("Reset preset")
-                                                                .disabled(locked)
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    if let Some(id) = this.draft.active_theme_id.clone() {
-                                                                        this.select_theme_id(&id, cx);
-                                                                    }
-                                                                })),
-                                                        )
-                                                    }),
-                                            )
-                                            .when(self.editing_colors, |this| {
-                                                this.child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_3()
-                                                        .p_3()
-                                                        .rounded_md()
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .bg(theme.secondary)
-                                                        // Theme mode
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .gap_2()
-                                                                .children([
-                                                                    ("light", "Light", IconName::Sun),
-                                                                    ("dark", "Dark", IconName::Moon),
-                                                                    ("system", "System", IconName::Monitor),
-                                                                ].into_iter().map(|(mode, label, icon)| {
-                                                                    let active = self.draft.theme == mode;
-                                                                    Button::new(SharedString::from(format!("mode-{mode}")))
-                                                                        .outline()
-                                                                        .small()
-                                                                        .flex_1()
-                                                                        .icon(icon)
-                                                                        .label(label)
-                                                                        .disabled(locked)
-                                                                        .when(active, |b| b.bg(theme.background))
-                                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                                            this.draft.theme = mode.to_string();
-                                                                            cx.notify();
-                                                                        }))
-                                                                })),
-                                                        )
-                                                        // Accent color
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap_1()
-                                                                .child(div().text_xs().text_color(theme.muted_foreground).child("Accent color hex"))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .gap_2()
-                                                                        .items_center()
-                                                                        .child(
-                                                                            div()
-                                                                                .size(px(28.0))
-                                                                                .rounded_sm()
-                                                                                .border_1()
-                                                                                .border_color(theme.border)
-                                                                                .bg(hsla_from_css(
-                                                                                    self.draft
-                                                                                        .color_accent
-                                                                                        .as_deref()
-                                                                                        .and_then(normalize_accent_color)
-                                                                                        .as_deref()
-                                                                                        .unwrap_or(if is_dark { DEFAULT_DARK_ACCENT } else { DEFAULT_LIGHT_ACCENT }),
-                                                                                    theme.primary,
-                                                                                )),
-                                                                        )
-                                                                        .child(div().flex_1().child(Input::new(&self.accent_input).disabled(locked)))
-                                                                        .child(
-                                                                            Button::new("accent-default")
-                                                                                .outline()
-                                                                                .small()
-                                                                                .label("Use default")
-                                                                                .disabled(locked || self.draft.color_accent.is_none())
-                                                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                                                    this.draft.color_accent = None;
-                                                                                    this.accent_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                                                    cx.notify();
-                                                                                })),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(theme.muted_foreground)
-                                                                .child(format!(
-                                                                    "Palette: {} · Surface {} · Code bg {}",
-                                                                    default_ui.background.as_deref().unwrap_or(""),
-                                                                    default_ui.surface.as_deref().unwrap_or(""),
-                                                                    default_code.background.as_deref().unwrap_or(""),
-                                                                )),
-                                                        ),
-                                                )
-                                            })
-                                            // Save / Replace custom theme card
-                                            .child(
-                                                div()
-                                                    .p_4()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.secondary)
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_3()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_1()
-                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Custom Themes & Sharing"))
-                                                            .child(div().text_xs().text_color(theme.muted_foreground).child("Save your customized palette locally or share it as JSON.")),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(div().flex_1().min_w_0().child(Input::new(&self.theme_name_input).disabled(locked)))
-                                                            .child(
-                                                                Button::new("theme-save-new")
-                                                                    .primary()
-                                                                    .small()
-                                                                    .label("Save new")
-                                                                    .disabled(locked || validation_err.is_some())
-                                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                                        let name = this.theme_name_input.read(cx).value().trim().to_string();
-                                                                        if name.is_empty() {
-                                                                            this.theme_message = Some("Enter a theme name.".into());
-                                                                            cx.notify();
-                                                                            return;
-                                                                        }
-                                                                        let pal = capture_theme(&this.draft, effective_is_dark(&this.draft, this.system_is_dark));
-                                                                        let matches = find_duplicate_themes(&pal, &this.custom_themes());
-                                                                        if !matches.is_empty() {
-                                                                            let target_id = matches
-                                                                                .iter()
-                                                                                .find(|(id, _)| !id.starts_with("default:"))
-                                                                                .map(|(id, _)| id.clone())
-                                                                                .unwrap_or_default();
-                                                                            this.theme_modal = Some(ThemeModalState::Duplicate {
-                                                                                name,
-                                                                                palette: Box::new(pal),
-                                                                                matches,
-                                                                                target_id,
-                                                                            });
-                                                                            cx.notify();
-                                                                        } else {
-                                                                            this.save_custom_theme(pal, &name, None, window, cx);
-                                                                        }
-                                                                    })),
-                                                            )
-                                                            .child(
-                                                                Button::new("theme-replace")
-                                                                    .outline()
-                                                                    .small()
-                                                                    .label("Replace")
-                                                                    .disabled(locked || custom_themes.is_empty() || validation_err.is_some())
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        let custom = this.custom_themes();
-                                                                        let target_id = custom
-                                                                            .iter()
-                                                                            .find(|t| Some(t.id.as_str()) == this.draft.active_theme_id.as_deref())
-                                                                            .or_else(|| custom.first())
-                                                                            .map(|t| t.id.clone())
-                                                                            .unwrap_or_default();
-                                                                        this.theme_modal = Some(ThemeModalState::Replace { target_id });
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                    .when_some(self.theme_message.clone(), |this, msg| {
-                                                        this.child(div().text_xs().text_color(theme.muted_foreground).child(msg))
-                                                    }),
-                                            )
-                                            .when_some(self.theme_modal.clone(), |this, modal| {
-                                                this.child(match modal {
-                                                    ThemeModalState::Replace { target_id } => div()
-                                                        .p_3()
-                                                        .rounded_md()
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .bg(theme.popover)
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_2()
-                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Replace custom theme?"))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .gap_2()
-                                                                .justify_end()
-                                                                .child(Button::new("tr-cancel").outline().small().label("Cancel").disabled(locked).on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.theme_modal = None;
-                                                                    cx.notify();
-                                                                })))
-                                                                .child(Button::new("tr-confirm").primary().small().label("Replace").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
-                                                                    let pal = capture_theme(&this.draft, effective_is_dark(&this.draft, this.system_is_dark));
-                                                                    this.save_custom_theme(pal, "", Some(&target_id), window, cx);
-                                                                }))),
-                                                        ),
-                                                    ThemeModalState::Duplicate { name, palette, matches, target_id } => {
-                                                        let names = matches.iter().map(|(_, n)| format!("“{n}”")).collect::<Vec<_>>().join(", ");
-                                                        let can_replace = !target_id.is_empty();
-                                                        div()
-                                                            .p_3()
-                                                            .rounded_md()
-                                                            .border_1()
-                                                            .border_color(theme.warning)
-                                                            .bg(theme.warning.alpha(0.12))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_2()
-                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Matching colors"))
-                                                            .child(div().text_xs().child(format!("Same colors as {names}.")))
-                                                            .child(
-                                                                div()
-                                                                    .flex()
-                                                                    .flex_wrap()
-                                                                    .gap_2()
-                                                                    .justify_end()
-                                                                    .child(Button::new("td-cancel").outline().small().label("Cancel").disabled(locked).on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.theme_modal = None;
-                                                                        cx.notify();
-                                                                    })))
-                                                                    .when(can_replace, |row| {
-                                                                        let pal = (*palette).clone();
-                                                                        let tid = target_id.clone();
-                                                                        let nm = name.clone();
-                                                                        row.child(Button::new("td-replace").outline().small().label("Replace existing").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
-                                                                            this.save_custom_theme(pal.clone(), &nm, Some(&tid), window, cx);
-                                                                        })))
-                                                                    })
-                                                                    .child(Button::new("td-save").primary().small().label("Save anyway").disabled(locked).on_click(cx.listener(move |this, _, window, cx| {
-                                                                        this.save_custom_theme((*palette).clone(), &name, None, window, cx);
-                                                                    }))),
-                                                            )
-                                                    }
-                                                })
-                                            })
-                                            // Import / Export card
-                                            .child(
-                                                div()
-                                                    .p_3()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.secondary)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child("Theme JSON bundle"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                Button::new("theme-import")
-                                                                    .outline()
-                                                                    .small()
-                                                                    .label("Import JSON")
-                                                                    .disabled(locked)
-                                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                                        if let Some(cb) = this.callbacks.on_import_theme.clone() {
-                                                                            this.is_long_op_pending = true;
-                                                                            cx.notify();
-                                                                            match cb() {
-                                                                                Ok(Some((imported, fonts))) => {
-                                                                                    this.pending_font_sources.clear();
-                                                                                    this.pending_theme_fonts.clear();
-                                                                                    for f in fonts {
-                                                                                        this.pending_theme_fonts.insert(f.file_name.clone(), f);
-                                                                                    }
-                                                                                    let mut merged = this.custom_themes();
-                                                                                    for t in imported.custom_themes.clone().unwrap_or_default() {
-                                                                                        if !merged.iter().any(|e| e.id == t.id) {
-                                                                                            merged.push(t);
-                                                                                        }
-                                                                                    }
-                                                                                    this.draft = imported;
-                                                                                    this.draft.custom_themes = (!merged.is_empty()).then_some(merged);
-                                                                                    this.sync_controls_from_draft(window, cx);
-                                                                                    this.theme_message = Some("Theme imported into draft. Click Apply to save.".into());
-                                                                                }
-                                                                                Ok(None) => {}
-                                                                                Err(err) => this.theme_message = Some(format!("Import failed: {err}")),
-                                                                            }
-                                                                            this.is_long_op_pending = false;
-                                                                            cx.notify();
-                                                                        }
-                                                                    })),
-                                                            )
-                                                            .child(
-                                                                Button::new("theme-export")
-                                                                    .outline()
-                                                                    .small()
-                                                                    .label("Export JSON")
-                                                                    .disabled(locked)
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        if let Some(cb) = this.callbacks.on_export_theme.clone() {
-                                                                            this.is_long_op_pending = true;
-                                                                            cx.notify();
-                                                                            match cb(&this.baseline) {
-                                                                                Ok(()) => this.theme_message = Some("Theme exported successfully!".into()),
-                                                                                Err(err) => this.theme_message = Some(format!("Export failed: {err}")),
-                                                                            }
-                                                                            this.is_long_op_pending = false;
-                                                                            cx.notify();
-                                                                        }
-                                                                    })),
-                                                            ),
-                                                    ),
-                                            )
-                                            .into_any_element()
-                                    }
-                                    AppearanceSection::Typography => {
-                                        let fonts = self.draft.custom_fonts.clone().unwrap_or_default();
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_4()
-                                            // Fonts card (2-column)
-                                            .child(
-                                                div()
-                                                    .p_4()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.secondary)
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_3()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .child("Fonts"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .gap_3()
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap_1()
-                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Body font"))
-                                                                    .child(Select::new(&self.body_font_select).disabled(locked)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap_1()
-                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Code font"))
-                                                                    .child(Select::new(&self.mono_font_select).disabled(locked)),
-                                                            ),
-                                                    ),
-                                            )
-                                            // Sizing & Spacing card
-                                            .child(
-                                                div()
-                                                    .p_4()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.secondary)
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_3()
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                            .child("Sizing & Spacing"),
-                                                    )
-                                                    .child(
-                                                        div().flex().gap_3()
-                                                            .child(
-                                                                div().flex_1().flex().flex_col().gap_1()
-                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Line height"))
-                                                                    .child(NumberInput::new(&self.line_height_input).disabled(locked)),
-                                                            )
-                                                            .child(
-                                                                div().flex_1().flex().flex_col().gap_1()
-                                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Font scale"))
-                                                                    .child(NumberInput::new(&self.font_scale_input).disabled(locked)),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div().flex().gap_2()
-                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H1 (em)")).child(Input::new(&self.h1_input).disabled(locked)))
-                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H2 (em)")).child(Input::new(&self.h2_input).disabled(locked)))
-                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H3 (em)")).child(Input::new(&self.h3_input).disabled(locked)))
-                                                            .child(div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted_foreground).child("H4 (em)")).child(Input::new(&self.h4_input).disabled(locked))),
-                                                    ),
-                                            )
-                                            // Custom fonts management
-                                            .child(
-                                                div().flex().flex_col().gap_2()
-                                                    .child(
-                                                        div().flex().items_center().justify_between()
-                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Custom fonts"))
-                                                            .child(
-                                                                Button::new("font-add-toggle")
-                                                                    .outline()
-                                                                    .small()
-                                                                    .icon(IconName::Plus)
-                                                                    .label(if self.importing_font { "Cancel" } else { "Add font" })
-                                                                    .disabled(locked)
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.importing_font = !this.importing_font;
-                                                                        this.import_font_error = None;
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
-                                                    .when(self.importing_font, |col| {
-                                                        let file_label = self
-                                                            .import_font_path
-                                                            .as_ref()
-                                                            .and_then(|p| p.file_name())
-                                                            .map(|n| n.to_string_lossy().into_owned())
-                                                            .unwrap_or_else(|| "Select .ttf, .otf, .woff, .woff2".into());
-                                                        col.child(
-                                                            div().p_3().rounded_md().border_1().border_color(theme.border).bg(theme.secondary).flex().flex_col().gap_2()
-                                                                .when_some(self.import_font_error.clone(), |box_, e| {
-                                                                    box_.child(div().text_xs().text_color(theme.danger).child(e))
-                                                                })
-                                                                .child(
-                                                                    div().flex().items_center().justify_between().gap_2()
-                                                                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(file_label))
-                                                                        .child(Button::new("font-browse").outline().small().label("Browse").disabled(locked).on_click(cx.listener(|this, _, window, cx| {
-                                                                            if let Some(pick) = &this.callbacks.on_pick_font
-                                                                                && let Some(path) = pick()
-                                                                            {
-                                                                                let stem = path.file_stem().map(|s| s.to_string_lossy().replace(['_', '-'], " ")).unwrap_or_else(|| "CustomFont".into());
-                                                                                let first = stem.split_whitespace().next().unwrap_or("CustomFont").to_string();
-                                                                                this.import_font_path = Some(path);
-                                                                                this.font_family_input.update(cx, |s, cx| s.set_value(first, window, cx));
-                                                                                cx.notify();
-                                                                            }
-                                                                        }))),
-                                                                )
-                                                                .child(Input::new(&self.font_family_input).disabled(locked))
-                                                                .child(
-                                                                    div().flex().flex_wrap().gap_1()
-                                                                        .children([("300", "300 Light"), ("400", "400 Regular"), ("700", "700 Bold"), ("900", "900 Black")].into_iter().map(|(w, label)| {
-                                                                            let active = self.import_font_weight == w;
-                                                                            Button::new(SharedString::from(format!("font-w-{w}")))
-                                                                                .outline()
-                                                                                .xsmall()
-                                                                                .label(label)
-                                                                                .disabled(locked)
-                                                                                .when(active, |b| b.bg(theme.background))
-                                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                    this.import_font_weight = w.into();
-                                                                                    cx.notify();
-                                                                                }))
-                                                                        })),
-                                                                )
-                                                                .child(
-                                                                    div().flex().gap_1()
-                                                                        .children(["normal", "italic"].into_iter().map(|st| {
-                                                                            let active = self.import_font_style == st;
-                                                                            Button::new(SharedString::from(format!("font-st-{st}")))
-                                                                                .outline()
-                                                                                .xsmall()
-                                                                                .label(st)
-                                                                                .disabled(locked)
-                                                                                .when(active, |b| b.bg(theme.background))
-                                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                    this.import_font_style = st.into();
-                                                                                    cx.notify();
-                                                                                }))
-                                                                        })),
-                                                                )
-                                                                .child(Button::new("font-import-confirm").primary().small().label("Import font").disabled(locked).on_click(cx.listener(|this, _, window, cx| {
-                                                                    let Some(src) = this.import_font_path.clone() else {
-                                                                        this.import_font_error = Some("Please select a font file".into());
-                                                                        cx.notify();
-                                                                        return;
-                                                                    };
-                                                                    let fam = this.font_family_input.read(cx).value().trim().to_string();
-                                                                    if fam.is_empty() {
-                                                                        this.import_font_error = Some("Family name cannot be empty".into());
-                                                                        cx.notify();
-                                                                        return;
-                                                                    }
-                                                                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("ttf").to_ascii_lowercase();
-                                                                    let pending_name = format!("pending-{}.{}", uuid::Uuid::new_v4(), ext);
-                                                                    this.pending_font_sources.insert(pending_name.clone(), src);
-                                                                    let list = this.draft.custom_fonts.get_or_insert_with(Vec::new);
-                                                                    list.push(CustomFont {
-                                                                        family: fam,
-                                                                        file_name: pending_name,
-                                                                        weight: this.import_font_weight.clone(),
-                                                                        style: this.import_font_style.clone(),
-                                                                    });
-                                                                    this.importing_font = false;
-                                                                    this.import_font_path = None;
-                                                                    this.import_font_error = None;
-                                                                    this.font_family_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                                    cx.notify();
-                                                                }))),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div().id("fonts-list").max_h(px(160.0)).overflow_y_scroll().rounded_md().border_1().border_color(theme.border).bg(theme.secondary)
-                                                            .when(fonts.is_empty(), |box_| {
-                                                                box_.child(div().p_3().text_xs().text_color(theme.muted_foreground).child("No custom fonts imported."))
-                                                            })
-                                                            .children(fonts.into_iter().map(|font| {
-                                                                let fname = font.file_name.clone();
-                                                                div().flex().items_center().justify_between().px_3().py_2().border_b_1().border_color(theme.border)
-                                                                    .child(
-                                                                        div().flex().flex_col()
-                                                                            .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child(font.family))
-                                                                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} / {}", font.weight, font.style))),
-                                                                    )
-                                                                    .child(
-                                                                        Button::new(SharedString::from(format!("font-del-{fname}")))
-                                                                            .ghost()
-                                                                            .small()
-                                                                            .icon(Icon::new(IconName::Trash))
-                                                                            .disabled(locked)
-                                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                                this.pending_font_sources.remove(&fname);
-                                                                                if let Some(list) = &mut this.draft.custom_fonts {
-                                                                                    list.retain(|item| item.file_name != fname);
-                                                                                }
-                                                                                cx.notify();
-                                                                            })),
-                                                                    )
-                                                            })),
-                                                    ),
-                                            )
-                                            .into_any_element()
-                                    }
-                                })
-                                .into_any_element()
-                        }
-                        SettingsTab::Behavior => {
-                            let centered = self.draft.note_layout.as_deref() != Some("wide");
-                            let hover_reveal = self.draft.sidebar_hover_reveal.unwrap_or(true);
-                            let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
-                            let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                // Editor Layout card
-                                .child(
-                                    div()
-                                        .p_4()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.secondary)
-                                        .flex()
-                                        .flex_col()
-                                        .gap_4()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .child("Editor Layout"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child("Control reading width and tab bar sizing."),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(div().text_xs().text_color(theme.muted_foreground).child("Layout mode"))
-                                                .child(Select::new(&self.layout_select).disabled(locked)),
-                                        )
-                                        .when(centered, |col| {
-                                            col.child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .child(div().text_xs().text_color(theme.foreground).child("Column width"))
-                                                            .child(
-                                                                div()
-                                                                    .w(px(88.0))
-                                                                    .h(px(26.0))
-                                                                    .px_2()
-                                                                    .rounded_sm()
-                                                                    .bg(theme.background)
-                                                                    .border_1()
-                                                                    .border_color(theme.border)
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .child(
-                                                                        div().flex_1().min_w_0().child(
-                                                                            Input::new(&self.note_width_input)
-                                                                                .xsmall()
-                                                                                .appearance(false)
-                                                                                .bordered(false)
-                                                                                .disabled(locked),
-                                                                        ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_shrink_0()
-                                                                            .text_xs()
-                                                                            .text_color(theme.muted_foreground)
-                                                                            .child("px"),
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .child(Slider::new(&self.note_width_slider).disabled(locked)),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .child(div().text_xs().text_color(theme.foreground).child("Tab width"))
-                                                        .child(
-                                                            div()
-                                                                .w(px(88.0))
-                                                                .h(px(26.0))
-                                                                .px_2()
-                                                                .rounded_sm()
-                                                                .bg(theme.background)
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .child(
-                                                                    div().flex_1().min_w_0().child(
-                                                                        Input::new(&self.tab_width_input)
-                                                                            .xsmall()
-                                                                            .appearance(false)
-                                                                            .bordered(false)
-                                                                            .disabled(locked),
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_shrink_0()
-                                                                        .text_xs()
-                                                                        .text_color(theme.muted_foreground)
-                                                                        .child("px"),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(Slider::new(&self.tab_width_slider).disabled(locked)),
-                                        ),
-                                )
-                                // Workspace & Highlights card
-                                .child(
-                                    div()
-                                        .p_4()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.secondary)
-                                        .flex()
-                                        .flex_col()
-                                        .gap_4()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .child("Workspace & Highlights"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Reveal hidden sidebar on hover"))
-                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Move to the left edge to reveal the sidebar temporarily.")),
-                                                )
-                                                .child(
-                                                    Switch::new("sidebar-hover-reveal")
-                                                        .checked(hover_reveal)
-                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                            if !this.is_locked() {
-                                                                this.draft.sidebar_hover_reveal = Some(*checked);
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                ),
-                                        )
-                                        .child(div().h(px(1.0)).w_full().bg(theme.border))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Highlight code occurrences"))
-                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words under the cursor in code files.")),
-                                                )
-                                                .child(
-                                                    Switch::new("hl-code")
-                                                        .checked(hl_code)
-                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                            if !this.is_locked() {
-                                                                this.draft.highlight_code_occurrences = Some(*checked);
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_1()
-                                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::MEDIUM).child("Highlight Markdown occurrences"))
-                                                        .child(div().text_xs().text_color(theme.muted_foreground).child("Highlight matching whole words under the cursor in Markdown notes.")),
-                                                )
-                                                .child(
-                                                    Switch::new("hl-md")
-                                                        .checked(hl_md)
-                                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                                            if !this.is_locked() {
-                                                                this.draft.highlight_markdown_occurrences = Some(*checked);
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                ),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                    }),
-            )
-            // Sticky Footer: Reset defaults (left) | Cancel & Apply (right)
-            .child(
-                div()
-                    .px_5()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(self.apply_error.clone(), |f, err| {
-                        f.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.danger)
-                                .bg(theme.danger.alpha(0.12))
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .child(err),
-                        )
-                    })
-                    .when(validation_err.is_some() && is_dirty, |f| {
-                        f.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.danger)
-                                .bg(theme.danger.alpha(0.12))
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .child(validation_err.clone().unwrap_or_default()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div().child(if self.active_tab != SettingsTab::Templates {
-                                    Button::new("settings-reset-all")
+                                div().flex_shrink_0().child(
+                                    Button::new("settings-close")
                                         .ghost()
                                         .small()
-                                        .label("Reset defaults")
-                                        .text_color(theme.muted_foreground)
+                                        .icon(IconName::X)
+                                        .tooltip("Close settings")
                                         .disabled(locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.draft = reset_settings_preserving_library(&this.draft);
-                                            this.sync_controls_from_draft(window, cx);
-                                            cx.notify();
-                                        }))
-                                        .into_any_element()
-                                } else {
-                                    div().into_any_element()
-                                }),
-                            )
+                                            if !this.is_locked()
+                                                && let Some(cb) = this.callbacks.on_close.clone()
+                                            {
+                                                window.defer(cx, move |window, cx| cb(window, cx));
+                                            }
+                                        })),
+                                ),
+                            ),
+                    )
+                    // Scrollable Body
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .py_5()
+                            .child(active_body),
+                    )
+                    // Sticky Footer
+                    .child(
+                        div()
+                            .px_6()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when_some(self.apply_error.clone(), |f, err| {
+                                f.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.danger)
+                                        .bg(theme.danger.alpha(0.12))
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child(err),
+                                )
+                            })
+                            .when(validation_err.is_some() && is_dirty, |f| {
+                                f.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(theme.danger)
+                                        .bg(theme.danger.alpha(0.12))
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child(validation_err.clone().unwrap_or_default()),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
-                                    .when(is_dirty, |row| {
-                                        row.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .text_xs()
+                                    .child(div().child(
+                                        if self.active_tab != SettingsTab::Templates {
+                                            Button::new("settings-reset-all")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::RotateCcw)
+                                                .label("Reset defaults")
                                                 .text_color(theme.muted_foreground)
-                                                .child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(theme.primary),
-                                                )
-                                                .child("Unsaved"),
-                                        )
-                                    })
+                                                .disabled(locked)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.draft = reset_settings_preserving_library(
+                                                        &this.draft,
+                                                    );
+                                                    this.sync_controls_from_draft(window, cx);
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        },
+                                    ))
                                     .child(
-                                        Button::new("settings-cancel")
-                                            .outline()
-                                            .label("Cancel")
-                                            .disabled(locked)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if !this.is_locked()
-                                                    && let Some(cb) = this.callbacks.on_close.clone()
-                                                {
-                                                    window.defer(cx, move |window, cx| cb(window, cx));
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("settings-apply")
-                                            .primary()
-                                            .label(if self.is_applying { "Applying…" } else { "Apply" })
-                                            .disabled(!can_apply)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.handle_apply(window, cx);
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("settings-cancel")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .disabled(locked)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            if !this.is_locked()
+                                                                && let Some(cb) =
+                                                                    this.callbacks.on_close.clone()
+                                                            {
+                                                                window.defer(
+                                                                    cx,
+                                                                    move |window, cx| {
+                                                                        cb(window, cx)
+                                                                    },
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("settings-apply")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::Check)
+                                                    .label(if self.is_applying {
+                                                        "Applying…"
+                                                    } else {
+                                                        "Apply changes"
+                                                    })
+                                                    .disabled(!can_apply)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.handle_apply(window, cx);
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),

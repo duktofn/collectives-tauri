@@ -4197,7 +4197,7 @@ impl CollectivesApp {
         self.present_modal_with_placement(
             ModalPlacement::RightDrawer,
             ModalKind::Settings,
-            540.0,
+            720.0,
             move |_, _| settings_view.clone().into_any_element(),
             cx,
         );
