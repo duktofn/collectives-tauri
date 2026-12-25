@@ -9,7 +9,8 @@ use crate::editor::commands::{
 use crate::editor::highlight::format_code_language_label;
 use crate::editor::table::{TableModel, parse_tables};
 use crate::editor::wikilink::{WikiLinkStatus, preprocess_markdown_for_text_view};
-use crate::types::OutlineHeading;
+use crate::shell::icons::{mix_rgb, parse_hex_rgb};
+use crate::types::{OutlineHeading, ThemeTokens};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::TextDecoration;
 use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TaskToggleEvent, TextView};
@@ -879,13 +880,60 @@ pub fn build_live_markdown_decorations(
     selection: &Range<usize>,
     is_dark: bool,
 ) -> Vec<TextDecoration> {
+    let tokens = ThemeTokens {
+        is_dark,
+        ..ThemeTokens::default()
+    };
+    build_live_markdown_decorations_with_theme(block_text, selection, &tokens)
+}
+
+/// Theme-aware live-preview `TextDecoration` builder matching the active Collectives palette
+/// (so inline code pills, links, and syntax markers blend naturally with any dark or light theme).
+pub fn build_live_markdown_decorations_with_theme(
+    block_text: &str,
+    selection: &Range<usize>,
+    tokens: &ThemeTokens,
+) -> Vec<TextDecoration> {
     let mut decs = Vec::new();
-    let dim_marker: Hsla = rgb(if is_dark { 0x6f6b64 } else { 0xa8a39a }).into();
-    let active_marker: Hsla = rgb(if is_dark { 0xe57e54 } else { 0xc44e24 }).into();
-    let code_bg: Hsla = Hsla::from(rgb(if is_dark { 0x2a2825 } else { 0xebe7df }));
-    let code_text: Hsla = rgb(if is_dark { 0xe59772 } else { 0xb8441e }).into();
-    let strike_color: Hsla = rgb(if is_dark { 0x8d8880 } else { 0x7c7770 }).into();
-    let link_color: Hsla = rgb(if is_dark { 0x7fbfdf } else { 0x185c88 }).into();
+    let is_dark = tokens.is_dark;
+    let bg_rgb = tokens
+        .interface
+        .background
+        .as_deref()
+        .and_then(parse_hex_rgb)
+        .unwrap_or(if is_dark { 0x191816 } else { 0xfbfaf8 });
+    let surface_rgb = tokens
+        .interface
+        .surface
+        .as_deref()
+        .and_then(parse_hex_rgb)
+        .unwrap_or(if is_dark { 0x22201e } else { 0xf4f1ea });
+    let text_rgb = tokens
+        .interface
+        .text
+        .as_deref()
+        .and_then(parse_hex_rgb)
+        .unwrap_or(if is_dark { 0xe6e3dd } else { 0x191919 });
+    let muted_rgb = tokens
+        .interface
+        .secondary_text
+        .as_deref()
+        .and_then(parse_hex_rgb)
+        .unwrap_or(if is_dark { 0x8d8880 } else { 0x706b64 });
+    let accent_rgb =
+        parse_hex_rgb(&tokens.accent).unwrap_or(if is_dark { 0x7fbfdf } else { 0x185c88 });
+
+    let dim_marker: Hsla = rgb(mix_rgb(muted_rgb, bg_rgb, 0.55)).into();
+    let active_marker: Hsla = rgb(mix_rgb(accent_rgb, muted_rgb, 0.65)).into();
+    let code_bg: Hsla = rgb(mix_rgb(
+        surface_rgb,
+        text_rgb,
+        if is_dark { 0.90 } else { 0.94 },
+    ))
+    .into();
+    let code_text: Hsla = rgb(mix_rgb(text_rgb, accent_rgb, 0.85)).into();
+    let strike_color: Hsla = rgb(muted_rgb).into();
+    let link_color: Hsla = rgb(accent_rgb).into();
 
     let lines = all_line_bounds(block_text);
     for (ls, le) in lines {

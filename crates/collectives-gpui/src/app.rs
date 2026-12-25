@@ -1473,7 +1473,7 @@ impl CollectivesApp {
                     win.defer(cx, move |win, cx| {
                         let _ = w.update(cx, |this, cx| {
                             this.editor.update(cx, |ed, cx| {
-                                ed.navigate_to_position(heading.line, 0, win, cx);
+                                ed.smooth_scroll_to_line(heading.line, false, win, cx);
                             });
                         });
                     });

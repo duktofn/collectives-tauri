@@ -34,9 +34,10 @@ use crate::editor::highlight::{
 };
 use crate::editor::html_preview::render_standalone_html_preview;
 use crate::editor::markdown::{
-    MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks, build_live_markdown_decorations,
-    build_markdown_text_view_cached, dedent_list_item_for_render, extract_outline_headings,
-    normalize_draft_on_exit, parse_markdown_blocks,
+    MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks,
+    build_live_markdown_decorations_with_theme, build_markdown_text_view_cached,
+    dedent_list_item_for_render, extract_outline_headings, normalize_draft_on_exit,
+    parse_markdown_blocks,
 };
 use crate::editor::slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,
@@ -56,7 +57,7 @@ use crate::types::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, Editor, EditorState, InputEvent, Paste as InputPaste,
-    SelectAll as InputSelectAll, TextDecorationCollection,
+    SelectAll as InputSelectAll, Textarea, TextareaState,
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::Scrollbar;
@@ -64,8 +65,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list,
     prelude::FluentBuilder as _, px, relative, transparent_black,
 };
 use std::collections::HashMap;
@@ -73,7 +74,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 gpui_kit::actions!(
     collectives_editor_menu,
@@ -220,11 +221,43 @@ struct UndoEntry {
     selection: Range<usize>,
 }
 
+/// Smooth Outline/jump scroll animation duration (`200ms`).
+pub const SMOOTH_SCROLL_DURATION: Duration = Duration::from_millis(200);
+
+/// Cubic ease-out interpolation (`1 - (1 - t)^3`) for responsive Outline scrolling.
+pub fn smooth_scroll_ease_out(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    let inv = 1.0 - clamped;
+    1.0 - inv * inv * inv
+}
+
+/// Interpolate a virtualized `ListState` scroll position between `start` and `target_item_ix`.
+pub fn interpolate_list_scroll(
+    start_item_ix: usize,
+    start_offset_px: f32,
+    target_item_ix: usize,
+    t: f32,
+    avg_item_height: f32,
+) -> (usize, f32) {
+    let eased = smooth_scroll_ease_out(t);
+    if eased >= 1.0 {
+        return (target_item_ix, 0.0);
+    }
+    let avg = avg_item_height.max(16.0);
+    let start_pos = start_item_ix as f32 + (start_offset_px / avg);
+    let target_pos = target_item_ix as f32;
+    let current = (start_pos + (target_pos - start_pos) * eased).max(0.0);
+    let ix = current.floor() as usize;
+    let frac_px = (current - ix as f32) * avg;
+    (ix, frac_px)
+}
+
 /// Primary GPUI Editor view hosting real-time Markdown Write (`EditRender`),
 /// Markdown Read (`View`), Source/Code (`EditSource`), and standalone HTML Preview (`View`).
 pub struct EditorView {
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    block_list_state: ListState,
+    scroll_anim_task: Option<Task<()>>,
 
     session_key: String,
     file_path: Option<String>,
@@ -243,8 +276,8 @@ pub struct EditorView {
     // Built-in `gpui-component` editor entities
     source_editor: Entity<EditorState>,
     source_editor_uses_custom_factory: bool,
-    active_block_editor: Entity<EditorState>,
-    active_block_decorations: Option<TextDecorationCollection>,
+    active_block_editor: Entity<TextareaState>,
+    active_block_deco_fingerprint: Option<(u64, Range<usize>, bool)>,
     active_block_index: Option<usize>,
     active_block_last_cursor: usize,
     suppress_editor_sync: bool,
@@ -289,7 +322,9 @@ impl Focusable for EditorView {
 impl EditorView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let scroll_handle = ScrollHandle::new();
+        let initial_blocks = parse_markdown_blocks("");
+        let block_list_state =
+            ListState::new(initial_blocks.len() + 1, ListAlignment::Top, px(300.0));
 
         let source_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -302,17 +337,13 @@ impl EditorView {
             state
         });
 
+        // Native auto-grow `TextareaState` has ZERO code-editor gutter shift and ZERO internal
+        // scrolling — matching Obsidian Live Preview geometry pixel-for-pixel.
         let active_block_editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
+            TextareaState::new(window, cx)
+                .auto_grow(1, 500)
                 .soft_wrap(true)
-                .line_number(false)
-                .placeholder("Type Markdown or '/' for commands…");
-            state.set_highlighter_factory(collectives_highlighter_factory(), cx);
-            state
-        });
-
-        let active_block_decorations = active_block_editor.update(cx, |state, cx| {
-            Some(state.create_decorations_collection(Vec::new(), cx))
+                .placeholder("Type Markdown or '/' for commands…")
         });
 
         let src_sub = cx.subscribe_in(
@@ -378,7 +409,8 @@ impl EditorView {
 
         Self {
             focus_handle,
-            scroll_handle,
+            block_list_state,
+            scroll_anim_task: None,
             session_key: String::new(),
             file_path: None,
             file_kind: DocumentFileKind::Markdown,
@@ -387,14 +419,14 @@ impl EditorView {
             read_only: false,
             source: String::new(),
             selection: 0..0,
-            blocks: parse_markdown_blocks(""),
+            blocks: initial_blocks,
             outline_headings: Vec::new(),
             render_version: 0,
             theme_tokens: ThemeTokens::default(),
             source_editor,
             source_editor_uses_custom_factory: true,
             active_block_editor,
-            active_block_decorations,
+            active_block_deco_fingerprint: None,
             active_block_index: None,
             active_block_last_cursor: 0,
             suppress_editor_sync: false,
@@ -442,6 +474,8 @@ impl EditorView {
         self.source = content.into();
         self.selection = 0..0;
         self.active_block_index = None;
+        self.active_block_deco_fingerprint = None;
+        self.scroll_anim_task = None;
         self.slash_query = None;
         self.slash_items.clear();
         self.wikilink_preview = None;
@@ -452,6 +486,7 @@ impl EditorView {
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         self.rebuild_derived_state();
+        self.block_list_state.reset(self.list_item_count());
 
         let lang = match file_kind {
             DocumentFileKind::Markdown => "markdown",
@@ -527,6 +562,7 @@ impl EditorView {
             return;
         }
         self.theme_tokens = tokens;
+        self.active_block_deco_fingerprint = None;
         self.update_active_block_decorations(cx);
         cx.notify();
     }
@@ -595,12 +631,15 @@ impl EditorView {
             return;
         }
         self.commit_and_deactivate_active_block(window, cx);
+        self.scroll_anim_task = None;
         self.mode = next;
         if self.file_kind == DocumentFileKind::Markdown && !self.read_only {
             self.last_markdown_mode = next;
         }
         if next == EditorMode::EditSource {
             self.sync_source_editor_from_doc(window, cx);
+        } else {
+            self.block_list_state.reset(self.list_item_count());
         }
         cx.emit(EditorViewEvent::ModeChanged { mode: next });
         cx.notify();
@@ -609,11 +648,98 @@ impl EditorView {
     /// Cleanly refresh rendered Markdown or HTML preview without losing document text or undo history.
     pub fn refresh_render(&mut self, cx: &mut Context<Self>) {
         self.render_version = self.render_version.wrapping_add(1);
+        self.scroll_anim_task = None;
         self.rebuild_derived_state();
         self.table_widgets.clear();
         self.chart_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
+        self.block_list_state.reset(self.list_item_count());
+        cx.notify();
+    }
+
+    fn list_item_count(&self) -> usize {
+        self.blocks.len() + 1
+    }
+
+    fn animate_scroll_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        let clamped_idx = block_idx.min(self.blocks.len().saturating_sub(1));
+        let start = self.block_list_state.logical_scroll_top();
+        let start_ix = start.item_ix;
+        let start_offset_px: f32 = start.offset_in_item.into();
+        if start_ix == clamped_idx && start_offset_px.abs() < 1.0 {
+            self.scroll_anim_task = None;
+            return;
+        }
+        let started_at = Instant::now();
+        let duration = SMOOTH_SCROLL_DURATION;
+        let list_state = self.block_list_state.clone();
+
+        self.scroll_anim_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let raw_t = (Instant::now()
+                    .saturating_duration_since(started_at)
+                    .as_secs_f32()
+                    / duration.as_secs_f32().max(0.001))
+                .clamp(0.0, 1.0);
+                let (ix, offset_px) =
+                    interpolate_list_scroll(start_ix, start_offset_px, clamped_idx, raw_t, 44.0);
+                list_state.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(offset_px),
+                });
+                let done = raw_t >= 1.0;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if done {
+                            this.scroll_anim_task = None;
+                        }
+                        cx.notify();
+                        !done
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Smoothly scroll to a 1-based line (used by Outline clicks so the viewport glides instead of snapping).
+    pub fn smooth_scroll_to_line(
+        &mut self,
+        line_number: usize,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode == EditorMode::EditSource || self.file_kind != DocumentFileKind::Markdown {
+            self.navigate_to_position(line_number, 0, window, cx);
+            return;
+        }
+        let lines = crate::editor::commands::all_line_bounds(&self.source);
+        let idx = line_number
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1));
+        let target = lines[idx].0;
+        self.selection = target..target;
+        if let Some(block_idx) = self
+            .blocks
+            .iter()
+            .position(|b| target >= b.range.start && target <= b.range.end)
+        {
+            if !activate {
+                self.commit_and_deactivate_active_block(window, cx);
+            }
+            self.animate_scroll_to_block(block_idx, cx);
+            if activate && self.mode == EditorMode::EditRender && !self.read_only {
+                let rel = target.saturating_sub(self.blocks[block_idx].range.start);
+                self.activate_block(block_idx, Some(rel), window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -695,7 +821,7 @@ impl EditorView {
             .iter()
             .position(|b| target >= b.range.start && target <= b.range.end)
         {
-            self.scroll_handle.scroll_to_top_of_item(block_idx);
+            self.animate_scroll_to_block(block_idx, cx);
             if self.mode == EditorMode::EditRender && !self.read_only {
                 let rel = target.saturating_sub(self.blocks[block_idx].range.start);
                 self.activate_block(block_idx, Some(rel), window, cx);
@@ -784,32 +910,28 @@ impl EditorView {
             .unwrap_or(block_text.len())
             .min(block_text.len());
         let block_start = block.range.start;
-        let is_code_like = matches!(
-            block.kind,
-            MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter
-        );
 
         self.active_block_index = Some(block_index);
         self.active_block_last_cursor = caret;
+        self.active_block_deco_fingerprint = None;
         self.selection = (block_start + caret)..(block_start + caret);
 
         self.suppress_editor_sync = true;
         self.active_block_editor.update(cx, |state, cx| {
-            // Use syntax highlighting only for fenced code / frontmatter blocks; prose, headings,
-            // lists, and blockquotes use our Obsidian-style Live Preview decoration engine.
-            state.set_highlighter(if is_code_like { "markdown" } else { "" }, cx);
             state.set_value(block_text, window, cx);
             state.set_selected_range(caret..caret, cx);
             state.focus(window, cx);
         });
         self.suppress_editor_sync = false;
         self.update_active_block_decorations(cx);
+        self.block_list_state
+            .remeasure_items(block_index..block_index + 1);
         cx.notify();
     }
 
     fn sync_active_block_into_document(
         &mut self,
-        editor: Entity<EditorState>,
+        editor: Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -867,6 +989,8 @@ impl EditorView {
             if may_affect_outline {
                 self.outline_headings = extract_outline_headings(&self.source);
             }
+            self.block_list_state
+                .remeasure_items(block_idx..block_idx + 1);
             self.emit_content_changed(cx);
         } else {
             self.selection = (block.range.start + sel.start)..(block.range.start + sel.end);
@@ -881,6 +1005,7 @@ impl EditorView {
         let Some(block_idx) = self.active_block_index.take() else {
             return;
         };
+        self.active_block_deco_fingerprint = None;
         if let Some(block) = self.blocks.get(block_idx) {
             let current_block_text = &self.source[block.range.clone()];
             // Commit any trailing-whitespace draft when leaving the active block (`DEC-002`)
@@ -899,21 +1024,34 @@ impl EditorView {
         }
         self.slash_query = None;
         self.slash_items.clear();
+        let prev_len = self.blocks.len();
         self.rebuild_derived_state();
+        if self.blocks.len() != prev_len {
+            self.block_list_state.reset(self.list_item_count());
+        } else if block_idx < self.blocks.len() {
+            self.block_list_state
+                .remeasure_items(block_idx..block_idx + 1);
+        }
         let _ = window;
         cx.notify();
     }
 
     fn update_active_block_decorations(&mut self, cx: &mut Context<Self>) {
-        let Some(collection) = self.active_block_decorations.as_ref() else {
-            return;
-        };
         let (text, sel) = {
             let editor = self.active_block_editor.read(cx);
             (editor.value().to_string(), editor.selected_range())
         };
-        let decs = build_live_markdown_decorations(&text, &sel, self.theme_tokens.is_dark);
-        collection.set(decs, cx);
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let fp = (hasher.finish(), sel.clone(), self.theme_tokens.is_dark);
+        if self.active_block_deco_fingerprint.as_ref() == Some(&fp) {
+            return;
+        }
+        self.active_block_deco_fingerprint = Some(fp);
+        let decs = build_live_markdown_decorations_with_theme(&text, &sel, &self.theme_tokens);
+        self.active_block_editor.update(cx, |state, cx| {
+            state.set_decorations(decs, cx);
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -980,6 +1118,7 @@ impl EditorView {
     }
 
     fn rebuild_derived_state(&mut self) {
+        let prev_len = self.blocks.len();
         if self.file_kind == DocumentFileKind::Markdown {
             self.blocks = parse_markdown_blocks(&self.source);
             self.outline_headings = extract_outline_headings(&self.source);
@@ -1008,6 +1147,9 @@ impl EditorView {
             self.outline_headings.clear();
             self.table_widgets.clear();
             self.chart_widgets.clear();
+        }
+        if self.blocks.len() != prev_len {
+            self.block_list_state.reset(self.list_item_count());
         }
     }
 
@@ -1459,407 +1601,343 @@ impl EditorView {
     }
 
     // -----------------------------------------------------------------------
-    // Render Surfaces
+    // Render Surfaces (Virtualized with `gpui::list` for 60-144 FPS scrolling!)
     // -----------------------------------------------------------------------
 
-    fn render_write_live_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let active_idx = self.active_block_index;
+    fn render_markdown_block_item(
+        &mut self,
+        i: usize,
+        is_write_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let note_width_px = self.theme_tokens.note_width.max(480.0);
         let max_width = if self.theme_tokens.note_layout_wide {
             None
         } else {
             Some(px(note_width_px))
         };
-        let is_markdown = self.file_kind == DocumentFileKind::Markdown;
-        let read_only = self.read_only;
-        let weak_paste = cx.entity().downgrade();
-        let weak_menu = cx.entity().downgrade();
-        let theme = cx.theme();
-        let body_font = theme.font_family.clone();
-        let mono_font = theme.mono_font_family.clone();
-        let base_font_px: f32 = theme.font_size.into();
-        let mono_font_px: f32 = theme.mono_font_size.into();
-        let border_color = theme.border;
-        let code_edit_bg = theme.secondary.opacity(0.45);
-        let prose_line_height = self.theme_tokens.line_height.clamp(1.3, 2.2);
+        let block_count = self.blocks.len();
 
-        let mut scroll_container = div()
-            .id("editor-live-scroll")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .px(px(40.0))
-            .pt(px(24.0))
-            .pb(px(88.0));
+        let wrap_item =
+            |el: AnyElement, top_margin: gpui_kit::Pixels, is_first: bool| -> AnyElement {
+                let mut inner = div().w_full().mt(top_margin);
+                if let Some(w) = max_width {
+                    inner = inner.max_w(w).mx_auto();
+                }
+                div()
+                    .w_full()
+                    .px(px(40.0))
+                    .when(is_first, |d| d.pt(px(24.0)))
+                    .child(inner.child(el))
+                    .into_any_element()
+            };
 
-        let wrap_width = |el: AnyElement, top_margin: gpui_kit::Pixels| -> AnyElement {
-            let mut row = div().w_full().mt(top_margin);
-            if let Some(w) = max_width {
-                row = row.max_w(w).mx_auto();
+        // Final virtual row: trailing click zone (Write) or bottom breathing room (Read)
+        if i >= block_count {
+            if is_write_mode {
+                let last_idx = block_count.saturating_sub(1);
+                return wrap_item(
+                    div()
+                        .id("live-block-tail-click")
+                        .w_full()
+                        .min_h(px(140.0))
+                        .pb(px(88.0))
+                        .cursor_text()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_block(last_idx, None, window, cx);
+                        }))
+                        .into_any_element(),
+                    px(8.0),
+                    block_count == 0,
+                );
+            } else {
+                return div().w_full().h(px(88.0)).into_any_element();
             }
-            row.child(el).into_any_element()
+        }
+
+        let block_idx = self.blocks[i].index;
+        let block_range = self.blocks[i].range.clone();
+        let top_margin = {
+            let prev = i
+                .checked_sub(1)
+                .and_then(|p| self.blocks.get(p))
+                .map(|b| &b.kind);
+            Self::block_top_margin(prev, &self.blocks[i].kind)
+        };
+        let is_first = i == 0;
+        let is_active = is_write_mode && self.active_block_index == Some(block_idx);
+
+        if is_active {
+            // Refresh live Markdown decorations when selection moved without text change
+            self.update_active_block_decorations(cx);
+
+            let is_markdown = self.file_kind == DocumentFileKind::Markdown;
+            let read_only = self.read_only;
+            let weak_paste = cx.entity().downgrade();
+            let weak_menu = cx.entity().downgrade();
+            let theme = cx.theme();
+            let body_font = theme.font_family.clone();
+            let mono_font = theme.mono_font_family.clone();
+            let base_font_px: f32 = theme.font_size.into();
+            let mono_font_px: f32 = theme.mono_font_size.into();
+            let border_color = theme.border;
+            let code_edit_bg = theme.secondary.opacity(0.45);
+            let prose_line_height = self.theme_tokens.line_height.clamp(1.3, 2.2);
+
+            let (
+                font_family,
+                font_size_px,
+                line_height_ratio,
+                font_weight,
+                is_code_like,
+                is_quote,
+                list_indent_px,
+            ) = match &self.blocks[i].kind {
+                MarkdownBlockKind::Heading { level, .. } => {
+                    let scale = match level {
+                        1 => 1.85_f32,
+                        2 => 1.45,
+                        3 => 1.22,
+                        _ => 1.08,
+                    };
+                    let weight = match level {
+                        1 => FontWeight::EXTRA_BOLD,
+                        2 => FontWeight::BOLD,
+                        _ => FontWeight::SEMIBOLD,
+                    };
+                    let lh = match level {
+                        1 => 1.3,
+                        2 => 1.35,
+                        _ => 1.4,
+                    };
+                    (
+                        body_font,
+                        (base_font_px * scale).clamp(13.0, 44.0),
+                        lh,
+                        weight,
+                        false,
+                        false,
+                        0.0,
+                    )
+                }
+                MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => (
+                    mono_font,
+                    mono_font_px,
+                    1.5,
+                    FontWeight::NORMAL,
+                    true,
+                    false,
+                    0.0,
+                ),
+                MarkdownBlockKind::Blockquote { .. } => (
+                    body_font,
+                    base_font_px,
+                    prose_line_height,
+                    FontWeight::NORMAL,
+                    false,
+                    true,
+                    0.0,
+                ),
+                MarkdownBlockKind::ListItem { indent_spaces } => (
+                    body_font,
+                    base_font_px,
+                    prose_line_height,
+                    FontWeight::NORMAL,
+                    false,
+                    false,
+                    ((indent_spaces / 2).min(6) as f32) * 20.0,
+                ),
+                _ => (
+                    body_font,
+                    base_font_px,
+                    prose_line_height,
+                    FontWeight::NORMAL,
+                    false,
+                    false,
+                    0.0,
+                ),
+            };
+
+            let active_editor = Textarea::new(&self.active_block_editor)
+                .xsmall()
+                .appearance(false)
+                .bordered(false)
+                .bg(transparent_black())
+                .font_family(font_family)
+                .text_size(px(font_size_px))
+                .font_weight(font_weight)
+                .line_height(relative(line_height_ratio))
+                .readonly(read_only)
+                .context_menu(move |_menu, _window, cx| {
+                    weak_menu
+                        .read_with(cx, |this, cx| this.build_context_menu(cx))
+                        .unwrap_or_default()
+                })
+                .on_paste(move |item, window, cx| {
+                    let Some(clip_text) = item.text() else {
+                        return false;
+                    };
+                    weak_paste
+                        .update(cx, |this, cx| {
+                            let sel = this.current_selection(cx);
+                            if let Some(res) = smart_url_paste(
+                                &this.source,
+                                sel,
+                                &clip_text,
+                                is_markdown,
+                                this.read_only,
+                            ) {
+                                this.push_undo_snapshot();
+                                this.replace_document(res.new_text, res.new_selection, window, cx);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false)
+                });
+
+            // Cancel `Size::XSmall`'s 4px horizontal input padding so text aligns at exact 0.0px
+            // with the rendered `TextView::markdown` (zero indentation jump, zero inner scrollbar).
+            let active_wrapper = div()
+                .id(("live-block-active", block_idx))
+                .w_full()
+                .when(list_indent_px > 0.0, |el| el.pl(px(list_indent_px)))
+                .when(!is_code_like && !is_quote, |el| {
+                    el.ml(px(-4.0)).mr(px(-4.0))
+                })
+                .when(is_code_like, |el| {
+                    el.rounded_md().bg(code_edit_bg).px_2().py_1()
+                })
+                .when(is_quote, |el| {
+                    el.border_l_2().border_color(border_color).pl_3()
+                })
+                .child(active_editor)
+                .into_any_element();
+
+            return wrap_item(active_wrapper, top_margin, is_first);
+        }
+
+        let read_only = !is_write_mode;
+        let id_prefix = if is_write_mode {
+            "live-md-block"
+        } else {
+            "read-md-block"
         };
 
-        let block_count = self.blocks.len();
-        for i in 0..block_count {
-            let block_idx = self.blocks[i].index;
-            let block_range = self.blocks[i].range.clone();
-            let top_margin = {
-                let prev = i
-                    .checked_sub(1)
-                    .and_then(|p| self.blocks.get(p))
-                    .map(|b| &b.kind);
-                Self::block_top_margin(prev, &self.blocks[i].kind)
-            };
-            let is_active = active_idx == Some(block_idx);
-
-            if is_active {
-                let block_slice = &self.source[block_range.clone()];
-                let (
-                    font_family,
-                    font_size_px,
-                    line_height_ratio,
-                    font_weight,
-                    is_code_like,
-                    is_quote,
-                ) = match &self.blocks[i].kind {
-                    MarkdownBlockKind::Heading { level, .. } => {
-                        let scale = match level {
-                            1 => 1.85_f32,
-                            2 => 1.45,
-                            3 => 1.22,
-                            _ => 1.08,
-                        };
-                        let weight = match level {
-                            1 => FontWeight::EXTRA_BOLD,
-                            2 => FontWeight::BOLD,
-                            _ => FontWeight::SEMIBOLD,
-                        };
-                        let lh = match level {
-                            1 => 1.3,
-                            2 => 1.35,
-                            _ => 1.4,
-                        };
-                        (
-                            body_font.clone(),
-                            (base_font_px * scale).clamp(13.0, 44.0),
-                            lh,
-                            weight,
-                            false,
-                            false,
-                        )
-                    }
-                    MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => (
-                        mono_font.clone(),
-                        mono_font_px,
-                        1.5,
-                        FontWeight::NORMAL,
-                        true,
-                        false,
-                    ),
-                    MarkdownBlockKind::Blockquote { .. } => (
-                        body_font.clone(),
-                        base_font_px,
-                        prose_line_height,
-                        FontWeight::NORMAL,
-                        false,
-                        true,
-                    ),
-                    _ => (
-                        body_font.clone(),
-                        base_font_px,
-                        prose_line_height,
-                        FontWeight::NORMAL,
-                        false,
-                        false,
-                    ),
-                };
-
-                // Compute exact auto-grow height from wrapped display rows (no inner scrollbar!).
-                let approx_cols = ((note_width_px / (font_size_px * 0.56)).max(24.0)) as usize;
-                let estimated_rows: usize = block_slice
-                    .split('\n')
-                    .map(|line| {
-                        let chars = line.chars().count();
-                        if chars == 0 {
-                            1
-                        } else {
-                            chars.div_ceil(approx_cols)
-                        }
-                    })
-                    .sum::<usize>()
-                    .max(1);
-                let measured_rows = self
-                    .active_block_editor
-                    .read(cx)
-                    .display_map()
-                    .wrap_row_count()
-                    .max(1);
-                let total_rows = measured_rows.max(estimated_rows);
-                let editor_height =
-                    px(((total_rows as f32) * (font_size_px * line_height_ratio) + 14.0).max(32.0));
-
-                let active_editor = Editor::new(&self.active_block_editor)
-                    .h(editor_height)
-                    .appearance(false)
-                    .bordered(false)
-                    .bg(transparent_black())
-                    .font_family(font_family)
-                    .text_size(px(font_size_px))
-                    .font_weight(font_weight)
-                    .line_height(relative(line_height_ratio))
-                    .readonly(read_only)
-                    .context_menu({
-                        let weak_menu = weak_menu.clone();
-                        move |_menu, _window, cx| {
-                            weak_menu
-                                .read_with(cx, |this, cx| this.build_context_menu(cx))
-                                .unwrap_or_default()
-                        }
-                    })
-                    .on_paste({
-                        let weak_paste = weak_paste.clone();
-                        move |item, window, cx| {
-                            let Some(clip_text) = item.text() else {
-                                return false;
-                            };
-                            weak_paste
-                                .update(cx, |this, cx| {
-                                    let sel = this.current_selection(cx);
-                                    if let Some(res) = smart_url_paste(
-                                        &this.source,
-                                        sel,
-                                        &clip_text,
-                                        is_markdown,
-                                        this.read_only,
-                                    ) {
-                                        this.push_undo_snapshot();
-                                        this.replace_document(
-                                            res.new_text,
-                                            res.new_selection,
-                                            window,
-                                            cx,
-                                        );
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .unwrap_or(false)
-                        }
-                    });
-
-                // Obsidian Live Preview: seamless, borderless, transparent in-place editing
-                // (no dark card or inner box except a subtle surface for fenced code/frontmatter).
-                let active_wrapper = div()
-                    .id(("live-block-active", block_idx))
-                    .w_full()
-                    .when(is_code_like, |el| {
-                        el.rounded_md().bg(code_edit_bg).px_2().py_1()
-                    })
-                    .when(is_quote, |el| {
-                        el.border_l_2().border_color(border_color).pl_3()
-                    })
-                    .child(active_editor)
-                    .into_any_element();
-
-                scroll_container = scroll_container.child(wrap_width(active_wrapper, top_margin));
-                continue;
+        match self.blocks[i].kind.clone() {
+            MarkdownBlockKind::Table(table) => {
+                let widget = self.ensure_table_widget(&table, read_only, cx);
+                wrap_item(widget.into_any_element(), top_margin, is_first)
             }
-
-            // Inactive block renders live in real time using cached built-in GPUI components!
-            match self.blocks[i].kind.clone() {
-                MarkdownBlockKind::Table(table) => {
-                    let widget = self.ensure_table_widget(&table, false, cx);
-                    scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
-                }
-                MarkdownBlockKind::Chart {
-                    yaml_range, yaml, ..
-                } => {
-                    let widget =
-                        self.ensure_chart_widget(block_range, yaml_range, &yaml, false, cx);
-                    scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
-                }
-                MarkdownBlockKind::ListItem { indent_spaces } => {
-                    let raw_slice = self.source[block_range.clone()].to_string();
-                    let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
-                    let processed = self.cached_preprocessed_markdown(&render_slice);
-                    let hooks = self.make_text_view_hooks(block_range.start, false, cx);
-                    let tv = build_markdown_text_view_cached(
-                        (
-                            "live-md-block",
-                            block_idx + self.render_version as usize * 10_000,
-                        ),
-                        &raw_slice,
-                        processed,
-                        hooks,
-                    );
-                    let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
-                    scroll_container = scroll_container.child(wrap_width(
-                        div()
-                            .id(("live-block-rendered", block_idx))
-                            .w_full()
-                            .pl(px(indent_px))
-                            .cursor_text()
-                            .child(tv)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_block(block_idx, None, window, cx);
-                            }))
-                            .into_any_element(),
-                        top_margin,
-                    ));
-                }
-                _ => {
-                    let raw_slice = self.source[block_range.clone()].to_string();
-                    let processed = self.cached_preprocessed_markdown(&raw_slice);
-                    let hooks = self.make_text_view_hooks(block_range.start, false, cx);
-                    let tv = build_markdown_text_view_cached(
-                        (
-                            "live-md-block",
-                            block_idx + self.render_version as usize * 10_000,
-                        ),
-                        &raw_slice,
-                        processed,
-                        hooks,
-                    );
+            MarkdownBlockKind::Chart {
+                yaml_range, yaml, ..
+            } => {
+                let widget =
+                    self.ensure_chart_widget(block_range, yaml_range, &yaml, read_only, cx);
+                wrap_item(widget.into_any_element(), top_margin, is_first)
+            }
+            MarkdownBlockKind::ListItem { indent_spaces } => {
+                let raw_slice = self.source[block_range.clone()].to_string();
+                let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
+                let processed = self.cached_preprocessed_markdown(&render_slice);
+                let hooks = self.make_text_view_hooks(block_range.start, read_only, cx);
+                let tv = build_markdown_text_view_cached(
+                    (id_prefix, block_idx + self.render_version as usize * 10_000),
+                    &raw_slice,
+                    processed,
+                    hooks,
+                );
+                let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
+                let item_el = if is_write_mode {
+                    div()
+                        .id(("live-block-rendered", block_idx))
+                        .w_full()
+                        .pl(px(indent_px))
+                        .cursor_text()
+                        .child(tv)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_block(block_idx, None, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .pl(px(indent_px))
+                        .child(tv)
+                        .into_any_element()
+                };
+                wrap_item(item_el, top_margin, is_first)
+            }
+            _ => {
+                let raw_slice = self.source[block_range.clone()].to_string();
+                let processed = self.cached_preprocessed_markdown(&raw_slice);
+                let hooks = self.make_text_view_hooks(block_range.start, read_only, cx);
+                let tv = build_markdown_text_view_cached(
+                    (id_prefix, block_idx + self.render_version as usize * 10_000),
+                    &raw_slice,
+                    processed,
+                    hooks,
+                );
+                let item_el = if is_write_mode {
                     // Use `on_click` (not `on_mouse_down`) so interactive children inside `TextView`
                     // (task checkboxes, WikiLinks, external links, code copy buttons) receive clicks
                     // and stop propagation before block activation replaces the view with raw text.
-                    scroll_container = scroll_container.child(wrap_width(
-                        div()
-                            .id(("live-block-rendered", block_idx))
-                            .w_full()
-                            .cursor_text()
-                            .child(tv)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.activate_block(block_idx, None, window, cx);
-                            }))
-                            .into_any_element(),
-                        top_margin,
-                    ));
-                }
+                    div()
+                        .id(("live-block-rendered", block_idx))
+                        .w_full()
+                        .cursor_text()
+                        .child(tv)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_block(block_idx, None, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    tv.into_any_element()
+                };
+                wrap_item(item_el, top_margin, is_first)
             }
         }
+    }
 
-        // Trailing click zone to append/activate last block effortlessly
-        let last_idx = self.blocks.len().saturating_sub(1);
-        scroll_container = scroll_container.child(wrap_width(
-            div()
-                .id("live-block-tail-click")
-                .w_full()
-                .min_h(px(120.0))
-                .cursor_text()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate_block(last_idx, None, window, cx);
-                }))
-                .into_any_element(),
-            px(8.0),
-        ));
+    fn render_virtualized_markdown_surface(
+        &mut self,
+        is_write_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let desired_count = self.list_item_count();
+        if self.block_list_state.item_count() != desired_count {
+            self.block_list_state.reset(desired_count);
+        }
+        let editor_entity = cx.entity().clone();
+        let list_id = if is_write_mode {
+            "editor-live-scroll"
+        } else {
+            "editor-read-scroll"
+        };
+        div()
+            .id(list_id)
+            .size_full()
+            .on_scroll(cx.listener(|this, _, _, _| {
+                this.scroll_anim_task = None;
+            }))
+            .child(
+                list(self.block_list_state.clone(), move |ix, _window, cx| {
+                    editor_entity.update(cx, |this, cx| {
+                        this.render_markdown_block_item(ix, is_write_mode, cx)
+                    })
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    }
 
-        scroll_container.into_any_element()
+    fn render_write_live_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_virtualized_markdown_surface(true, cx)
     }
 
     fn render_read_markdown_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let max_width = if self.theme_tokens.note_layout_wide {
-            None
-        } else {
-            Some(px(self.theme_tokens.note_width.max(480.0)))
-        };
-
-        let mut scroll_container = div()
-            .id("editor-read-scroll")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .px(px(40.0))
-            .pt(px(24.0))
-            .pb(px(88.0));
-
-        let wrap_width = |el: AnyElement, top_margin: gpui_kit::Pixels| -> AnyElement {
-            let mut row = div().w_full().mt(top_margin);
-            if let Some(w) = max_width {
-                row = row.max_w(w).mx_auto();
-            }
-            row.child(el).into_any_element()
-        };
-
-        let block_count = self.blocks.len();
-        for i in 0..block_count {
-            let block_idx = self.blocks[i].index;
-            let block_range = self.blocks[i].range.clone();
-            let top_margin = {
-                let prev = i
-                    .checked_sub(1)
-                    .and_then(|p| self.blocks.get(p))
-                    .map(|b| &b.kind);
-                Self::block_top_margin(prev, &self.blocks[i].kind)
-            };
-
-            match self.blocks[i].kind.clone() {
-                MarkdownBlockKind::Table(table) => {
-                    let widget = self.ensure_table_widget(&table, true, cx);
-                    scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
-                }
-                MarkdownBlockKind::Chart {
-                    yaml_range, yaml, ..
-                } => {
-                    let widget = self.ensure_chart_widget(block_range, yaml_range, &yaml, true, cx);
-                    scroll_container =
-                        scroll_container.child(wrap_width(widget.into_any_element(), top_margin));
-                }
-                MarkdownBlockKind::ListItem { indent_spaces } => {
-                    let raw_slice = self.source[block_range.clone()].to_string();
-                    let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
-                    let processed = self.cached_preprocessed_markdown(&render_slice);
-                    let hooks = self.make_text_view_hooks(block_range.start, true, cx);
-                    let tv = build_markdown_text_view_cached(
-                        (
-                            "read-md-block",
-                            block_idx + self.render_version as usize * 10_000,
-                        ),
-                        &raw_slice,
-                        processed,
-                        hooks,
-                    );
-                    let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
-                    scroll_container = scroll_container.child(wrap_width(
-                        div()
-                            .w_full()
-                            .pl(px(indent_px))
-                            .child(tv)
-                            .into_any_element(),
-                        top_margin,
-                    ));
-                }
-                _ => {
-                    let raw_slice = self.source[block_range.clone()].to_string();
-                    let processed = self.cached_preprocessed_markdown(&raw_slice);
-                    let hooks = self.make_text_view_hooks(block_range.start, true, cx);
-                    let tv = build_markdown_text_view_cached(
-                        (
-                            "read-md-block",
-                            block_idx + self.render_version as usize * 10_000,
-                        ),
-                        &raw_slice,
-                        processed,
-                        hooks,
-                    );
-                    scroll_container =
-                        scroll_container.child(wrap_width(tv.into_any_element(), top_margin));
-                }
-            }
-        }
-
-        scroll_container.into_any_element()
+        self.render_virtualized_markdown_surface(false, cx)
     }
 
     fn render_source_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2533,7 +2611,7 @@ impl Render for EditorView {
                     .bottom(px(24.0))
                     .right(px(4.0))
                     .w(px(12.0))
-                    .child(Scrollbar::vertical(&self.scroll_handle))
+                    .child(Scrollbar::vertical(&self.block_list_state))
             }))
             .child(self.render_mode_switcher(cx))
             .children(self.render_slash_popup(cx))
@@ -2640,5 +2718,26 @@ mod tests {
         assert_eq!(charts, 5);
         assert_eq!(code_blocks, 6);
         assert!(extract_outline_headings(&source).len() >= 10);
+    }
+
+    #[test]
+    fn smooth_scroll_interpolates_monotonically_and_lands_exactly_on_target() {
+        let (start_ix, _) = interpolate_list_scroll(2, 0.0, 42, 0.0, 44.0);
+        assert_eq!(start_ix, 2);
+
+        let (mid_ix, _) = interpolate_list_scroll(2, 0.0, 42, 0.5, 44.0);
+        // Cubic ease-out at t=0.5 is 0.875, so 2 + 40 * 0.875 = 37
+        assert_eq!(mid_ix, 37);
+
+        let (end_ix, end_off) = interpolate_list_scroll(2, 0.0, 42, 1.0, 44.0);
+        assert_eq!(end_ix, 42);
+        assert_eq!(end_off, 0.0);
+
+        // Reverse scrolling back toward top
+        let (rev_mid, _) = interpolate_list_scroll(40, 0.0, 0, 0.5, 44.0);
+        assert_eq!(rev_mid, 5);
+        let (rev_end, rev_off) = interpolate_list_scroll(40, 0.0, 0, 1.0, 44.0);
+        assert_eq!(rev_end, 0);
+        assert_eq!(rev_off, 0.0);
     }
 }
