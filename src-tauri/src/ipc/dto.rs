@@ -614,6 +614,10 @@ pub struct SettingsDto {
     #[serde(default)]
     pub sidebar_hover_reveal: Option<bool>,
     #[serde(default)]
+    pub sidebar_hover_reveal_left: Option<bool>,
+    #[serde(default)]
+    pub sidebar_hover_reveal_right: Option<bool>,
+    #[serde(default)]
     pub note_layout: Option<String>,
     #[serde(default)]
     pub note_width: Option<f32>,
@@ -658,6 +662,8 @@ impl From<Settings> for SettingsDto {
     fn from(value: Settings) -> Self {
         Self {
             sidebar_hover_reveal: value.sidebar_hover_reveal,
+            sidebar_hover_reveal_left: value.sidebar_hover_reveal_left,
+            sidebar_hover_reveal_right: value.sidebar_hover_reveal_right,
             note_layout: value.note_layout,
             note_width: value.note_width,
             tab_width: value.tab_width,
@@ -697,6 +703,8 @@ impl From<SettingsDto> for Settings {
     fn from(value: SettingsDto) -> Self {
         Self {
             sidebar_hover_reveal: value.sidebar_hover_reveal,
+            sidebar_hover_reveal_left: value.sidebar_hover_reveal_left,
+            sidebar_hover_reveal_right: value.sidebar_hover_reveal_right,
             note_layout: value.note_layout,
             note_width: value.note_width,
             tab_width: value.tab_width,

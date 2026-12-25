@@ -71,6 +71,10 @@ pub struct Settings {
     #[serde(default)]
     pub sidebar_hover_reveal: Option<bool>,
     #[serde(default)]
+    pub sidebar_hover_reveal_left: Option<bool>,
+    #[serde(default)]
+    pub sidebar_hover_reveal_right: Option<bool>,
+    #[serde(default)]
     pub note_layout: Option<String>,
     #[serde(default)]
     pub note_width: Option<f32>,
@@ -127,6 +131,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             sidebar_hover_reveal: None,
+            sidebar_hover_reveal_left: None,
+            sidebar_hover_reveal_right: None,
             note_layout: None,
             note_width: None,
             tab_width: None,
@@ -157,6 +163,43 @@ impl Default for Settings {
             color_link_hover: None,
             line_height: None,
             custom_fonts: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Returns `(left_enabled, right_enabled)` for dynamic hover-reveal sidebars.
+    pub fn effective_sidebar_hover_reveal(&self) -> (bool, bool) {
+        if !self.sidebar_hover_reveal.unwrap_or(true) {
+            return (false, false);
+        }
+        (
+            self.sidebar_hover_reveal_left.unwrap_or(true),
+            self.sidebar_hover_reveal_right.unwrap_or(true),
+        )
+    }
+
+    /// Toggles the master dynamic hover-reveal setting. Enabling it enables both sides by default.
+    pub fn set_sidebar_hover_reveal(&mut self, enabled: bool) {
+        self.sidebar_hover_reveal = Some(enabled);
+        if enabled {
+            self.sidebar_hover_reveal_left = Some(true);
+            self.sidebar_hover_reveal_right = Some(true);
+        }
+    }
+
+    /// Toggles the left (`true`) or right (`false`) dynamic hover-reveal sidebar.
+    /// Turning both sides off automatically disables the master setting.
+    pub fn set_sidebar_hover_reveal_side(&mut self, is_left: bool, enabled: bool) {
+        if is_left {
+            self.sidebar_hover_reveal_left = Some(enabled);
+        } else {
+            self.sidebar_hover_reveal_right = Some(enabled);
+        }
+        let left = self.sidebar_hover_reveal_left.unwrap_or(true);
+        let right = self.sidebar_hover_reveal_right.unwrap_or(true);
+        if !left && !right {
+            self.sidebar_hover_reveal = Some(false);
         }
     }
 }
@@ -496,5 +539,61 @@ mod tests {
         assert_eq!(restored, settings);
         save_settings_to_path(&path, &restored).unwrap();
         assert_eq!(load_settings_from_path(&path), settings);
+    }
+
+    #[test]
+    fn sidebar_hover_reveal_per_side_defaults_and_auto_disable() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (true, true));
+
+        // Legacy master-off disables both sides even when side fields are None.
+        settings.sidebar_hover_reveal = Some(false);
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (false, false));
+
+        // Turning master ON enables both sides by default.
+        settings.sidebar_hover_reveal_left = Some(false);
+        settings.sidebar_hover_reveal_right = Some(false);
+        settings.set_sidebar_hover_reveal(true);
+        assert_eq!(settings.sidebar_hover_reveal, Some(true));
+        assert_eq!(settings.sidebar_hover_reveal_left, Some(true));
+        assert_eq!(settings.sidebar_hover_reveal_right, Some(true));
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (true, true));
+
+        // Turning off one side keeps master and the other side active.
+        settings.set_sidebar_hover_reveal_side(true, false);
+        assert_eq!(settings.sidebar_hover_reveal, Some(true));
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (false, true));
+
+        // Turning off the remaining side automatically disables the master setting.
+        settings.set_sidebar_hover_reveal_side(false, false);
+        assert_eq!(settings.sidebar_hover_reveal, Some(false));
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (false, false));
+
+        // Re-enabling master after auto-disable restores both sides ON.
+        settings.set_sidebar_hover_reveal(true);
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (true, true));
+
+        // Verify DTO + JSON round-trip preserves independent side values.
+        settings.set_sidebar_hover_reveal_side(false, false);
+        let dto: crate::ipc::dto::SettingsDto = settings.clone().into();
+        let wire = serde_json::to_value(dto).unwrap();
+        assert_eq!(wire["sidebarHoverReveal"], true);
+        assert_eq!(wire["sidebarHoverRevealLeft"], true);
+        assert_eq!(wire["sidebarHoverRevealRight"], false);
+        let restored: Settings = serde_json::from_value::<crate::ipc::dto::SettingsDto>(wire)
+            .unwrap()
+            .into();
+        assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn sidebar_hover_reveal_master_true_with_both_sides_false_reads_disabled() {
+        let settings = Settings {
+            sidebar_hover_reveal: Some(true),
+            sidebar_hover_reveal_left: Some(false),
+            sidebar_hover_reveal_right: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(settings.effective_sidebar_hover_reveal(), (false, false));
     }
 }

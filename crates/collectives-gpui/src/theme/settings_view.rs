@@ -3607,7 +3607,8 @@ impl SettingsView {
     fn render_behavior_panel(&self, locked: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let centered = self.draft.note_layout.as_deref() != Some("wide");
-        let hover_reveal = self.draft.sidebar_hover_reveal.unwrap_or(true);
+        let (hover_reveal_left, hover_reveal_right) = self.draft.effective_sidebar_hover_reveal();
+        let hover_reveal = hover_reveal_left || hover_reveal_right;
         let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
         let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
 
@@ -3883,12 +3884,108 @@ impl SettingsView {
                                     .checked(hover_reveal)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                         if !this.is_locked() {
-                                            this.draft.sidebar_hover_reveal = Some(*checked);
+                                            this.draft.set_sidebar_hover_reveal(*checked);
                                             cx.notify();
                                         }
                                     })),
                             ),
-                    ),
+                    )
+                    .when(hover_reveal, |card| {
+                        card.child(
+                            div()
+                                .ml_1()
+                                .pl_3()
+                                .border_l_2()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .child("Left sidebar"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Move to the left edge to peek the file tree."),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("sidebar-hover-reveal-left")
+                                                .checked(hover_reveal_left)
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        if !this.is_locked() {
+                                                            this.draft
+                                                                .set_sidebar_hover_reveal_side(
+                                                                    true, *checked,
+                                                                );
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .child("Right sidebar"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Move to the right edge to peek Outline and Backlinks."),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("sidebar-hover-reveal-right")
+                                                .checked(hover_reveal_right)
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        if !this.is_locked() {
+                                                            this.draft
+                                                                .set_sidebar_hover_reveal_side(
+                                                                    false, *checked,
+                                                                );
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             // 3. Editor Highlights Card
             .child(

@@ -1057,7 +1057,7 @@ impl CollectivesShellView {
                 .unwrap_or_else(|| ThemeTokens::default().tab_width),
             ..ThemeTokens::default()
         };
-        let hover_enabled = settings.sidebar_hover_reveal.unwrap_or(true);
+        let (left_hover_enabled, right_hover_enabled) = settings.effective_sidebar_hover_reveal();
 
         Self {
             runtime,
@@ -1092,8 +1092,8 @@ impl CollectivesShellView {
             sidebar_resizing: false,
             resize_drag_start_x: 0.0,
             resize_drag_start_width: sidebar_width,
-            hover_reveal: HoverRevealState::new(false, hover_enabled),
-            right_hover_reveal: HoverRevealState::new(true, hover_enabled),
+            hover_reveal: HoverRevealState::new(false, left_hover_enabled),
+            right_hover_reveal: HoverRevealState::new(true, right_hover_enabled),
             docked_sidebar_anim: PanelTransition::settled(true),
             peek_sidebar_anim: PanelTransition::settled(false),
             reference_panel_anim: PanelTransition::settled(false),
@@ -1444,16 +1444,17 @@ impl CollectivesShellView {
         self.startup_progress = store.startup.progress.clone();
         self.preload_status = store.file_cache.status().clone();
         self.theme_tokens = tokens;
-        let hover_enabled = store.settings.sidebar_hover_reveal.unwrap_or(true);
+        let (left_hover_enabled, right_hover_enabled) =
+            store.settings.effective_sidebar_hover_reveal();
         let was_peeking = self.hover_reveal.peeking;
         self.hover_reveal
-            .sync_collapsed(!self.sidebar_open, hover_enabled);
+            .sync_collapsed(!self.sidebar_open, left_hover_enabled);
         if was_peeking != self.hover_reveal.peeking {
             self.sync_peek_animation(cx);
         }
         let was_right_peeking = self.right_hover_reveal.peeking;
         self.right_hover_reveal
-            .sync_collapsed(!self.reference_panel_open, hover_enabled);
+            .sync_collapsed(!self.reference_panel_open, right_hover_enabled);
         if was_right_peeking != self.right_hover_reveal.peeking {
             self.sync_right_peek_animation(cx);
         }
