@@ -186,50 +186,11 @@
 | TASK-162 | [Remove left-sidebar search note content button](tasks/archive/TASK-162.md) | Done | 2026-12-25 |
 | TASK-163 | [Make Quick Notes companion window movable on Windows](tasks/archive/TASK-163.md) | Done | 2026-12-25 |
 | TASK-164 | [Reorganize and redesign Settings UI](tasks/archive/TASK-164.md) | Done | 2026-12-25 |
-| TASK-165 | Implement standalone HTML renderer with embedded CSS styling | On-Going | 2026-12-25 |
+| TASK-165 | [Implement standalone HTML renderer with embedded CSS styling](tasks/archive/TASK-165.md) | Done | 2026-12-25 |
 | TASK-166 | [Prevent dynamic sidebar auto-hide over popups and add file Rename/Delete to context menu](tasks/archive/TASK-166.md) | Done | 2026-12-25 |
+| TASK-167 | [Multi-threaded collection file preloading, bottom progress bar, and automatic memory release](tasks/archive/TASK-167.md) | Done | 2026-12-25 |
 
 ## Active
-
-## TASK-165 — Implement standalone HTML renderer with embedded CSS styling
-
-**State:** On-Going
-**Current Step:** Step 1 — Build HTML5 + embedded CSS parser/cascade engine (`html5ever` + `markup5ever_rcdom`) and native GPUI styled renderer with caching, interactive `<details>`, and inline `<svg>` support
-
-### Description
-Replace the plain unstyled `TextView::html` preview for standalone `.html`/`.htm` files with a full HTML5 + embedded CSS rendering engine supporting `<style>` blocks, inline `style="..."` attributes, CSS custom properties (`var(--...)`), CSS selectors & specificity cascade, flex/grid/block layout, colors & linear gradients, borders/radius/shadows, typography, tables, interactive `<details>`/`<summary>`, and inline `<svg>` rendering while preserving strict script-free sandboxing.
-
-### Scope
-- `crates/collectives-gpui/Cargo.toml`
-- `crates/collectives-gpui/src/editor/html_preview.rs`
-- `crates/collectives-gpui/src/editor/view.rs`
-- `crates/collectives-gpui/tests/editor_shell_interactive.rs`
-
-### Related
-- `TASK-135`, `TASK-139`, `TASK-147`, `TASK-153`, `docs/samples/orbital-mission-dashboard.html`
-
-### Requirements
-- [ ] Standalone `.html`/`.htm` in Read (`View`) mode parses HTML5 (`html5ever`) and embedded CSS (`<style>` blocks + inline `style="..."`), resolving CSS custom properties (`var(--...)`), selectors (tag, class, id, attribute, descendant/child/sibling combinators, `:root`, `:first-child`, `:last-child`, `:nth-child`), specificity, and inheritance
-- [ ] Renders styled GPUI layout & visuals: block/flex/inline-flex/inline-block/grid (`repeat(auto-fit, minmax(...))` & explicit columns), padding/margin/`margin: 0 auto`, colors & `linear-gradient(...)`, borders/radius/box-shadow, typography (`font-size`, `font-weight`, `text-align`, `text-transform`, `letter-spacing`, `line-height`, inline `<strong>`/`<em>`/`<code>`/`<kbd>`/`<a>`/`<span>`), styled tables (`thead`/`tbody`/`th`/`td`), interactive `<details>`/`<summary>`, and inline `<svg>` via GPUI `ImageFormat::Svg`
-- [ ] Strict sandbox security preserved: `<script>`, `<iframe>`, `<object>`, `<embed>`, inline `on*=` handlers, and `javascript:` URLs are stripped/never executed; HTML inside `.md` files is never rendered
-- [ ] Parsed/styled HTML tree is cached per document version so scrolling remains smooth; comprehensive unit & showcase (`orbital-mission-dashboard.html`) tests pass on Windows
-
-### Steps
-- [ ] Step 1 — Add `html5ever = "0.27"` and `markup5ever_rcdom = "0.3.0"` (already in `Cargo.lock`) to `crates/collectives-gpui/Cargo.toml` and build CSS parser, selector matcher, cascade, and GPUI styled renderer in `html_preview.rs` → verify: unit tests cover selectors, `var()`, gradients, grid/flex, tables, `<details>`, SVG, and sandbox stripping
-- [ ] Step 2 — Wire stateful cached `HtmlPreviewView` into `EditorView` for interactive `<details>` and zero per-frame re-parsing, and verify against `docs/samples/orbital-mission-dashboard.html` → verify: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build -p collectives-gpui` pass
-
-### Handoff
-- Branch: `GPUI`
-- Base commit: `45e6ec1`
-- Uncommitted files: none
-- Next action: Implement after `TASK-164` commits.
-- Blockers: none
-
-### Verification
-Not verified.
-
-### Log
-- 2026-12-25 — Created from user request.
 
 ## TASK-156 — Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations
 
