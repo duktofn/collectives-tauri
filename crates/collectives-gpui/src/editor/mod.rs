@@ -38,7 +38,9 @@ pub use highlight::{
     highlight_markdown_source, resolve_language_for_fence, resolve_language_for_path,
     syntect_language_token, tokenize_custom_grammar, uses_custom_highlighter,
 };
-pub use html_preview::{render_standalone_html_preview, sanitize_html_for_sandbox};
+pub use html_preview::{
+    HtmlPreviewDocument, parse_css_color, render_standalone_html_preview, sanitize_html_for_sandbox,
+};
 pub use markdown::{
     InlineFormattingSpan, InlineSpanKind, MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks,
     build_live_markdown_decorations, build_markdown_text_view, extract_outline_headings,

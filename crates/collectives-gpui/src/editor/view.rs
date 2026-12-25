@@ -32,7 +32,7 @@ use crate::editor::highlight::{
     collectives_highlighter_factory, resolve_language_for_path, syntect_language_token,
     uses_custom_highlighter,
 };
-use crate::editor::html_preview::render_standalone_html_preview;
+use crate::editor::html_preview::HtmlPreviewDocument;
 use crate::editor::markdown::{
     MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks,
     build_live_markdown_decorations_with_theme, build_markdown_text_view_cached,
@@ -308,6 +308,9 @@ pub struct EditorView {
 
     // Code block copy button temporary feedback (`1500ms`)
     copied_code_key: Option<String>,
+    // Cached parsed HTML5 + embedded CSS document & interactive `<details>` open state
+    html_preview_cache: Option<(u64, u64, HtmlPreviewDocument)>,
+    html_details_open: HashMap<usize, bool>,
     copy_reset_task: Option<Task<()>>,
 }
 
@@ -445,6 +448,8 @@ impl EditorView {
             wikilink_status_resolver: Arc::new(|_| WikiLinkStatus::Resolved),
             wikilink_preview: None,
             copied_code_key: None,
+            html_preview_cache: None,
+            html_details_open: HashMap::new(),
             copy_reset_task: None,
         }
     }
@@ -485,6 +490,8 @@ impl EditorView {
         self.chart_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
+        self.html_preview_cache = None;
+        self.html_details_open.clear();
         self.rebuild_derived_state();
         self.block_list_state.reset(self.list_item_count());
 
@@ -654,6 +661,8 @@ impl EditorView {
         self.chart_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
+        self.html_preview_cache = None;
+        self.html_details_open.clear();
         self.block_list_state.reset(self.list_item_count());
         cx.notify();
     }
@@ -2566,18 +2575,53 @@ impl EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_html_preview =
             is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode);
 
-        let main_surface: AnyElement = if let Some(html_el) = render_standalone_html_preview(
-            Some(self.file_kind),
-            self.file_path.as_deref(),
-            self.mode,
-            &self.source,
-            self.render_version,
-        ) {
-            html_el
+        let main_surface: AnyElement = if is_html_preview {
+            let source_hash = {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.source.hash(&mut h);
+                h.finish()
+            };
+            let needs_parse = match &self.html_preview_cache {
+                Some((ver, h, _)) => *ver != self.render_version || *h != source_hash,
+                None => true,
+            };
+            if needs_parse {
+                let parsed = HtmlPreviewDocument::parse(&self.source);
+                self.html_preview_cache = Some((self.render_version, source_hash, parsed));
+            }
+            let vp_w: f32 = window.viewport_size().width.into();
+            let weak_self = cx.entity().downgrade();
+            let on_toggle_details: std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)> =
+                std::rc::Rc::new(move |details_idx, _win, cx| {
+                    let _ = weak_self.update(cx, |this, cx| {
+                        let default_open = this
+                            .html_preview_cache
+                            .as_ref()
+                            .and_then(|(_, _, doc)| {
+                                doc.details_defaults().get(details_idx).copied()
+                            })
+                            .unwrap_or(false);
+                        let current = this
+                            .html_details_open
+                            .get(&details_idx)
+                            .copied()
+                            .unwrap_or(default_open);
+                        this.html_details_open.insert(details_idx, !current);
+                        cx.notify();
+                    });
+                });
+            let (_, _, doc) = self.html_preview_cache.as_ref().unwrap();
+            doc.render_to_gpui(
+                self.render_version,
+                vp_w.max(360.0),
+                &self.html_details_open,
+                Some(on_toggle_details),
+            )
         } else if self.file_kind == DocumentFileKind::Markdown {
             match self.mode {
                 EditorMode::EditRender => self.render_write_live_surface(cx),
