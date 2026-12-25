@@ -2,8 +2,8 @@
 //! right `Outline` & `Backlinks` reference panel, and root `CollectivesShellView`.
 
 use crate::actions::{
-    CloseActiveTab, ContentSearch, FormatDocument, NavigateBack, NavigateForward, NewNote,
-    OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, SaveDocument,
+    CloseActiveTab, ContentSearch, FindInDocument, FormatDocument, NavigateBack, NavigateForward,
+    NewNote, OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, SaveDocument,
     ToggleReferencePanel, ToggleSidebar,
 };
 use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
@@ -23,7 +23,7 @@ use crate::sidebar::collection_picker::{
 use crate::sidebar::file_tree::{
     FlattenTreeParams, FlattenedTreeRow, FolderRefChildReadiness, InlineTreeEdit, TreeCallbacks,
     TreeKeyAction, TreeRowKind, TreeTypeahead, display_file_name, display_folder_name,
-    ensure_picked_markdown_files_exist, flatten_entries, handle_tree_key,
+    ensure_picked_markdown_files_exist, flatten_entries, flatten_matching_entries, handle_tree_key,
 };
 use crate::sidebar::sidebar_view::{
     SidebarActionError, SidebarRenderProps, clamp_sidebar_width, render_sidebar,
@@ -33,7 +33,8 @@ use crate::types::{
     BacklinkItem, DocumentFileKind, EditorMode, NoticeBanner, NoticeSeverity, OutlineHeading,
     SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, Decorations, Div, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
@@ -62,6 +63,74 @@ pub const SIDEBAR_ANIMATION_DURATION: Duration = Duration::from_millis(200);
 pub const MAX_OUTLINE_HEADINGS: usize = 500;
 /// Maximum backlinks shown in the Backlinks tab (`Editor.tsx`).
 pub const MAX_BACKLINKS: usize = 100;
+/// Maximum in-document `Ctrl+F` matches rendered in the Outline panel.
+pub const MAX_DOCUMENT_SEARCH_MATCHES: usize = 500;
+
+/// Single in-document match produced by the right sidebar `Ctrl+F` search bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSearchMatch {
+    pub line: usize,
+    pub column_utf16: usize,
+    pub snippet: String,
+    pub match_range: std::ops::Range<usize>,
+}
+
+/// Case-insensitive Unicode-safe in-document search (`Ctrl+F`) returning up to 500 matches.
+pub fn search_in_document(content: &str, query: &str) -> Vec<DocumentSearchMatch> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (line_idx, raw_line) in content.lines().enumerate() {
+        if matches.len() >= MAX_DOCUMENT_SEARCH_MATCHES {
+            break;
+        }
+        let mut lower_chars: Vec<(usize, usize, char)> = Vec::new();
+        for (b_idx, ch) in raw_line.char_indices() {
+            let b_end = b_idx + ch.len_utf8();
+            for lc in ch.to_lowercase() {
+                lower_chars.push((b_idx, b_end, lc));
+            }
+        }
+        if lower_chars.len() < needle_chars.len() {
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos + needle_chars.len() <= lower_chars.len() {
+            if matches.len() >= MAX_DOCUMENT_SEARCH_MATCHES {
+                break;
+            }
+            let matched = needle_chars
+                .iter()
+                .enumerate()
+                .all(|(k, &nc)| lower_chars[pos + k].2 == nc);
+            if matched {
+                let start_byte = lower_chars[pos].0;
+                let end_byte = lower_chars[pos + needle_chars.len() - 1].1;
+                let column_utf16 = raw_line[..start_byte].encode_utf16().count();
+                let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+                let snippet = raw_line.trim().to_string();
+                let m_start = start_byte.saturating_sub(trimmed_start).min(snippet.len());
+                let m_end = end_byte.saturating_sub(trimmed_start).min(snippet.len());
+                matches.push(DocumentSearchMatch {
+                    line: line_idx + 1,
+                    column_utf16,
+                    snippet,
+                    match_range: m_start..m_end,
+                });
+                pos += needle_chars.len();
+            } else {
+                pos += 1;
+            }
+        }
+    }
+    matches
+}
 
 /// Cubic ease-out interpolation curve `1 - (1 - t)^3`, clamped to `[0.0, 1.0]`.
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -395,7 +464,7 @@ pub fn filter_backlinks(items: Vec<BacklinkItem>, current_path: Option<&str>) ->
         .collect()
 }
 
-/// Render the collapsible right-hand `Outline` / `Backlinks` reference panel island.
+/// Render the collapsible & dynamic hover-reveal right-hand `Outline` / `Backlinks` + `Ctrl+F` search panel island.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reference_panel(
     active_tab: ReferencePanelTab,
@@ -403,11 +472,16 @@ pub fn render_reference_panel(
     backlinks: &[BacklinkItem],
     backlinks_loading: bool,
     backlinks_error: Option<&str>,
+    doc_search_input: Option<&Entity<InputState>>,
+    doc_search_query: &str,
+    doc_search_matches: &[DocumentSearchMatch],
+    doc_search_active_index: usize,
     overlay: bool,
     palette: ShellPalette,
-    on_close: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
     on_select_tab: Rc<dyn Fn(ReferencePanelTab, &mut Window, &mut gpui_kit::App)>,
     on_jump_heading: Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>,
+    on_clear_doc_search: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    on_jump_search_match: Rc<dyn Fn(usize, DocumentSearchMatch, &mut Window, &mut gpui_kit::App)>,
     on_refresh_backlinks: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
     on_open_backlink: Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>,
 ) -> AnyElement {
@@ -417,36 +491,93 @@ pub fn render_reference_panel(
         REFERENCE_PANEL_WIDTH
     };
 
-    let header = div()
-        .w_full()
-        .min_h(px(56.0))
-        .p(px(16.0))
-        .border_b_1()
+    let search_has_text = !doc_search_query.is_empty();
+    let search_active = !doc_search_query.trim().is_empty();
+    let search_input_el: AnyElement = if let Some(input_entity) = doc_search_input {
+        Input::new(input_entity)
+            .xsmall()
+            .appearance(false)
+            .bordered(false)
+            .w_full()
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(12.0))
+            .text_color(rgb(palette.text_muted))
+            .child("Search in file…")
+            .into_any_element()
+    };
+
+    let mut search_box = div()
+        .id("reference-doc-search-box")
+        .flex_1()
+        .min_w_0()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .border_1()
         .border_color(rgb(palette.border))
+        .bg(rgb(palette.bg_primary))
         .flex()
         .items_center()
-        .justify_between()
-        .child(
+        .gap(px(5.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(ui_icon(UiIcon::Search, 13.0, palette.text_muted))
+        .child(div().flex_1().min_w_0().child(search_input_el));
+
+    if search_active {
+        let count_label = if doc_search_matches.is_empty() {
+            "0".to_string()
+        } else {
+            let cur = doc_search_active_index.min(doc_search_matches.len().saturating_sub(1)) + 1;
+            format!("{cur}/{}", doc_search_matches.len())
+        };
+        search_box = search_box.child(
             div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.text_primary))
-                .child("This note"),
-        )
-        .child(
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(rgb(palette.text_muted))
+                .child(SharedString::from(count_label)),
+        );
+    }
+
+    if search_has_text {
+        let on_clear = on_clear_doc_search.clone();
+        search_box = search_box.child(
             div()
-                .id("reference-panel-close")
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded(px(6.0))
+                .id("reference-doc-search-clear")
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(palette.bg_hover)))
-                .on_click(move |ev, win, cx| on_close(ev, win, cx))
-                .child(ui_icon(UiIcon::Close, 16.0, palette.text_secondary)),
+                .on_click(move |ev, win, cx| {
+                    cx.stop_propagation();
+                    on_clear(ev, win, cx);
+                })
+                .child(ui_icon(UiIcon::Close, 11.0, palette.text_muted)),
         );
+    }
+
+    let header = div()
+        .id("reference-panel-top-bar")
+        .w_full()
+        .h(px(40.0))
+        .flex_shrink_0()
+        .px(px(8.0))
+        .border_b_1()
+        .border_color(rgb(palette.border))
+        .flex()
+        .items_center()
+        .child(search_box);
 
     let tab_btn = |id: &'static str, tab: ReferencePanelTab, label: &'static str| {
         let is_active = active_tab == tab;
@@ -454,7 +585,7 @@ pub fn render_reference_panel(
         div()
             .id(id)
             .flex_1()
-            .min_h(px(32.0))
+            .min_h(px(30.0))
             .rounded(px(5.0))
             .flex()
             .items_center()
@@ -507,7 +638,100 @@ pub fn render_reference_panel(
                 .flex()
                 .flex_col()
                 .gap(px(3.0));
-            if headings.is_empty() {
+            if search_active {
+                if doc_search_matches.is_empty() {
+                    let q = doc_search_query.trim().to_string();
+                    list = list.child(
+                        div()
+                            .p(px(8.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.text_muted))
+                            .child(SharedString::from(format!("No matches for “{q}”."))),
+                    );
+                } else {
+                    let active_ix =
+                        doc_search_active_index.min(doc_search_matches.len().saturating_sub(1));
+                    for (idx, m) in doc_search_matches.iter().enumerate() {
+                        let is_selected = idx == active_ix;
+                        let m_clone = m.clone();
+                        let on_jump = on_jump_search_match.clone();
+                        let snippet = &m.snippet;
+                        let start = m.match_range.start.min(snippet.len());
+                        let end = m.match_range.end.min(snippet.len()).max(start);
+                        let (before, matched, after) = if snippet.is_char_boundary(start)
+                            && snippet.is_char_boundary(end)
+                            && start < end
+                        {
+                            (
+                                snippet[..start].to_string(),
+                                snippet[start..end].to_string(),
+                                snippet[end..].to_string(),
+                            )
+                        } else {
+                            (snippet.clone(), String::new(), String::new())
+                        };
+                        let mut row = div()
+                            .id(SharedString::from(format!("doc-search-match-{idx}")))
+                            .w_full()
+                            .min_h(px(32.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(rgb(palette.text_secondary))
+                            .hover(move |s| {
+                                s.bg(rgb(palette.bg_hover))
+                                    .text_color(rgb(palette.text_primary))
+                            })
+                            .on_click(move |_ev, win, cx| {
+                                on_jump(idx, m_clone.clone(), win, cx);
+                            });
+                        if is_selected {
+                            row = row
+                                .bg(rgb(palette.accent_subtle_bg))
+                                .text_color(rgb(palette.text_primary));
+                        }
+                        let mut text_el = div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .flex()
+                            .items_center();
+                        if !before.is_empty() {
+                            text_el = text_el.child(SharedString::from(before));
+                        }
+                        if !matched.is_empty() {
+                            text_el = text_el.child(
+                                div()
+                                    .px(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(palette.accent_pill_bg))
+                                    .text_color(rgb(palette.accent))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(SharedString::from(matched)),
+                            );
+                        }
+                        if !after.is_empty() {
+                            text_el = text_el.child(SharedString::from(after));
+                        }
+                        list = list.child(
+                            row.child(text_el).child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.text_muted))
+                                    .child(SharedString::from(m.line.to_string())),
+                            ),
+                        );
+                    }
+                }
+            } else if headings.is_empty() {
                 list = list.child(
                     div()
                         .p(px(8.0))
@@ -715,6 +939,7 @@ pub struct ShellCallbacks {
     pub on_refresh_render: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_format_document: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_jump_heading: Option<Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>>,
+    pub on_jump_search_match: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut gpui_kit::App)>>,
     pub on_open_backlink: Option<Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>>,
     pub on_review_recovery: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_review_move_prompt: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
@@ -767,14 +992,25 @@ pub struct CollectivesShellView {
     resize_drag_start_x: f32,
     resize_drag_start_width: f32,
     hover_reveal: HoverRevealState,
+    right_hover_reveal: HoverRevealState,
     docked_sidebar_anim: PanelTransition,
     peek_sidebar_anim: PanelTransition,
     reference_panel_anim: PanelTransition,
+    peek_reference_anim: PanelTransition,
     animation_task: Option<Task<()>>,
     collection_picker_open: bool,
     inline_edit: Option<InlineTreeEdit>,
     inline_edit_input: Option<Entity<InputState>>,
     _inline_edit_sub: Option<Subscription>,
+    file_search_input: Option<Entity<InputState>>,
+    file_search_query: String,
+    _file_search_sub: Option<Subscription>,
+    doc_search_input: Option<Entity<InputState>>,
+    doc_search_query: String,
+    doc_search_matches: Vec<DocumentSearchMatch>,
+    doc_search_active_index: usize,
+    active_document_content: String,
+    _doc_search_sub: Option<Subscription>,
     sidebar_error: Option<SidebarActionError>,
     recovery_draft_count: usize,
     show_move_reminder: bool,
@@ -851,14 +1087,25 @@ impl CollectivesShellView {
             resize_drag_start_x: 0.0,
             resize_drag_start_width: sidebar_width,
             hover_reveal: HoverRevealState::new(false, hover_enabled),
+            right_hover_reveal: HoverRevealState::new(true, hover_enabled),
             docked_sidebar_anim: PanelTransition::settled(true),
             peek_sidebar_anim: PanelTransition::settled(false),
             reference_panel_anim: PanelTransition::settled(false),
+            peek_reference_anim: PanelTransition::settled(false),
             animation_task: None,
             collection_picker_open: false,
             inline_edit: None,
             inline_edit_input: None,
             _inline_edit_sub: None,
+            file_search_input: None,
+            file_search_query: String::new(),
+            _file_search_sub: None,
+            doc_search_input: None,
+            doc_search_query: String::new(),
+            doc_search_matches: Vec::new(),
+            doc_search_active_index: 0,
+            active_document_content: String::new(),
+            _doc_search_sub: None,
             sidebar_error: None,
             recovery_draft_count: 0,
             show_move_reminder: false,
@@ -892,6 +1139,137 @@ impl CollectivesShellView {
         {
             self.tab_scroll_handle.scroll_to_item(idx);
         }
+    }
+
+    fn ensure_search_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_search_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search Files…"));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |this, state, event: &InputEvent, _win, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if this.file_search_query != val {
+                            this.file_search_query = val;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Focus => {
+                        this.hover_reveal.sidebar_input_focused = true;
+                    }
+                    InputEvent::Blur => {
+                        this.hover_reveal.sidebar_input_focused = false;
+                    }
+                    InputEvent::PressEnter { .. } => {}
+                },
+            );
+            self.file_search_input = Some(input);
+            self._file_search_sub = Some(sub);
+        }
+
+        if self.doc_search_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in file…"));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |this, state, event: &InputEvent, win, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if this.doc_search_query != val {
+                            this.doc_search_query = val;
+                            this.doc_search_active_index = 0;
+                            this.reference_tab = ReferencePanelTab::Outline;
+                            this.recompute_doc_search_matches();
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        if !this.doc_search_matches.is_empty() {
+                            let len = this.doc_search_matches.len();
+                            this.doc_search_active_index = if *shift {
+                                this.doc_search_active_index
+                                    .checked_sub(1)
+                                    .unwrap_or(len - 1)
+                            } else {
+                                (this.doc_search_active_index + 1) % len
+                            };
+                            let m = this.doc_search_matches[this.doc_search_active_index].clone();
+                            if let Some(cb) = this.callbacks.on_jump_search_match.clone() {
+                                cb(m.line, m.column_utf16, win, cx);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Focus => {
+                        this.right_hover_reveal.sidebar_input_focused = true;
+                    }
+                    InputEvent::Blur => {
+                        this.right_hover_reveal.sidebar_input_focused = false;
+                    }
+                },
+            );
+            self.doc_search_input = Some(input);
+            self._doc_search_sub = Some(sub);
+        }
+    }
+
+    fn recompute_doc_search_matches(&mut self) {
+        if self.doc_search_query.trim().is_empty() {
+            self.doc_search_matches.clear();
+            self.doc_search_active_index = 0;
+        } else {
+            self.doc_search_matches =
+                search_in_document(&self.active_document_content, &self.doc_search_query);
+            if self.doc_search_matches.is_empty() {
+                self.doc_search_active_index = 0;
+            } else {
+                self.doc_search_active_index = self
+                    .doc_search_active_index
+                    .min(self.doc_search_matches.len() - 1);
+            }
+        }
+    }
+
+    fn clear_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_search_query.clear();
+        if let Some(input) = &self.file_search_input {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn clear_doc_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc_search_query.clear();
+        self.doc_search_matches.clear();
+        self.doc_search_active_index = 0;
+        if let Some(input) = &self.doc_search_input {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Update live document text used by the right sidebar `Ctrl+F` search bar.
+    pub fn set_active_document_content(&mut self, content: String, cx: &mut Context<Self>) {
+        if self.active_document_content == content {
+            return;
+        }
+        self.active_document_content = content;
+        if !self.doc_search_query.trim().is_empty() {
+            self.recompute_doc_search_matches();
+            cx.notify();
+        }
+    }
+
+    /// Redirect `Ctrl+F` to open the right sidebar and focus its in-document search input.
+    pub fn focus_document_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_search_inputs(window, cx);
+        self.reference_tab = ReferencePanelTab::Outline;
+        self.set_reference_panel_open(true, cx);
+        if let Some(input) = self.doc_search_input.clone() {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
     }
 
     fn start_inline_edit(
@@ -1049,6 +1427,10 @@ impl CollectivesShellView {
         self.recovery_draft_count = store.pending_recovery_drafts.len();
         self.show_move_reminder = store.collections.move_prompt.is_some();
         self.outline_headings = store.navigation.active_outline.clone();
+        self.active_document_content = store.document.current_content.clone();
+        if !self.doc_search_query.trim().is_empty() {
+            self.recompute_doc_search_matches();
+        }
         self.backlinks = filter_backlinks(
             store.navigation.active_backlinks.clone(),
             self.open_file_path.as_deref(),
@@ -1061,6 +1443,12 @@ impl CollectivesShellView {
             .sync_collapsed(!self.sidebar_open, hover_enabled);
         if was_peeking != self.hover_reveal.peeking {
             self.sync_peek_animation(cx);
+        }
+        let was_right_peeking = self.right_hover_reveal.peeking;
+        self.right_hover_reveal
+            .sync_collapsed(!self.reference_panel_open, hover_enabled);
+        if was_right_peeking != self.right_hover_reveal.peeking {
+            self.sync_right_peek_animation(cx);
         }
         self.notice = store.notice.clone();
 
@@ -1126,6 +1514,7 @@ impl CollectivesShellView {
 
     pub fn set_modal_open(&mut self, open: bool) {
         self.hover_reveal.modal_open = open;
+        self.right_hover_reveal.modal_open = open;
     }
 
     pub fn set_recovery_draft_count(&mut self, count: usize, cx: &mut Context<Self>) {
@@ -1195,6 +1584,7 @@ impl CollectivesShellView {
         self.docked_sidebar_anim.is_animating()
             || self.peek_sidebar_anim.is_animating()
             || self.reference_panel_anim.is_animating()
+            || self.peek_reference_anim.is_animating()
     }
 
     fn ensure_animation_loop(&mut self, cx: &mut Context<Self>) {
@@ -1212,7 +1602,8 @@ impl CollectivesShellView {
                         let a = this.docked_sidebar_anim.advance(now);
                         let b = this.peek_sidebar_anim.advance(now);
                         let c = this.reference_panel_anim.advance(now);
-                        let active = a || b || c;
+                        let d = this.peek_reference_anim.advance(now);
+                        let active = a || b || c || d;
                         if !active {
                             this.animation_task = None;
                         }
@@ -1236,15 +1627,34 @@ impl CollectivesShellView {
         }
     }
 
+    fn sync_right_peek_animation(&mut self, cx: &mut Context<Self>) {
+        if self.peek_reference_anim.set_target(
+            !self.reference_panel_open && self.right_hover_reveal.peeking,
+            Instant::now(),
+        ) {
+            self.ensure_animation_loop(cx);
+        }
+    }
+
     pub fn set_reference_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.reference_panel_open == open {
             return;
         }
         self.reference_panel_open = open;
+        self.right_hover_reveal.sync_collapsed(
+            !self.reference_panel_open,
+            self.right_hover_reveal.hover_enabled,
+        );
         if self.reference_panel_open && self.reference_tab == ReferencePanelTab::Backlinks {
             self.refresh_backlinks(cx);
         }
-        if self.reference_panel_anim.set_target(open, Instant::now()) {
+        let now = Instant::now();
+        let started_docked = self.reference_panel_anim.set_target(open, now);
+        let started_peek = self.peek_reference_anim.set_target(
+            !self.reference_panel_open && self.right_hover_reveal.peeking,
+            now,
+        );
+        if started_docked || started_peek {
             self.ensure_animation_loop(cx);
         }
         cx.notify();
@@ -1391,7 +1801,7 @@ impl CollectivesShellView {
         let Some(col) = self.active_collection() else {
             return Vec::new();
         };
-        flatten_entries(&FlattenTreeParams {
+        let params = FlattenTreeParams {
             entries: &col.entries,
             expanded_ids: &self.expanded_ids,
             broken_ids: &self.broken_ids,
@@ -1401,7 +1811,12 @@ impl CollectivesShellView {
             selected_entry_id: self.selected_entry_id.as_deref(),
             open_file_path: self.open_file_path.as_deref(),
             focused_row_id: self.focused_row_id.as_deref(),
-        })
+        };
+        if self.file_search_query.trim().is_empty() {
+            flatten_entries(&params)
+        } else {
+            flatten_matching_entries(&params, &self.file_search_query)
+        }
     }
 
     fn switch_collection(&mut self, collection_id: String, cx: &mut Context<Self>) {
@@ -1591,6 +2006,47 @@ impl CollectivesShellView {
         .detach();
     }
 
+    fn schedule_right_hover_timer(
+        &mut self,
+        reveal: bool,
+        viewport_h: f32,
+        gap: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = if reveal {
+            self.right_hover_reveal.reveal_generation
+        } else {
+            self.right_hover_reveal.hide_generation
+        };
+        let delay = if reveal {
+            HOVER_REVEAL_DELAY
+        } else {
+            HOVER_HIDE_DELAY
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                let changed = if reveal {
+                    view.right_hover_reveal
+                        .complete_reveal(generation, viewport_h)
+                } else {
+                    view.right_hover_reveal.complete_hide(
+                        generation,
+                        viewport_h,
+                        REFERENCE_PANEL_WIDTH + gap,
+                        40.0 + gap,
+                        (viewport_h - gap).max(40.0),
+                    )
+                };
+                if changed {
+                    view.sync_right_peek_animation(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn handle_pointer_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -1607,8 +2063,9 @@ impl CollectivesShellView {
             return;
         }
 
+        let vw: f32 = window.viewport_size().width.into();
         let vh: f32 = window.viewport_size().height.into();
-        let gap = island_gap_for_viewport(window.viewport_size().width.into());
+        let gap = island_gap_for_viewport(vw);
         if let Some(reveal) = self.hover_reveal.on_pointer_move(
             x,
             y,
@@ -1618,6 +2075,17 @@ impl CollectivesShellView {
             vh - gap,
         ) {
             self.schedule_hover_timer(reveal, vh, gap, cx);
+        }
+        let mirrored_x = (vw - x).max(0.0);
+        if let Some(reveal) = self.right_hover_reveal.on_pointer_move(
+            mirrored_x,
+            y,
+            vh,
+            REFERENCE_PANEL_WIDTH + gap,
+            40.0 + gap,
+            vh - gap,
+        ) {
+            self.schedule_right_hover_timer(reveal, vh, gap, cx);
         }
     }
 
@@ -1647,6 +2115,12 @@ impl CollectivesShellView {
             if !self.sidebar_open && self.hover_reveal.peeking {
                 self.hover_reveal.force_hide();
                 self.sync_peek_animation(cx);
+                cx.notify();
+                return;
+            }
+            if !self.reference_panel_open && self.right_hover_reveal.peeking {
+                self.right_hover_reveal.force_hide();
+                self.sync_right_peek_animation(cx);
                 cx.notify();
                 return;
             }
@@ -2448,7 +2922,6 @@ impl CollectivesShellView {
         render_sidebar(SidebarRenderProps {
             palette,
             width: self.sidebar_width,
-            is_pinned: self.sidebar_open,
             is_resizing: self.sidebar_resizing,
             has_active_collection: self.active_collection().is_some(),
             active_collection_name: active_col_name,
@@ -2460,19 +2933,13 @@ impl CollectivesShellView {
             action_error: self.sidebar_error.as_ref(),
             inline_edit: self.inline_edit.as_ref(),
             inline_edit_input: self.inline_edit_input.as_ref(),
+            file_search_input: self.file_search_input.as_ref(),
+            file_search_query: &self.file_search_query,
             tree_focus_handle: self.tree_focus_handle.as_ref(),
             tree_rows,
             tree_scroll_handle: &self.tree_scroll_handle,
             on_new_note: {
                 let cb = self.callbacks.on_new_note.clone();
-                Rc::new(move |_ev, win, cx| {
-                    if let Some(f) = &cb {
-                        f(win, cx);
-                    }
-                })
-            },
-            on_quick_open: {
-                let cb = self.callbacks.on_quick_open.clone();
                 Rc::new(move |_ev, win, cx| {
                     if let Some(f) = &cb {
                         f(win, cx);
@@ -2487,15 +2954,10 @@ impl CollectivesShellView {
                     }
                 })
             },
-            on_pin_sidebar: {
+            on_clear_file_search: {
                 let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
-                    let _ = v.update(cx, |this, cx| {
-                        this.sidebar_open = true;
-                        this.hover_reveal
-                            .sync_collapsed(false, this.hover_reveal.hover_enabled);
-                        cx.notify();
-                    });
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| this.clear_file_search(win, cx));
                 })
             },
             on_add_files: {
@@ -2726,16 +3188,12 @@ impl CollectivesShellView {
             &self.backlinks,
             self.backlinks_loading,
             self.backlinks_error.as_deref(),
+            self.doc_search_input.as_ref(),
+            &self.doc_search_query,
+            &self.doc_search_matches,
+            self.doc_search_active_index,
             overlay,
             palette,
-            {
-                let v = view.clone();
-                Rc::new(move |_ev, _win, cx| {
-                    let _ = v.update(cx, |this, cx| {
-                        this.set_reference_panel_open(false, cx);
-                    });
-                })
-            },
             {
                 let v = view.clone();
                 Rc::new(move |tab, _win, cx| {
@@ -2754,6 +3212,24 @@ impl CollectivesShellView {
                     if let Some(f) = &cb {
                         f(heading, win, cx);
                     }
+                })
+            },
+            {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| this.clear_doc_search(win, cx));
+                })
+            },
+            {
+                let v = view.clone();
+                Rc::new(move |idx, item: DocumentSearchMatch, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.doc_search_active_index = idx;
+                        if let Some(cb) = this.callbacks.on_jump_search_match.clone() {
+                            cb(item.line, item.column_utf16, win, cx);
+                        }
+                        cx.notify();
+                    });
                 })
             },
             {
@@ -2826,6 +3302,9 @@ impl CollectivesShellView {
             if let Some(cb) = &this.callbacks.on_content_search {
                 cb(win, cx);
             }
+        }))
+        .on_action(cx.listener(|this, _: &FindInDocument, win, cx| {
+            this.focus_document_search(win, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
             if let Some(cb) = &this.callbacks.on_open_settings {
@@ -2940,6 +3419,7 @@ impl CollectivesShellView {
 
 impl Render for CollectivesShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_search_inputs(window, cx);
         let palette = ShellPalette::from_tokens(&self.theme_tokens);
         let viewport_w: f32 = window.viewport_size().width.into();
         let gap = island_gap_for_viewport(viewport_w);
@@ -3076,7 +3556,10 @@ impl Render for CollectivesShellView {
 
         workspace_row = workspace_row.child(main_island);
 
-        if self.reference_panel_anim.is_visible() && is_markdown {
+        let docked_ref_visible = self.reference_panel_anim.is_visible();
+        let peek_ref_visible = !self.reference_panel_open && self.peek_reference_anim.is_visible();
+
+        if docked_ref_visible {
             let p = self.reference_panel_anim.current.clamp(0.0, 1.0);
             let overlay = viewport_w <= 680.0;
             let ref_panel = self.build_shell_reference_panel(overlay, palette, cx);
@@ -3103,6 +3586,85 @@ impl Render for CollectivesShellView {
                         .flex_shrink_0()
                         .overflow_hidden()
                         .opacity(p)
+                        .child(ref_panel),
+                );
+            }
+        }
+
+        // Dynamic hover-reveal right sidebar edge trigger & peeking overlay (mirrors left sidebar)
+        if !self.reference_panel_open {
+            if self.right_hover_reveal.enabled() {
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("reference-hover-edge")
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(HOVER_EDGE_WIDTH))
+                        .bg(transparent_black())
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            if !*hovered
+                                || this.reference_panel_open
+                                || !this.right_hover_reveal.enabled()
+                            {
+                                return;
+                            }
+                            let vh: f32 = window.viewport_size().height.into();
+                            let gap = island_gap_for_viewport(window.viewport_size().width.into());
+                            if let Some(reveal) = this.right_hover_reveal.on_pointer_move(
+                                1.0,
+                                (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                vh,
+                                REFERENCE_PANEL_WIDTH + gap,
+                                40.0 + gap,
+                                vh - gap,
+                            ) {
+                                this.schedule_right_hover_timer(reveal, vh, gap, cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(Self::handle_pointer_move)),
+                );
+            }
+            if peek_ref_visible {
+                let p = self.peek_reference_anim.current.clamp(0.0, 1.0);
+                let ref_panel = self.build_shell_reference_panel(false, palette, cx);
+                let slide_right = gap - (1.0 - p) * (REFERENCE_PANEL_WIDTH + gap + 12.0);
+                workspace_row = workspace_row.child(
+                    div()
+                        .id("reference-hover-overlay")
+                        .absolute()
+                        .right(px(slide_right))
+                        .top(px(gap))
+                        .bottom(px(gap))
+                        .opacity(p)
+                        .shadow_lg()
+                        .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                            if this.reference_panel_open {
+                                return;
+                            }
+                            if *hovered {
+                                this.right_hover_reveal.hide_generation =
+                                    this.right_hover_reveal.hide_generation.wrapping_add(1);
+                            } else if this.right_hover_reveal.peeking
+                                && !this.right_hover_reveal.is_suppressed()
+                            {
+                                let vh: f32 = window.viewport_size().height.into();
+                                let gap =
+                                    island_gap_for_viewport(window.viewport_size().width.into());
+                                if let Some(reveal) = this.right_hover_reveal.on_pointer_move(
+                                    REFERENCE_PANEL_WIDTH + gap + 32.0,
+                                    (vh * 0.5).clamp(48.0, vh.max(48.0)),
+                                    vh,
+                                    REFERENCE_PANEL_WIDTH + gap,
+                                    40.0 + gap,
+                                    vh - gap,
+                                ) {
+                                    this.schedule_right_hover_timer(reveal, vh, gap, cx);
+                                }
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(Self::handle_pointer_move))
                         .child(ref_panel),
                 );
             }
@@ -3226,19 +3788,29 @@ impl Render for CollectivesShellView {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, win, cx| {
                     if this.collection_picker_open {
                         this.collection_picker_open = false;
                         this.hover_reveal.menu_open = false;
                         cx.notify();
                     }
-                    if !this.sidebar_open && this.hover_reveal.peeking {
-                        let x: f32 = ev.position.x.into();
-                        if x > this.sidebar_width + 20.0 {
-                            this.hover_reveal.force_hide();
-                            this.sync_peek_animation(cx);
-                            cx.notify();
-                        }
+                    let x: f32 = ev.position.x.into();
+                    let vw: f32 = win.viewport_size().width.into();
+                    if !this.sidebar_open
+                        && this.hover_reveal.peeking
+                        && x > this.sidebar_width + 20.0
+                    {
+                        this.hover_reveal.force_hide();
+                        this.sync_peek_animation(cx);
+                        cx.notify();
+                    }
+                    if !this.reference_panel_open
+                        && this.right_hover_reveal.peeking
+                        && x < vw - REFERENCE_PANEL_WIDTH - 20.0
+                    {
+                        this.right_hover_reveal.force_hide();
+                        this.sync_right_peek_animation(cx);
+                        cx.notify();
                     }
                 }),
             )
@@ -3368,5 +3940,54 @@ Subtitle
         assert_eq!(island_gap_for_viewport(1200.0), 12.0);
         assert_eq!(island_gap_for_viewport(900.0), 8.0);
         assert_eq!(island_gap_for_viewport(640.0), 8.0);
+    }
+
+    #[test]
+    fn search_in_document_handles_unicode_and_multiple_matches() {
+        let doc = "Kiểm tra Outline ở đây\n  Another outline and OUTLINE line\nNo hit";
+        let hits = search_in_document(doc, "outline");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(&hits[0].snippet[hits[0].match_range.clone()], "Outline");
+        assert_eq!(hits[1].line, 2);
+        assert_eq!(&hits[1].snippet[hits[1].match_range.clone()], "outline");
+        assert_eq!(hits[2].line, 2);
+        assert_eq!(&hits[2].snippet[hits[2].match_range.clone()], "OUTLINE");
+
+        let vn = search_in_document(doc, "kiểm");
+        assert_eq!(vn.len(), 1);
+        assert_eq!(&vn[0].snippet[vn[0].match_range.clone()], "Kiểm");
+
+        assert!(search_in_document(doc, "   ").is_empty());
+    }
+
+    #[test]
+    fn right_hover_reveal_mirrors_viewport_right_edge() {
+        let mut right_hr = HoverRevealState::new(true, true);
+        let vw = 1280.0_f32;
+        let vh = 800.0_f32;
+        // Pointer 6px from right edge triggers reveal
+        assert_eq!(
+            right_hr.on_pointer_move((vw - 1274.0).max(0.0), 240.0, vh, 272.0, 52.0, 788.0),
+            Some(true)
+        );
+        let rev_gen = right_hr.reveal_generation;
+        assert!(right_hr.complete_reveal(rev_gen, vh));
+        assert!(right_hr.peeking);
+
+        // Pointer inside right panel stays open
+        assert_eq!(
+            right_hr.on_pointer_move((vw - 1100.0).max(0.0), 240.0, vh, 272.0, 52.0, 788.0),
+            None
+        );
+
+        // Pointer moving back to center schedules hide
+        assert_eq!(
+            right_hr.on_pointer_move((vw - 500.0).max(0.0), 240.0, vh, 272.0, 52.0, 788.0),
+            Some(false)
+        );
+        let hide_gen = right_hr.hide_generation;
+        assert!(right_hr.complete_hide(hide_gen, vh, 272.0, 52.0, 788.0));
+        assert!(!right_hr.peeking);
     }
 }

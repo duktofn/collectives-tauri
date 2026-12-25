@@ -48,6 +48,7 @@ use crate::editor::wikilink::{
     WIKILINK_URI_PREFIX, WikiLinkPreviewData, WikiLinkStatus, WikiLinkToken, decode_wikilink_href,
     find_fragment_line, preprocess_markdown_for_text_view,
 };
+use crate::shell::icons::UiIcon;
 use crate::types::{
     DocumentFileKind, EditorMode, OutlineHeading, ThemeTokens, WikiLinkFragment, is_html_file_path,
     is_html_preview_mode,
@@ -59,7 +60,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -292,7 +293,7 @@ impl EditorView {
 
         let source_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
-                .searchable(true)
+                .searchable(false)
                 .soft_wrap(false)
                 .line_number(true)
                 .placeholder("Start writing…");
@@ -466,7 +467,7 @@ impl EditorView {
         if needs_custom != self.source_editor_uses_custom_factory {
             let new_source_editor = cx.new(|cx| {
                 let mut state = EditorState::new(window, cx)
-                    .searchable(true)
+                    .searchable(false)
                     .soft_wrap(false)
                     .line_number(true)
                     .placeholder("Start writing…");
@@ -1937,9 +1938,14 @@ impl EditorView {
             .children(modes.into_iter().enumerate().map(|(idx, spec)| {
                 let active = is_non_html_code || self.mode == spec.mode;
                 let target_mode = spec.mode;
+                let icon_path = match spec.mode {
+                    EditorMode::View => UiIcon::Eye.asset_path(),
+                    EditorMode::EditRender => UiIcon::PenLine.asset_path(),
+                    EditorMode::EditSource => UiIcon::CodeXml.asset_path(),
+                };
                 let mut btn = Button::new(("editor-mode", idx))
                     .small()
-                    .label(spec.label)
+                    .icon(Icon::default().path(icon_path))
                     .tooltip(spec.label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();

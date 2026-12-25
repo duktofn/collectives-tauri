@@ -6,6 +6,7 @@ gpui_kit::actions!(
         Quit,
         QuickOpen,
         ContentSearch,
+        FindInDocument,
         NewNote,
         CloseActiveTab,
         NavigateBack,
@@ -45,6 +46,9 @@ pub fn register_keybindings(cx: &mut App) {
         // Global workspace navigation & shell shortcuts
         KeyBinding::new("ctrl-p", QuickOpen, None),
         KeyBinding::new("ctrl-shift-f", ContentSearch, None),
+        KeyBinding::new("ctrl-f", FindInDocument, None),
+        KeyBinding::new("ctrl-f", FindInDocument, Some("Input")),
+        KeyBinding::new("ctrl-f", FindInDocument, Some("Editor")),
         KeyBinding::new("ctrl-n", NewNote, None),
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("alt-left", NavigateBack, None),

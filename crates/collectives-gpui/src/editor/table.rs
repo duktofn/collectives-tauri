@@ -3,10 +3,11 @@
 //! and `gpui_kit::component::input::{Input, InputState}`.
 
 use crate::editor::commands::all_line_bounds;
+use crate::shell::icons::UiIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
@@ -1187,7 +1188,7 @@ impl Render for InteractiveTableWidget {
             div().w_full().child(table_el).into_any_element()
         };
 
-        // Hover structural toolbar (`+`/`−` row/column & alignment) — Write mode ONLY (`TASK-094`)
+        // Hover structural icon toolbar (add/delete row, add/delete column, cycle alignment) — Write mode ONLY (`TASK-094`)
         let controls = if !read_only {
             if let Some((active_row, active_col)) = active {
                 let row_label = if active_row < 0 {
@@ -1197,83 +1198,112 @@ impl Render for InteractiveTableWidget {
                 };
                 let can_delete_row = active_row >= 0;
                 let can_delete_col = col_count > 1;
+                let current_align = self
+                    .table
+                    .alignments
+                    .get(active_col)
+                    .copied()
+                    .unwrap_or(TableAlignment::Left);
+                let (align_icon_path, align_label) = match current_align {
+                    TableAlignment::Left => (UiIcon::AlignLeft.asset_path(), "Left"),
+                    TableAlignment::Center => (UiIcon::AlignCenter.asset_path(), "Center"),
+                    TableAlignment::Right => (UiIcon::AlignRight.asset_path(), "Right"),
+                };
+                let toolbar_bg = theme.secondary;
+                let divider = || div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(border_color);
                 Some(
-                    h_flex()
-                        .gap_1()
-                        .mt_1()
-                        .justify_end()
-                        .child(
-                            Button::new(("tbl-add-row", self.table.from))
-                                .xsmall()
-                                .ghost()
-                                .label("+ Row")
-                                .tooltip(format!("Add row below {row_label}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_active_edit(cx);
-                                    let mut draft = this.table.to_source_draft();
-                                    draft.add_row_below(active_row);
-                                    this.emit_draft_change(draft, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("tbl-del-row", self.table.from))
-                                .xsmall()
-                                .ghost()
-                                .label("− Row")
-                                .disabled(!can_delete_row)
-                                .tooltip(format!("Delete {row_label}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if active_row >= 0 {
+                    h_flex().mt_1p5().justify_end().child(
+                        h_flex()
+                            .gap(px(2.0))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(toolbar_bg)
+                            .shadow_xs()
+                            .items_center()
+                            .child(
+                                Button::new(("tbl-add-row", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::default().path(UiIcon::RowInsert.asset_path()))
+                                    .tooltip(format!("Insert row below {row_label}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.commit_active_edit(cx);
                                         let mut draft = this.table.to_source_draft();
-                                        if draft.delete_row(active_row as usize).is_some() {
+                                        draft.add_row_below(active_row);
+                                        this.emit_draft_change(draft, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("tbl-del-row", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::default().path(UiIcon::RowDelete.asset_path()))
+                                    .disabled(!can_delete_row)
+                                    .tooltip(format!("Delete {row_label}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if active_row >= 0 {
+                                            this.commit_active_edit(cx);
+                                            let mut draft = this.table.to_source_draft();
+                                            if draft.delete_row(active_row as usize).is_some() {
+                                                this.emit_draft_change(draft, cx);
+                                            }
+                                        }
+                                    })),
+                            )
+                            .child(divider())
+                            .child(
+                                Button::new(("tbl-add-col", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::default().path(UiIcon::ColInsert.asset_path()))
+                                    .tooltip(format!(
+                                        "Insert column right of column {}",
+                                        active_col + 1
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.commit_active_edit(cx);
+                                        let mut draft = this.table.to_source_draft();
+                                        draft.add_column_right(active_col);
+                                        this.emit_draft_change(draft, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("tbl-del-col", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::default().path(UiIcon::ColDelete.asset_path()))
+                                    .disabled(!can_delete_col)
+                                    .tooltip(format!("Delete column {}", active_col + 1))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.commit_active_edit(cx);
+                                        let mut draft = this.table.to_source_draft();
+                                        if draft.delete_column(active_col).is_some() {
                                             this.emit_draft_change(draft, cx);
                                         }
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(("tbl-add-col", self.table.from))
-                                .xsmall()
-                                .ghost()
-                                .label("+ Col")
-                                .tooltip(format!("Add column right of column {}", active_col + 1))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_active_edit(cx);
-                                    let mut draft = this.table.to_source_draft();
-                                    draft.add_column_right(active_col);
-                                    this.emit_draft_change(draft, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("tbl-del-col", self.table.from))
-                                .xsmall()
-                                .ghost()
-                                .label("− Col")
-                                .disabled(!can_delete_col)
-                                .tooltip(format!("Delete column {}", active_col + 1))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_active_edit(cx);
-                                    let mut draft = this.table.to_source_draft();
-                                    if draft.delete_column(active_col).is_some() {
-                                        this.emit_draft_change(draft, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(("tbl-align-col", self.table.from))
-                                .xsmall()
-                                .ghost()
-                                .label("Align")
-                                .tooltip(format!("Cycle alignment for column {}", active_col + 1))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_active_edit(cx);
-                                    let mut draft = this.table.to_source_draft();
-                                    if draft.cycle_column_alignment(active_col) {
-                                        this.emit_draft_change(draft, cx);
-                                    }
-                                })),
-                        ),
+                                    })),
+                            )
+                            .child(divider())
+                            .child(
+                                Button::new(("tbl-align-col", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::default().path(align_icon_path))
+                                    .tooltip(format!(
+                                        "Column {} alignment: {align_label} (click to cycle)",
+                                        active_col + 1
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.commit_active_edit(cx);
+                                        let mut draft = this.table.to_source_draft();
+                                        if draft.cycle_column_alignment(active_col) {
+                                            this.emit_draft_change(draft, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
                 )
             } else {
                 None

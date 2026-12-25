@@ -611,16 +611,14 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
         props.on_open_quick_notes,
     ));
 
-    if props.is_markdown {
-        right_actions = right_actions.child(topbar_icon_button(
-            "topbar-outline-toggle",
-            UiIcon::PanelRight,
-            15.0,
-            props.reference_panel_open,
-            palette,
-            props.on_toggle_reference_panel,
-        ));
-    }
+    right_actions = right_actions.child(topbar_icon_button(
+        "topbar-outline-toggle",
+        UiIcon::PanelRight,
+        15.0,
+        props.reference_panel_open,
+        palette,
+        props.on_toggle_reference_panel,
+    ));
 
     right_actions = right_actions.child(topbar_icon_button(
         "topbar-settings-btn",

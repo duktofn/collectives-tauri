@@ -1479,6 +1479,19 @@ impl CollectivesApp {
                     });
                 }))
             },
+            on_jump_search_match: {
+                let w = make();
+                Some(Rc::new(move |line, col_utf16, win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.editor.update(cx, |ed, cx| {
+                                ed.navigate_to_position(line, col_utf16, win, cx);
+                            });
+                        });
+                    });
+                }))
+            },
             on_open_backlink: {
                 let w = make();
                 Some(Rc::new(move |item: BacklinkItem, win, cx| {
@@ -1912,9 +1925,12 @@ impl CollectivesApp {
                 };
                 if self.controller.borrow_mut().on_editor_content_changed(
                     &session_key,
-                    content,
+                    content.clone(),
                     Instant::now(),
                 ) {
+                    self.shell.update(cx, |s, cx| {
+                        s.set_active_document_content(content, cx);
+                    });
                     let changed = {
                         let ctrl = self.controller.borrow();
                         let after = (

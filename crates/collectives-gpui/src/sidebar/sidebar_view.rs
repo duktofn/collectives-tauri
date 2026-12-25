@@ -40,7 +40,6 @@ pub struct SidebarActionError {
 pub struct SidebarRenderProps<'a> {
     pub palette: ShellPalette,
     pub width: f32,
-    pub is_pinned: bool,
     pub is_resizing: bool,
     pub has_active_collection: bool,
     pub active_collection_name: Option<&'a str>,
@@ -52,13 +51,14 @@ pub struct SidebarRenderProps<'a> {
     pub action_error: Option<&'a SidebarActionError>,
     pub inline_edit: Option<&'a InlineTreeEdit>,
     pub inline_edit_input: Option<&'a Entity<InputState>>,
+    pub file_search_input: Option<&'a Entity<InputState>>,
+    pub file_search_query: &'a str,
     pub tree_focus_handle: Option<&'a FocusHandle>,
     pub tree_rows: Vec<FlattenedTreeRow>,
     pub tree_scroll_handle: &'a UniformListScrollHandle,
     pub on_new_note: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
-    pub on_quick_open: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_content_search: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
-    pub on_pin_sidebar: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
+    pub on_clear_file_search: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_add_files: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_add_folder: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_create_group: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
@@ -108,7 +108,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
     let width = clamp_sidebar_width(props.width);
     let has_rows = !props.tree_rows.is_empty();
 
-    // 1. Compact 40px top action row
+    // 1. Compact 40px top row (`Group 3.png`: Search Files... + add file / add folder / + group)
     let mut top_bar = div()
         .id("sidebar-top-bar")
         .w_full()
@@ -122,49 +122,96 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
         .items_center();
 
     if props.has_active_collection {
-        let on_new_note = props.on_new_note;
-        top_bar = top_bar
-            .child(
+        let search_has_text = !props.file_search_query.is_empty();
+        let on_clear_search = props.on_clear_file_search.clone();
+        let search_input_el: AnyElement = if let Some(input_entity) = props.file_search_input {
+            Input::new(input_entity)
+                .xsmall()
+                .appearance(false)
+                .bordered(false)
+                .w_full()
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .text_color(rgb(palette.text_muted))
+                .child("Search Files…")
+                .into_any_element()
+        };
+
+        let mut search_box = div()
+            .id("sidebar-file-search-box")
+            .flex_1()
+            .min_w_0()
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.bg_primary))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(ui_icon(UiIcon::Search, 13.0, palette.text_muted))
+            .child(div().flex_1().min_w_0().child(search_input_el));
+
+        if search_has_text {
+            search_box = search_box.child(
                 div()
-                    .id("sidebar-new-note-btn")
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(palette.accent))
-                    .text_color(rgb(palette.on_accent))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .id("sidebar-file-search-clear")
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(palette.accent_hover)))
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
                     .on_click(move |ev, win, cx| {
                         cx.stop_propagation();
-                        on_new_note(ev, win, cx);
+                        on_clear_search(ev, win, cx);
                     })
-                    .child(ui_icon(UiIcon::Plus, 14.0, palette.on_accent))
-                    .child("New note"),
-            )
-            .child(sidebar_icon_btn(
-                "sidebar-quick-open-btn",
-                UiIcon::Search,
-                14.0,
-                28.0,
-                palette,
-                props.on_quick_open,
-            ))
-            .child(sidebar_icon_btn(
-                "sidebar-content-search-btn",
-                UiIcon::FileSearch,
-                14.0,
-                28.0,
-                palette,
-                props.on_content_search,
-            ));
+                    .child(ui_icon(UiIcon::Close, 11.0, palette.text_muted)),
+            );
+        }
+
+        top_bar = top_bar.child(search_box).child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(sidebar_icon_btn(
+                    "sidebar-add-files-btn",
+                    UiIcon::FilePlus,
+                    14.0,
+                    26.0,
+                    palette,
+                    props.on_add_files.clone(),
+                ))
+                .child(sidebar_icon_btn(
+                    "sidebar-add-folder-btn",
+                    UiIcon::FolderPlus,
+                    14.0,
+                    26.0,
+                    palette,
+                    props.on_add_folder.clone(),
+                ))
+                .child(sidebar_icon_btn(
+                    "sidebar-create-group-btn",
+                    UiIcon::Plus,
+                    14.0,
+                    26.0,
+                    palette,
+                    props.on_create_group,
+                )),
+        );
     } else {
         top_bar = top_bar.child(
             div()
@@ -175,17 +222,6 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 .text_color(rgb(palette.text_secondary))
                 .child("Workspace"),
         );
-    }
-
-    if !props.is_pinned {
-        top_bar = top_bar.child(sidebar_icon_btn(
-            "sidebar-pin-btn",
-            UiIcon::Pin,
-            14.0,
-            28.0,
-            palette,
-            props.on_pin_sidebar,
-        ));
     }
 
     // 2. Main content area (banners + sticky FILES bar + virtualized tree)
@@ -338,15 +374,16 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
             );
         }
 
-        // Sticky `FILES` action bar
+        // Sticky `FILES` action bar (`Group 3.png`: FILES | content-search icon + "+ Note" pill)
+        let on_new_note = props.on_new_note;
         content = content.child(
             div()
                 .id("sidebar-files-bar")
                 .w_full()
                 .flex_shrink_0()
                 .pl(px(12.0))
-                .pr(px(10.0))
-                .py(px(5.0))
+                .pr(px(8.0))
+                .py(px(6.0))
                 .bg(rgb(palette.bg_secondary))
                 .border_b_1()
                 .border_color(rgb(palette.border))
@@ -364,31 +401,38 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(6.0))
                         .child(sidebar_icon_btn(
-                            "sidebar-add-files-btn",
-                            UiIcon::FilePlus,
+                            "sidebar-content-search-btn",
+                            UiIcon::FileSearch,
                             14.0,
                             24.0,
                             palette,
-                            props.on_add_files.clone(),
+                            props.on_content_search,
                         ))
-                        .child(sidebar_icon_btn(
-                            "sidebar-add-folder-btn",
-                            UiIcon::FolderPlus,
-                            14.0,
-                            24.0,
-                            palette,
-                            props.on_add_folder.clone(),
-                        ))
-                        .child(sidebar_icon_btn(
-                            "sidebar-create-group-btn",
-                            UiIcon::Plus,
-                            14.0,
-                            24.0,
-                            palette,
-                            props.on_create_group,
-                        )),
+                        .child(
+                            div()
+                                .id("sidebar-new-note-btn")
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(palette.accent))
+                                .text_color(rgb(palette.on_accent))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(palette.accent_hover)))
+                                .on_click(move |ev, win, cx| {
+                                    cx.stop_propagation();
+                                    on_new_note(ev, win, cx);
+                                })
+                                .child(ui_icon(UiIcon::Plus, 12.0, palette.on_accent))
+                                .child("Note"),
+                        ),
                 ),
         );
 
@@ -507,6 +551,39 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 tree_wrap = tree_wrap.track_focus(fh);
             }
             content = content.child(tree_wrap);
+        } else if !props.file_search_query.trim().is_empty() {
+            let on_clear = props.on_clear_file_search;
+            let query_display = props.file_search_query.trim().to_string();
+            content = content.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .py(px(24.0))
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.text_muted))
+                    .child(ui_icon(UiIcon::Search, 20.0, palette.text_muted))
+                    .child(div().text_center().child(SharedString::from(format!(
+                        "No files match “{query_display}”."
+                    ))))
+                    .child(
+                        div()
+                            .id("sidebar-clear-file-search-empty")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.accent))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                            .on_click(move |ev, win, cx| on_clear(ev, win, cx))
+                            .child("Clear search"),
+                    ),
+            );
         } else {
             let on_add_files = props.on_add_files;
             let on_add_folder = props.on_add_folder;

@@ -300,6 +300,193 @@ pub fn flatten_entries(params: &FlattenTreeParams<'_>) -> Vec<FlattenedTreeRow> 
     rows
 }
 
+/// Flatten all files in the collection (including inside collapsed groups and loaded `FolderRef`s)
+/// that match all whitespace-separated case-insensitive terms in `query`.
+pub fn flatten_matching_entries(
+    params: &FlattenTreeParams<'_>,
+    query: &str,
+) -> Vec<FlattenedTreeRow> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return flatten_entries(params);
+    }
+    let mut rows = Vec::new();
+    collect_matching_entries(params.entries, &terms, false, params, &mut rows);
+    rows
+}
+
+fn matches_all_terms(haystack_label: &str, haystack_path: &str, terms: &[String]) -> bool {
+    let label_lower = haystack_label.to_lowercase();
+    let path_lower = haystack_path.replace('\\', "/").to_lowercase();
+    terms
+        .iter()
+        .all(|term| label_lower.contains(term) || path_lower.contains(term))
+}
+
+fn collect_matching_entries(
+    entries: &[Entry],
+    terms: &[String],
+    ancestor_matched: bool,
+    params: &FlattenTreeParams<'_>,
+    out: &mut Vec<FlattenedTreeRow>,
+) {
+    for entry in entries {
+        match entry {
+            Entry::File { id, path } => {
+                let label = display_file_name(path);
+                if ancestor_matched || matches_all_terms(&label, path, terms) {
+                    let row_id = format!("entry:{id}");
+                    let is_broken = params.broken_ids.contains(id);
+                    let is_supported = is_supported_file_path(path);
+                    let tooltip = if !is_supported {
+                        "Unsupported file type: opening is disabled".to_string()
+                    } else if is_broken {
+                        format!("File not found: {path}")
+                    } else {
+                        path.clone()
+                    };
+                    out.push(FlattenedTreeRow {
+                        is_selected: params.selected_entry_id == Some(id.as_str()),
+                        is_focused: params.focused_row_id == Some(row_id.as_str()),
+                        row_id,
+                        parent_row_id: None,
+                        label,
+                        tooltip,
+                        depth: 0,
+                        is_expanded: false,
+                        is_expandable: false,
+                        is_broken,
+                        is_supported,
+                        kind: TreeRowKind::File {
+                            entry_id: id.clone(),
+                            path: path.clone(),
+                        },
+                    });
+                }
+            }
+            Entry::Group { name, children, .. } => {
+                let group_matched = ancestor_matched || matches_all_terms(name, name, terms);
+                collect_matching_entries(children, terms, group_matched, params, out);
+            }
+            Entry::FolderRef { id, path } => {
+                let folder_name = display_folder_name(path);
+                let folder_matched =
+                    ancestor_matched || matches_all_terms(&folder_name, path, terms);
+                if let Some(children) = params.folder_ref_children.get(path) {
+                    collect_matching_fs_children(
+                        children,
+                        terms,
+                        folder_matched,
+                        id,
+                        path,
+                        params,
+                        out,
+                    );
+                } else if folder_matched {
+                    let row_id = format!("entry:{id}");
+                    let is_broken = params.broken_ids.contains(id);
+                    let is_expanded = params.expanded_ids.contains(id) && !is_broken;
+                    let loading = params.loading_folder_ids.contains(id);
+                    out.push(FlattenedTreeRow {
+                        is_selected: false,
+                        is_focused: params.focused_row_id == Some(row_id.as_str()),
+                        row_id,
+                        parent_row_id: None,
+                        label: folder_name,
+                        tooltip: path.clone(),
+                        depth: 0,
+                        is_expanded,
+                        is_expandable: !is_broken,
+                        is_broken,
+                        is_supported: true,
+                        kind: TreeRowKind::FolderRef {
+                            entry_id: id.clone(),
+                            path: path.clone(),
+                            loading,
+                        },
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn collect_matching_fs_children(
+    children: &[FsEntry],
+    terms: &[String],
+    ancestor_matched: bool,
+    folder_ref_entry_id: &str,
+    root_path: &str,
+    params: &FlattenTreeParams<'_>,
+    out: &mut Vec<FlattenedTreeRow>,
+) {
+    for child in children {
+        if child.is_dir {
+            let dir_matched =
+                ancestor_matched || matches_all_terms(&child.name, &child.path, terms);
+            if let Some(sub_children) = params.folder_ref_children.get(&child.path) {
+                collect_matching_fs_children(
+                    sub_children,
+                    terms,
+                    dir_matched,
+                    folder_ref_entry_id,
+                    root_path,
+                    params,
+                    out,
+                );
+            }
+        } else {
+            let label = display_file_name(&child.path);
+            if ancestor_matched || matches_all_terms(&label, &child.path, terms) {
+                let norm_path = child.path.replace('\\', "/");
+                let row_id = format!("folderref:{folder_ref_entry_id}:{norm_path}");
+                let readiness = params
+                    .folder_ref_readiness
+                    .get(&child.path)
+                    .cloned()
+                    .unwrap_or(FolderRefChildReadiness::Ready);
+                let is_broken = matches!(readiness, FolderRefChildReadiness::Broken { .. });
+                let is_supported = child
+                    .is_text
+                    .unwrap_or_else(|| is_supported_file_path(&child.path));
+                let is_selected = is_folder_ref_child_open(
+                    &child.path,
+                    params.selected_entry_id,
+                    params.open_file_path,
+                );
+                let tooltip = if !is_supported {
+                    "Unsupported file type: opening is disabled".to_string()
+                } else {
+                    child.path.clone()
+                };
+                out.push(FlattenedTreeRow {
+                    is_selected,
+                    is_focused: params.focused_row_id == Some(row_id.as_str()),
+                    row_id,
+                    parent_row_id: None,
+                    label,
+                    tooltip,
+                    depth: 0,
+                    is_expanded: false,
+                    is_expandable: false,
+                    is_broken,
+                    is_supported,
+                    kind: TreeRowKind::FolderRefChildFile {
+                        folder_ref_entry_id: folder_ref_entry_id.to_string(),
+                        root_path: root_path.to_string(),
+                        path: child.path.clone(),
+                        readiness,
+                    },
+                });
+            }
+        }
+    }
+}
+
 fn flatten_entry_slice(
     entries: &[Entry],
     depth: usize,
@@ -1176,5 +1363,65 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert!(missing.exists());
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn flatten_matching_entries_finds_files_in_collapsed_groups_and_folder_refs() {
+        let entries = vec![
+            Entry::Group {
+                id: "g1".into(),
+                name: "Archive".into(),
+                children: vec![Entry::File {
+                    id: "f1".into(),
+                    path: "c:/notes/orbital-mission.md".into(),
+                }],
+            },
+            Entry::File {
+                id: "f2".into(),
+                path: "c:/notes/extensions.json".into(),
+            },
+            Entry::FolderRef {
+                id: "fr1".into(),
+                path: "c:/ext".into(),
+            },
+        ];
+        let mut fr_children = HashMap::new();
+        fr_children.insert(
+            "c:/ext".to_string(),
+            vec![FsEntry {
+                name: "LaneSpawner.cs".into(),
+                path: "c:/ext/LaneSpawner.cs".into(),
+                is_dir: false,
+                is_text: Some(true),
+                size: Some(128),
+            }],
+        );
+        let empty = HashSet::new();
+        let empty_readiness = HashMap::new();
+        let params = FlattenTreeParams {
+            entries: &entries,
+            expanded_ids: &empty,
+            broken_ids: &empty,
+            folder_ref_children: &fr_children,
+            loading_folder_ids: &empty,
+            folder_ref_readiness: &empty_readiness,
+            selected_entry_id: None,
+            open_file_path: None,
+            focused_row_id: None,
+        };
+
+        // Finds file inside collapsed group
+        let m1 = flatten_matching_entries(&params, "orbital");
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].label, "orbital-mission");
+
+        // Finds cached FolderRef child
+        let m2 = flatten_matching_entries(&params, "spawner");
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].label, "LaneSpawner.cs");
+
+        // Empty query returns normal unexpanded tree
+        let all = flatten_matching_entries(&params, "   ");
+        assert_eq!(all.len(), 3);
     }
 }
