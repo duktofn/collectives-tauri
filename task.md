@@ -192,8 +192,56 @@
 | TASK-168 | [Redesign Chart Editor dialog and preserve editor scroll position after chart edits](tasks/archive/TASK-168.md) | Done | 2026-12-25 |
 | TASK-169 | [Make editor scrollbar faithfully reflect full document length](tasks/archive/TASK-169.md) | Done | 2026-12-25 |
 | TASK-170 | [Replace preload footer bar with auto-hiding floating island](tasks/archive/TASK-170.md) | Done | 2026-12-25 |
+| TASK-171 | Add left/right sub-options for dynamic hover-reveal sidebars | Paused | 2026-12-26 |
 
 ## Active
+
+## TASK-171 — Add left/right sub-options for dynamic hover-reveal sidebars
+
+**State:** Paused
+**Current Step:** Paused after commit `39c2920` — close running `collectives-gpui.exe` instances to run `cargo build -p collectives-gpui` and visually verify toggles
+
+### Description
+Add optional Left and Right sub-toggles under the "Dynamic hover-reveal sidebars" setting so each sidebar edge can be enabled independently. Turning the master toggle on enables both sides by default; turning both sub-toggles off automatically disables the master setting.
+
+### Scope
+- `src-tauri/src/settings.rs`
+- `src-tauri/src/ipc/dto.rs`
+- `crates/collectives-gpui/src/shell/app_shell.rs`
+- `crates/collectives-gpui/src/theme/settings_view.rs`
+
+### Related
+- `TASK-158`, `TASK-166`
+
+### Requirements
+- [x] Left and Right sub-options appear when dynamic hover-reveal sidebars is enabled and persist across settings JSON / DTO round-trips (backwards compatible with legacy configs)
+- [x] Turning the master toggle ON enables both Left and Right by default
+- [x] Turning both Left and Right OFF automatically turns the master setting OFF
+- [x] Shell applies left and right hover-reveal settings independently
+
+### Steps
+- [x] Step 1 — Add `sidebar_hover_reveal_left` / `sidebar_hover_reveal_right` and helper methods in `settings.rs` and `ipc/dto.rs` with unit tests → verify: settings round-trip and toggle logic tests pass (`2` new tests)
+- [x] Step 2 — Update `CollectivesShellView` to apply left/right hover-reveal independently and update `SettingsView` with indented Left/Right sub-switches → verify: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `308/308` unit/integration tests pass; `cargo build -p collectives-gpui` blocked by running binary file lock
+- [ ] Step 3 — Run `cargo build -p collectives-gpui` once running app is closed, visually verify Settings → Behavior toggles, and archive `TASK-171` → verify: binary links and user confirms behavior
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `39c2920`
+- Uncommitted files: none
+- Next action: After closing running `collectives-gpui.exe` (`PID 15456` release / `PID 16144` debug), run `cargo build -p collectives-gpui` and verify the Left/Right sub-switches in Settings → Behavior, then archive to `tasks/archive/TASK-171.md`.
+- Blockers: `target\debug\collectives-gpui.exe` locked by running process (`os error 5`).
+
+### Verification
+- Compiler: Windows `rustc 1.99.0 (b940084d7 2026-09-28)` x86_64 MSVC.
+- `cargo fmt --all -- --check`: PASS.
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+- `cargo test -p tauri-app`: PASS (`164` passed, `0` failed, `6` filtered).
+- `cargo test -p collectives-gpui --lib --tests`: PASS (`144` passed, `0` failed).
+- `cargo test --workspace` / `cargo build -p collectives-gpui`: binary link failed with `Access is denied. (os error 5)` because `target\debug\collectives-gpui.exe` is currently running (`PID 16144`).
+
+### Log
+- 2026-12-26 — Created from user request.
+- 2026-12-26 — Implemented per-side fields/helpers (`settings.rs`, `ipc/dto.rs`), independent shell application (`app_shell.rs`), and indented Left/Right sub-switches (`settings_view.rs`); verified `fmt`, `clippy -D warnings`, and `308/308` unit/integration tests; committed `39c2920`. Paused pending binary rebuild/UI check after closing running `collectives-gpui.exe`.
 
 ## TASK-156 — Fix GPUI scroll/typing FPS lag, rich Markdown tables, code gutter color, dynamic hover-reveal, and sidebar animations
 
