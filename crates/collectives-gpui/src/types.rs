@@ -189,6 +189,53 @@ impl StartupProgress {
     }
 }
 
+/// Live status of multi-threaded background file preloading and in-memory cache for the active collection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CollectionPreloadStatus {
+    pub collection_id: Option<String>,
+    pub active: bool,
+    pub discovering: bool,
+    pub total_files: usize,
+    pub completed_files: usize,
+    pub loaded_files: usize,
+    pub failed_files: usize,
+    pub cached_files: usize,
+    pub cached_bytes: u64,
+    pub evicted_files: usize,
+    pub worker_threads: usize,
+}
+
+impl CollectionPreloadStatus {
+    /// Percentage (`0..=100`) of files in the active collection that have been processed.
+    pub fn percent(&self) -> u8 {
+        if self.discovering && self.total_files == 0 {
+            return 0;
+        }
+        if self.total_files == 0 {
+            return 100;
+        }
+        let done = self.completed_files.min(self.total_files);
+        ((done * 100) / self.total_files).min(100) as u8
+    }
+
+    /// Human-readable size of cached file contents currently held in memory.
+    pub fn formatted_memory(&self) -> String {
+        format_byte_size(self.cached_bytes)
+    }
+}
+
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{} KB", (bytes + (KIB / 2)) / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Severity for transient workspace banners and toasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NoticeSeverity {

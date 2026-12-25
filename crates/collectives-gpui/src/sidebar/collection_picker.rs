@@ -37,6 +37,7 @@ pub struct CollectionPickerCallbacks {
     pub on_start_rename: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_relink_collection: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_export_zip: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
+    pub on_close_collection: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_delete_collection: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_new_collection: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
     pub on_import_folder: Rc<dyn Fn(&ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>,
@@ -287,6 +288,14 @@ pub fn render_collection_picker_popover(
                 false,
                 palette,
                 callbacks.on_export_zip.clone(),
+            ))
+            .child(menu_action_row(
+                "collection-action-close",
+                UiIcon::Close,
+                "Close collection",
+                false,
+                palette,
+                callbacks.on_close_collection.clone(),
             ))
             .child(menu_action_row(
                 "collection-action-delete",

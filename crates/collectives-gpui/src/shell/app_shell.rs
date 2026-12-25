@@ -30,8 +30,9 @@ use crate::sidebar::sidebar_view::{
 };
 use crate::state::{AppStore, BackendRuntime};
 use crate::types::{
-    BacklinkItem, DocumentFileKind, EditorMode, NoticeBanner, NoticeSeverity, OutlineHeading,
-    SaveStatusKind, StartupProgress, StartupStage, TabItem, ThemeTokens, is_html_preview_mode,
+    BacklinkItem, CollectionPreloadStatus, DocumentFileKind, EditorMode, NoticeBanner,
+    NoticeSeverity, OutlineHeading, SaveStatusKind, StartupProgress, StartupStage, TabItem,
+    ThemeTokens, is_html_preview_mode,
 };
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -930,6 +931,7 @@ pub struct ShellCallbacks {
     pub on_rename_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
     pub on_relink_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
     pub on_switch_collection: Option<Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>>,
+    pub on_close_collection: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_open_file_path: Option<Rc<dyn Fn(String, String, &mut Window, &mut gpui_kit::App)>>,
     pub on_close_tab: Option<Rc<dyn Fn(TabItem, &mut Window, &mut gpui_kit::App)>>,
     pub on_navigate_back: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
@@ -967,6 +969,7 @@ pub struct CollectivesShellView {
     tree_focus_handle: Option<FocusHandle>,
     theme_tokens: ThemeTokens,
     startup_progress: StartupProgress,
+    preload_status: CollectionPreloadStatus,
     collections: Vec<Collection>,
     active_collection_id: Option<String>,
     selected_entry_id: Option<String>,
@@ -1062,6 +1065,7 @@ impl CollectivesShellView {
             tree_focus_handle: None,
             theme_tokens,
             startup_progress: StartupProgress::ready(),
+            preload_status: CollectionPreloadStatus::default(),
             collections,
             active_collection_id,
             selected_entry_id: ui_state.last_selected_entry_id,
@@ -1438,6 +1442,7 @@ impl CollectivesShellView {
             self.open_file_path.as_deref(),
         );
         self.startup_progress = store.startup.progress.clone();
+        self.preload_status = store.file_cache.status().clone();
         self.theme_tokens = tokens;
         let hover_enabled = store.settings.sidebar_hover_reveal.unwrap_or(true);
         let was_peeking = self.hover_reveal.peeking;
@@ -2947,6 +2952,25 @@ impl CollectivesShellView {
                     });
                 })
             },
+            on_close_collection: {
+                let v = view.clone();
+                Rc::new(move |_ev, win, cx| {
+                    let _ = v.update(cx, |this, cx| {
+                        this.collection_picker_open = false;
+                        this.hover_reveal.menu_open = false;
+                        if let Some(cb) = this.callbacks.on_close_collection.clone() {
+                            cb(win, cx);
+                        } else {
+                            this.active_collection_id = None;
+                            this.selected_entry_id = None;
+                            this.open_file_path = None;
+                            this.open_file_kind = None;
+                            this.preload_status = CollectionPreloadStatus::default();
+                        }
+                        cx.notify();
+                    });
+                })
+            },
             on_delete_collection: {
                 let v = view.clone();
                 Rc::new(move |_ev, win, cx| {
@@ -3427,6 +3451,109 @@ impl CollectivesShellView {
                 win.remove_window();
             }
         }))
+    }
+
+    #[inline(never)]
+    fn build_shell_bottom_bar(&self, palette: ShellPalette) -> AnyElement {
+        let status = &self.preload_status;
+        let pct = status.percent();
+        let track_width = 128.0_f32;
+        let fill_width = (track_width * (pct as f32 / 100.0)).clamp(0.0, track_width);
+        let dot_color = if status.active {
+            palette.accent
+        } else {
+            palette.success
+        };
+
+        let left_label = if status.discovering && status.total_files == 0 {
+            "Indexing collection…".to_string()
+        } else if status.active {
+            let done = status.completed_files.min(status.total_files);
+            format!("Loading files · {pct}% ({done}/{})", status.total_files)
+        } else if status.total_files == 0 {
+            "Loaded 100% · 0 files".to_string()
+        } else {
+            let loaded = status.loaded_files.min(status.total_files);
+            format!("Loaded {pct}% · {loaded}/{} files", status.total_files)
+        };
+
+        let mem = status.formatted_memory();
+        let right_label = if status.active && status.worker_threads > 0 {
+            format!(
+                "{} threads · {} cached ({mem})",
+                status.worker_threads, status.cached_files
+            )
+        } else if status.evicted_files > 0 {
+            format!(
+                "{} cached ({mem}) · {} freed",
+                status.cached_files, status.evicted_files
+            )
+        } else {
+            format!("{} cached ({mem})", status.cached_files)
+        };
+
+        div()
+            .id("collection-preload-status-bar")
+            .w_full()
+            .h(px(24.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .bg(rgb(palette.outer_bg))
+            .border_t_1()
+            .border_color(rgb(palette.border))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(dot_color)),
+                    )
+                    .child(
+                        div()
+                            .w(px(track_width))
+                            .h(px(4.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(palette.border))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(fill_width))
+                                    .rounded_full()
+                                    .bg(rgb(palette.accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.text_secondary))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(SharedString::from(left_label)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(rgb(palette.text_muted))
+                    .whitespace_nowrap()
+                    .child(SharedString::from(right_label)),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -3929,6 +4056,10 @@ impl Render for CollectivesShellView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(topbar)
             .child(workspace_row);
+
+        if self.active_collection_id.is_some() {
+            root = root.child(self.build_shell_bottom_bar(palette));
+        }
 
         if let Some(notice) = &self.notice {
             root = root.child(Self::build_shell_notice(notice, palette, cx));

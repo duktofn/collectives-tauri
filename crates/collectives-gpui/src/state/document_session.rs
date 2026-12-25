@@ -314,6 +314,20 @@ impl DocumentSession {
         entry_id: Option<String>,
         read_only: bool,
     ) -> Result<bool, String> {
+        Ok(self
+            .open_file_returning_snapshot(services, ui_state, path, entry_id, read_only)?
+            .is_some())
+    }
+
+    /// Open a document from disk after flushing any dirty document, returning its loaded `FileSnapshot`.
+    pub fn open_file_returning_snapshot(
+        &mut self,
+        services: &AppServices,
+        ui_state: &UiStateStore,
+        path: &str,
+        entry_id: Option<String>,
+        read_only: bool,
+    ) -> Result<Option<FileSnapshot>, String> {
         self.open_request_seq = self.open_request_seq.saturating_add(1);
         let request_seq = self.open_request_seq;
 
@@ -323,10 +337,10 @@ impl DocumentSession {
             && let Err(error) = self.save_file(services, ui_state, None)
         {
             self.error = Some(error);
-            return Ok(false);
+            return Ok(None);
         }
         if request_seq != self.open_request_seq {
-            return Ok(false);
+            return Ok(None);
         }
 
         let generation = self.generation;
@@ -344,10 +358,48 @@ impl DocumentSession {
         };
 
         if generation != self.generation || request_seq != self.open_request_seq {
-            return Ok(false);
+            return Ok(None);
         }
 
         if !self.flush_pending_save(services, ui_state) {
+            return Ok(None);
+        }
+
+        let cached_copy = snapshot.clone();
+        self.apply_opened_snapshot(path, entry_id, snapshot, read_only, generation + 1);
+        Ok(Some(cached_copy))
+    }
+
+    /// Open a document immediately from an in-memory cached `FileSnapshot` after flushing any dirty document.
+    pub fn open_file_from_snapshot(
+        &mut self,
+        services: &AppServices,
+        ui_state: &UiStateStore,
+        path: &str,
+        entry_id: Option<String>,
+        snapshot: FileSnapshot,
+        read_only: bool,
+    ) -> Result<bool, String> {
+        self.open_request_seq = self.open_request_seq.saturating_add(1);
+        let request_seq = self.open_request_seq;
+
+        if self.open_file_path.is_some()
+            && self.is_dirty
+            && !self.is_read_only
+            && let Err(error) = self.save_file(services, ui_state, None)
+        {
+            self.error = Some(error);
+            return Ok(false);
+        }
+        if request_seq != self.open_request_seq {
+            return Ok(false);
+        }
+
+        let generation = self.generation;
+        if !self.flush_pending_save(services, ui_state) {
+            return Ok(false);
+        }
+        if generation != self.generation || request_seq != self.open_request_seq {
             return Ok(false);
         }
 

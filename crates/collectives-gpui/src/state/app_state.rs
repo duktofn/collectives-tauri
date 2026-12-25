@@ -9,6 +9,7 @@ use crate::state::collections::{
 use crate::state::document_session::{
     DocumentSession, FilesystemChangeAction, normalize_path_key, paths_equal,
 };
+use crate::state::file_cache::CollectionFileCache;
 use crate::state::navigation::{
     HistoryDirection, NavigationItem, NavigationState, tab_label_for_path,
 };
@@ -378,6 +379,7 @@ pub struct AppStore {
 
     pub collections: CollectionsState,
     pub document: DocumentSession,
+    pub file_cache: CollectionFileCache,
     pub navigation: NavigationState,
     pub quick_notes: QuickNotesWorkspace,
 
@@ -416,6 +418,7 @@ impl AppStore {
             custom_fonts_dir: None,
             collections: CollectionsState::new(),
             document: DocumentSession::new(),
+            file_cache: CollectionFileCache::new(),
             navigation: NavigationState::new(),
             quick_notes: QuickNotesWorkspace::new(),
             leases: OperationLeaseRegistry::new(),
@@ -555,6 +558,7 @@ impl AppStore {
                         );
                         self.restore_last_selected_entry(&collection_id, &entry_id);
                     }
+                    self.start_active_collection_preload();
                 }
                 Err(error) => {
                     self.set_notice(
@@ -753,8 +757,15 @@ impl AppStore {
                     );
                 }
                 for (changed_path, modified) in outcome.changed_paths {
+                    self.file_cache.invalidate_path(&changed_path);
                     if modified {
                         self.handle_open_file_external_change(&changed_path);
+                    }
+                }
+                for change in &batch.changes {
+                    self.file_cache.invalidate_path(&change.path);
+                    if let Some(ref child) = change.changed_file_path {
+                        self.file_cache.invalidate_path(child);
                     }
                 }
                 // Reload any expanded FolderRef directories affected by this batch.
@@ -782,10 +793,12 @@ impl AppStore {
             }
             BackendEvent::FsEntryChanged(kind) => match kind {
                 FsEntryChangeKind::Modified { path, .. } => {
+                    self.file_cache.invalidate_path(&path);
                     self.navigation.invalidate_link_cache();
                     self.handle_open_file_external_change(&path);
                 }
                 FsEntryChangeKind::Deleted { entry_id, path } => {
+                    self.file_cache.invalidate_path(&path);
                     self.navigation.invalidate_link_cache();
                     self.collections.handle_entry_deleted(&entry_id, &path);
                 }
@@ -794,6 +807,7 @@ impl AppStore {
                     old_path,
                     new_path,
                 } => {
+                    self.file_cache.rename_path(&old_path, &new_path);
                     self.navigation.invalidate_link_cache();
                     if let Some(active_id) = self.collections.active_collection_id.clone() {
                         self.navigation
@@ -862,14 +876,103 @@ impl AppStore {
             let _ = self
                 .document
                 .reload_and_discard(&self.runtime.services, &self.runtime.ui_state_store);
+            self.sync_file_cache_after_active_save();
             self.refresh_active_reference_panels();
         }
     }
 
-    /// Switch active collection after enforcing the dirty-document save barrier.
-    pub fn open_collection(&mut self, collection_id: &str) -> Result<bool, String> {
-        if self.collections.active_collection_id.as_deref() == Some(collection_id) {
+    /// Start (or incrementally refresh) multi-threaded background file preloading for the active collection.
+    pub fn start_active_collection_preload(&mut self) {
+        let Some(active) = self.collections.active_collection().cloned() else {
+            self.file_cache.release_collection();
+            return;
+        };
+        let mut priority_paths = Vec::new();
+        if let Some(open_path) = self.document.open_file_path.clone() {
+            priority_paths.push(open_path);
+        }
+        for tab in self.navigation.tabs.get_tabs(Some(&active.id)) {
+            if !priority_paths
+                .iter()
+                .any(|p| paths_equal(Some(p.as_str()), Some(&tab.path)))
+            {
+                priority_paths.push(tab.path.clone());
+            }
+        }
+        self.file_cache.start_collection_preload(
+            &active,
+            self.runtime.services.clone(),
+            &priority_paths,
+        );
+    }
+
+    /// Drain completed background preload results and evict closed-tab files older than 60s.
+    /// Returns `true` if cache or preload progress changed.
+    pub fn poll_file_cache(&mut self, now: Instant) -> bool {
+        let preload_changed = self.file_cache.poll_preload(now);
+        let active_col_id = self.collections.active_collection_id.clone();
+        let open_file_path = self.document.open_file_path.clone();
+        let tabs = &self.navigation.tabs;
+        let evicted = self.file_cache.evict_expired_closed_tabs(now, |path| {
+            paths_equal(open_file_path.as_deref(), Some(path))
+                || tabs.has_path(active_col_id.as_deref(), Some(path))
+        });
+        preload_changed || evicted > 0
+    }
+
+    /// Sync the in-memory file cache after saving or reloading the active document.
+    pub fn sync_file_cache_after_active_save(&mut self) {
+        let Some(path) = self.document.open_file_path.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.file_cache.is_cached(&path) {
+            self.file_cache.update_after_save(
+                &path,
+                &self.document.open_file_content,
+                &self.document.version_token,
+                self.document.file_kind,
+                now,
+            );
+        } else if let Some(col_id) = self.collections.active_collection_id.clone() {
+            let snapshot = tauri_app_lib::application::domain::FileSnapshot {
+                content: self.document.open_file_content.clone(),
+                version_token: self.document.version_token.clone(),
+                file_kind: self.document.file_kind.map(|k| match k {
+                    DocumentFileKind::Markdown => "markdown".into(),
+                    DocumentFileKind::TextSource => "text-source".into(),
+                }),
+                had_utf8_bom: None,
+                line_ending: None,
+                byte_size: Some(self.document.open_file_content.len() as u64),
+            };
+            self.file_cache
+                .insert_foreground_loaded(&col_id, &path, None, snapshot, now);
+        }
+    }
+
+    fn flush_active_document_and_sync_cache(&mut self) -> bool {
+        if !self.document.is_dirty || self.document.is_read_only {
+            return true;
+        }
+        let ok = self
+            .document
+            .flush_pending_save(&self.runtime.services, &self.runtime.ui_state_store);
+        if ok {
+            self.sync_file_cache_after_active_save();
+        }
+        ok
+    }
+
+    /// Close the currently active collection after enforcing the save barrier and immediately
+    /// release all cached file contents and background preload workers.
+    pub fn close_collection(&mut self) -> Result<bool, String> {
+        if self.collections.active_collection_id.is_none() {
+            self.file_cache.release_collection();
             return Ok(true);
+        }
+        if !self.flush_active_document_and_sync_cache() {
+            return Ok(false);
         }
         if !self
             .document
@@ -878,6 +981,39 @@ impl AppStore {
             return Ok(false);
         }
 
+        self.file_cache.release_collection();
+        self.collections.active_collection_id = None;
+        self.expanded_nodes.clear();
+        self.selected_entry_id = None;
+        self.is_reference_panel_open = false;
+        self.navigation.clear_reference_panels();
+        self.navigation.invalidate_link_cache();
+        self.document.set_recovery_collection_id(None);
+
+        self.persisted_ui.last_active_collection_id = None;
+        self.persisted_ui.last_selected_entry_id = None;
+        self.save_persisted_ui();
+        Ok(true)
+    }
+
+    /// Switch active collection after enforcing the dirty-document save barrier.
+    /// Immediately cancels and releases the previous collection's cached file contents.
+    pub fn open_collection(&mut self, collection_id: &str) -> Result<bool, String> {
+        if self.collections.active_collection_id.as_deref() == Some(collection_id) {
+            return Ok(true);
+        }
+        if !self.flush_active_document_and_sync_cache() {
+            return Ok(false);
+        }
+        if !self
+            .document
+            .close_file(&self.runtime.services, &self.runtime.ui_state_store, false)
+        {
+            return Ok(false);
+        }
+
+        // Immediately release cached files and cancel workers for the previous collection.
+        self.file_cache.release_collection();
         self.expanded_nodes.clear();
         self.selected_entry_id = None;
         self.is_reference_panel_open = false;
@@ -899,6 +1035,7 @@ impl AppStore {
         self.persisted_ui.last_active_collection_id = Some(collection_id.to_string());
         self.persisted_ui.last_selected_entry_id = None;
         self.save_persisted_ui();
+        self.start_active_collection_preload();
         Ok(true)
     }
 
@@ -940,15 +1077,40 @@ impl AppStore {
                     if self.selected_entry_id.as_deref() == Some(id.as_str())
                         && paths_equal(self.document.open_file_path.as_deref(), Some(path))
                     {
+                        self.file_cache.mark_opened(path, Instant::now());
                         return Ok(true);
                     }
-                    let opened = self.document.open_file(
+                    if !self.flush_active_document_and_sync_cache() {
+                        return Ok(false);
+                    }
+                    let now = Instant::now();
+                    let opened = if let Some(cached) = self.file_cache.get_and_touch(path, now) {
+                        self.document.open_file_from_snapshot(
+                            &self.runtime.services,
+                            &self.runtime.ui_state_store,
+                            path,
+                            Some(id.clone()),
+                            cached,
+                            false,
+                        )?
+                    } else if let Some(snapshot) = self.document.open_file_returning_snapshot(
                         &self.runtime.services,
                         &self.runtime.ui_state_store,
                         path,
                         Some(id.clone()),
                         false,
-                    )?;
+                    )? {
+                        self.file_cache.insert_foreground_loaded(
+                            &collection_id,
+                            path,
+                            None,
+                            snapshot,
+                            now,
+                        );
+                        true
+                    } else {
+                        false
+                    };
                     if !opened
                         || !self
                             .navigation
@@ -981,37 +1143,47 @@ impl AppStore {
         if let Some((folder_ref_id, folder_ref_root)) =
             find_containing_folder_ref(&active_collection.entries, &target_id)
         {
-            if !self
-                .document
-                .flush_pending_save(&self.runtime.services, &self.runtime.ui_state_store)
-            {
+            if !self.flush_active_document_and_sync_cache() {
                 return Ok(false);
             }
+            let now = Instant::now();
             let expected_generation = self.document.begin_folder_ref_snapshot();
-            let cursor = self.collections.get_folder_ref_watch_cursor(&collection_id);
-            let intent = FolderRefIntent {
-                collection_id: collection_id.clone(),
-                folder_ref_entry_id: folder_ref_id,
-                root_path: folder_ref_root,
-                child_path: target_id.clone(),
-                stream_id: cursor
-                    .as_ref()
-                    .map(|c| c.stream_id.clone())
-                    .unwrap_or_default(),
-                subscription_epoch: cursor
-                    .as_ref()
-                    .map(|c| c.subscription_epoch.clone())
-                    .unwrap_or_default(),
-                generation: expected_generation,
+            let snapshot = if let Some(cached) = self.file_cache.get_and_touch(&target_id, now) {
+                cached
+            } else {
+                let cursor = self.collections.get_folder_ref_watch_cursor(&collection_id);
+                let intent = FolderRefIntent {
+                    collection_id: collection_id.clone(),
+                    folder_ref_entry_id: folder_ref_id,
+                    root_path: folder_ref_root.clone(),
+                    child_path: target_id.clone(),
+                    stream_id: cursor
+                        .as_ref()
+                        .map(|c| c.stream_id.clone())
+                        .unwrap_or_default(),
+                    subscription_epoch: cursor
+                        .as_ref()
+                        .map(|c| c.subscription_epoch.clone())
+                        .unwrap_or_default(),
+                    generation: expected_generation,
+                };
+                self.collections
+                    .folder_ref_readiness
+                    .begin_intent(intent.clone());
+                let loaded = self
+                    .collections
+                    .folder_ref_readiness
+                    .resolve_intent_blocking(&self.runtime.services, &intent)
+                    .map_err(|error| error.to_string())?;
+                self.file_cache.insert_foreground_loaded(
+                    &collection_id,
+                    &target_id,
+                    Some(folder_ref_root),
+                    loaded.clone(),
+                    now,
+                );
+                loaded
             };
-            self.collections
-                .folder_ref_readiness
-                .begin_intent(intent.clone());
-            let snapshot = self
-                .collections
-                .folder_ref_readiness
-                .resolve_intent_blocking(&self.runtime.services, &intent)
-                .map_err(|error| error.to_string())?;
             if !self
                 .navigation
                 .is_selection_transition_current(transition_token)
@@ -1059,6 +1231,7 @@ impl AppStore {
     }
 
     /// Close a specific tab; if it is active, enforces save barrier and activates right-then-left neighbor.
+    /// Marks the closed file in `file_cache` so its memory is freed after 60s if not reopened.
     pub fn close_tab(&mut self, path: &str) -> Result<bool, String> {
         let Some(collection_id) = self.collections.active_collection_id.clone() else {
             return Ok(false);
@@ -1066,6 +1239,7 @@ impl AppStore {
         let is_active = paths_equal(self.document.open_file_path.as_deref(), Some(path));
         if !is_active {
             self.navigation.tabs.remove_tab(&collection_id, path);
+            self.file_cache.mark_tab_closed(path, Instant::now());
             return Ok(true);
         }
 
@@ -1073,6 +1247,9 @@ impl AppStore {
             .navigation
             .tabs
             .get_next_tab_after_close(&collection_id, path);
+        if !self.flush_active_document_and_sync_cache() {
+            return Ok(false);
+        }
         if !self
             .document
             .close_file(&self.runtime.services, &self.runtime.ui_state_store, false)
@@ -1080,6 +1257,7 @@ impl AppStore {
             return Ok(false);
         }
         self.navigation.tabs.remove_tab(&collection_id, path);
+        self.file_cache.mark_tab_closed(path, Instant::now());
 
         if let Some(next) = next_tab {
             self.select_entry(Some(next.entry_id))
@@ -1252,6 +1430,7 @@ impl AppStore {
             return ClosePreparationOutcome::BlockedByQuickNotes(message);
         }
 
+        self.file_cache.release_collection();
         self.save_persisted_ui();
         ClosePreparationOutcome::ReadyToClose
     }
@@ -1657,5 +1836,145 @@ mod tests {
             Some(populated_id.as_str())
         );
         assert!(store_missing.selected_entry_id.is_none());
+    }
+
+    #[test]
+    fn app_store_preloads_collection_evicts_closed_tabs_after_60s_and_releases_on_switch_or_close()
+    {
+        use crate::state::file_cache::TAB_CLOSE_EVICTION_TTL;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = BackendRuntime::initialize(AppPaths::from_root(temp.path())).unwrap();
+        let mut store = AppStore::new(runtime);
+        store.run_startup_critical_path().unwrap();
+        store.run_all_startup_waves();
+
+        let dir_a = temp.path().join("col_a");
+        let dir_b = temp.path().join("col_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let a1 = dir_a.join("One.md");
+        let a2 = dir_a.join("Two.md");
+        let a3 = dir_a.join("Three.md");
+        let b1 = dir_b.join("Other.md");
+        fs::write(&a1, "# One\nFirst file").unwrap();
+        fs::write(&a2, "# Two\nSecond file").unwrap();
+        fs::write(&a3, "# Three\nThird file").unwrap();
+        fs::write(&b1, "# Other\nCollection B").unwrap();
+
+        let col_a = store
+            .collections
+            .create_collection(&store.runtime.services, "AlphaCol")
+            .unwrap();
+        let col_b = store
+            .collections
+            .create_collection(&store.runtime.services, "BetaCol")
+            .unwrap();
+
+        // Populate Collection A and Collection B.
+        store.open_collection(&col_b.id).unwrap();
+        store
+            .collections
+            .add_files(
+                &store.runtime.services,
+                &store.runtime.watch_state,
+                &store.runtime.identity_cache,
+                &[path_to_string(&b1)],
+                None,
+                &store.expanded_nodes,
+            )
+            .unwrap();
+
+        store.open_collection(&col_a.id).unwrap();
+        let deltas_a = store
+            .collections
+            .add_files(
+                &store.runtime.services,
+                &store.runtime.watch_state,
+                &store.runtime.identity_cache,
+                &[
+                    path_to_string(&a1),
+                    path_to_string(&a2),
+                    path_to_string(&a3),
+                ],
+                None,
+                &store.expanded_nodes,
+            )
+            .unwrap();
+        let a1_id = deltas_a
+            .iter()
+            .find(|d| paths_equal(d.path.as_deref(), Some(&path_to_string(&a1))))
+            .unwrap()
+            .entry_id
+            .clone();
+        let a2_id = deltas_a
+            .iter()
+            .find(|d| paths_equal(d.path.as_deref(), Some(&path_to_string(&a2))))
+            .unwrap()
+            .entry_id
+            .clone();
+
+        // Re-open Collection A to exercise multi-threaded preload from scratch.
+        store.open_collection(&col_b.id).unwrap();
+        store.open_collection(&col_a.id).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.file_cache.is_preload_active() && Instant::now() < deadline {
+            store.poll_file_cache(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.poll_file_cache(Instant::now());
+
+        assert_eq!(store.file_cache.status().percent(), 100);
+        assert_eq!(store.file_cache.cached_count(), 3);
+        assert!(store.file_cache.is_cached(&path_to_string(&a1)));
+        assert!(store.file_cache.is_cached(&path_to_string(&a2)));
+        assert!(store.file_cache.is_cached(&path_to_string(&a3)));
+
+        // Open a1 & a2 from cache, edit a1, switch to a2 -> flush keeps a1 cache coherent!
+        assert!(store.select_entry(Some(a1_id.clone())).unwrap());
+        store.document.update_content(
+            &store.runtime.ui_state_store,
+            "# One\nUpdated via cache".into(),
+        );
+        assert!(store.select_entry(Some(a2_id)).unwrap());
+        assert_eq!(
+            store
+                .file_cache
+                .peek_snapshot(&path_to_string(&a1))
+                .unwrap()
+                .content,
+            "# One\nUpdated via cache"
+        );
+
+        // Close tab a1 -> stays cached before 60s, evicted at 60s if not reopened.
+        let closed_at = Instant::now();
+        assert!(store.close_tab(&path_to_string(&a1)).unwrap());
+        store.poll_file_cache(closed_at + Duration::from_secs(30));
+        assert!(store.file_cache.is_cached(&path_to_string(&a1)));
+
+        assert!(store.poll_file_cache(closed_at + TAB_CLOSE_EVICTION_TTL + Duration::from_secs(1)));
+        assert!(!store.file_cache.is_cached(&path_to_string(&a1)));
+        assert!(store.file_cache.is_cached(&path_to_string(&a2)));
+
+        // Switching to Collection B immediately frees Collection A's cached files and preloads B.
+        assert!(store.open_collection(&col_b.id).unwrap());
+        assert!(!store.file_cache.is_cached(&path_to_string(&a2)));
+        assert!(!store.file_cache.is_cached(&path_to_string(&a3)));
+
+        let deadline_b = Instant::now() + Duration::from_secs(5);
+        while store.file_cache.is_preload_active() && Instant::now() < deadline_b {
+            store.poll_file_cache(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.poll_file_cache(Instant::now());
+        assert!(store.file_cache.is_cached(&path_to_string(&b1)));
+
+        // Closing the active collection immediately frees all cached files.
+        assert!(store.close_collection().unwrap());
+        assert!(store.collections.active_collection_id.is_none());
+        assert_eq!(store.file_cache.cached_count(), 0);
+        assert_eq!(store.file_cache.cached_bytes(), 0);
     }
 }

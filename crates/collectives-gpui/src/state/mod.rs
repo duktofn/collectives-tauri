@@ -1,6 +1,7 @@
 pub mod app_state;
 pub mod collections;
 pub mod document_session;
+pub mod file_cache;
 pub mod navigation;
 pub mod quick_notes;
 
@@ -19,6 +20,9 @@ pub use collections::{
 pub use document_session::{
     DocumentSession, FilesystemChangeAction, MetadataDeltaKind, MetadataEntryDelta, SaveOutcome,
     SearchPosition, make_recovery_draft_id, normalize_path_key, paths_equal,
+};
+pub use file_cache::{
+    CollectionFileCache, MAX_PRELOAD_FILES, PRELOAD_DRAIN_BATCH, TAB_CLOSE_EVICTION_TTL,
 };
 pub use navigation::{
     EditorTabsState, HistoryDirection, MAX_BACKLINKS, MAX_CACHED_LINK_STATUSES,

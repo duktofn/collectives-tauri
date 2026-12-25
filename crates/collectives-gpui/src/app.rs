@@ -318,6 +318,9 @@ impl CollectivesController {
             None,
         ) {
             Ok(outcome) => {
+                if outcome.written {
+                    self.store.sync_file_cache_after_active_save();
+                }
                 if !outcome.warnings.is_empty() {
                     self.announcer
                         .polite(&outcome.warnings.join(" "), "save-warning", false);
@@ -729,6 +732,9 @@ impl CollectivesController {
             &self.store.runtime.ui_state_store,
             &disk.version_token,
         )?;
+        if ok {
+            self.store.sync_file_cache_after_active_save();
+        }
         self.store.refresh_recovery_drafts();
         Ok(ok)
     }
@@ -739,6 +745,9 @@ impl CollectivesController {
             &self.store.runtime.services,
             &self.store.runtime.ui_state_store,
         )?;
+        if ok {
+            self.store.sync_file_cache_after_active_save();
+        }
         self.store.refresh_active_reference_panels();
         self.store.refresh_recovery_drafts();
         Ok(ok)
@@ -1081,16 +1090,17 @@ impl CollectivesApp {
                     .timer(Duration::from_millis(EVENT_POLL_INTERVAL_MS))
                     .await;
                 let keep_going = this.update_in(cx, |app, window, cx| {
+                    let now = Instant::now();
                     let mut changed = false;
+                    let mut shell_only_changed = false;
                     let polled = app.controller.borrow_mut().store.poll_backend_events();
                     if polled > 0 {
                         changed = true;
                     }
-                    if let Some(save_res) = app
-                        .controller
-                        .borrow_mut()
-                        .flush_autosave_if_due(Instant::now())
-                    {
+                    if app.controller.borrow_mut().store.poll_file_cache(now) {
+                        shell_only_changed = true;
+                    }
+                    if let Some(save_res) = app.controller.borrow_mut().flush_autosave_if_due(now) {
                         if let Err(err) = save_res {
                             app.controller.borrow_mut().store.set_notice(
                                 "Save needs attention",
@@ -1102,6 +1112,8 @@ impl CollectivesApp {
                     }
                     if changed {
                         app.sync_all_views(window, cx);
+                    } else if shell_only_changed {
+                        app.sync_shell_from_store(cx);
                     }
                 });
                 if keep_going.is_err() {
@@ -1305,6 +1317,39 @@ impl CollectivesApp {
                                 Err(err) => {
                                     this.controller.borrow_mut().store.set_notice(
                                         "Could not open collection",
+                                        err,
+                                        NoticeSeverity::Error,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
+                            }
+                        });
+                    });
+                }))
+            },
+            on_close_collection: {
+                let w = make();
+                Some(Rc::new(move |win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let res = this.controller.borrow_mut().store.close_collection();
+                            match res {
+                                Ok(true) => {
+                                    this.sync_all_views(win, cx);
+                                    this.spawn_background_watch_clear(cx);
+                                }
+                                Ok(false) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Unsaved changes",
+                                        "Resolve or save the open note before closing this collection.",
+                                        NoticeSeverity::Warning,
+                                    );
+                                    this.sync_shell_from_store(cx);
+                                }
+                                Err(err) => {
+                                    this.controller.borrow_mut().store.set_notice(
+                                        "Could not close collection",
                                         err,
                                         NoticeSeverity::Error,
                                     );
@@ -2882,6 +2927,16 @@ impl CollectivesApp {
                                     .store
                                     .document
                                     .close_file(&services, &ui, true);
+                                if needs_clear_watches
+                                    || this.controller.borrow().store.file_cache.collection_id()
+                                        == Some(collection_id.as_str())
+                                {
+                                    this.controller
+                                        .borrow_mut()
+                                        .store
+                                        .file_cache
+                                        .release_collection();
+                                }
                                 this.dismiss_modal(window, cx);
                                 this.sync_all_views(window, cx);
                                 if needs_clear_watches {
@@ -3198,6 +3253,11 @@ impl CollectivesApp {
                 err,
                 NoticeSeverity::Error,
             );
+        } else {
+            self.controller
+                .borrow_mut()
+                .store
+                .start_active_collection_preload();
         }
         self.sync_all_views(window, cx);
     }
@@ -3223,6 +3283,11 @@ impl CollectivesApp {
                 err,
                 NoticeSeverity::Error,
             );
+        } else {
+            self.controller
+                .borrow_mut()
+                .store
+                .start_active_collection_preload();
         }
         self.sync_all_views(window, cx);
     }
@@ -3429,6 +3494,11 @@ impl CollectivesApp {
                                 let selected = ctrl.store.selected_entry_id.clone();
                                 let services = ctrl.store.runtime.services.clone();
                                 let ui = ctrl.store.runtime.ui_state_store.clone();
+                                for delta in &deltas {
+                                    if let Some(ref p) = delta.path {
+                                        ctrl.store.file_cache.invalidate_path(p);
+                                    }
+                                }
                                 let _ = ctrl.store.document.apply_metadata_continuity(
                                     &services,
                                     &ui,
@@ -3566,6 +3636,7 @@ impl CollectivesApp {
                                     .collections
                                     .refresh_cached_folder_ref_dir(&services, &parent_str);
                             }
+                            ctrl.store.file_cache.rename_path(&old_path, &new_path);
                             if let Some(col_id) =
                                 ctrl.store.collections.active_collection_id.clone()
                             {
@@ -3657,6 +3728,7 @@ impl CollectivesApp {
                             {
                                 ctrl.store.navigation.tabs.remove_tab(&col_id, &file_path);
                             }
+                            ctrl.store.file_cache.invalidate_path(&file_path);
                         }
                         if let Err(err) = std::fs::remove_file(&file_path)
                             && err.kind() != std::io::ErrorKind::NotFound
