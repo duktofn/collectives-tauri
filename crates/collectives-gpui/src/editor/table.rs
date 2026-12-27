@@ -3,6 +3,9 @@
 //! and `gpui_kit::component::input::{Input, InputState}`.
 
 use crate::editor::commands::all_line_bounds;
+use crate::editor::hscroll::{
+    DEFAULT_HORIZONTAL_FADE_WIDTH_PX, handle_gated_horizontal_wheel, horizontal_fade_overlay,
+};
 use crate::shell::icons::UiIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,9 +14,9 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText,
-    Subscription, Task, TextAlign, UnderlineStyle, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
+    Styled as _, StyledText, Subscription, Task, TextAlign, UnderlineStyle, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use regex::Regex;
 use std::ops::Range;
@@ -766,6 +769,7 @@ fn render_formatted_table_cell(
 pub struct InteractiveTableWidget {
     table: TableModel,
     read_only: bool,
+    scroll_handle: ScrollHandle,
     active_cell: Option<(isize, usize)>,
     hovered_cell: Option<(isize, usize)>,
     editing_cell: Option<(isize, usize)>,
@@ -781,6 +785,7 @@ impl InteractiveTableWidget {
         Self {
             table,
             read_only,
+            scroll_handle: ScrollHandle::new(),
             active_cell: None,
             hovered_cell: None,
             editing_cell: None,
@@ -1156,16 +1161,13 @@ impl Render for InteractiveTableWidget {
             .collect();
 
         // Built-in `gpui_kit::component::table::Table` with full Collectives theme styling
-        let table_el = Table::new()
+        let mut table_el = Table::new()
             .accessibility_label("Markdown table")
             .small()
             .font_family(body_font)
             .text_sm()
             .line_height(relative(1.45))
             .bg(table_bg)
-            .border_1()
-            .border_color(border_color)
-            .rounded_md()
             .overflow_hidden()
             .child(
                 TableHeader::new()
@@ -1178,13 +1180,47 @@ impl Render for InteractiveTableWidget {
             .child(TableBody::new().children(body_rows));
 
         let table_scroll = if wide_columns {
+            // Keep the rounded outer border fixed to the viewport while columns scroll smoothly
+            // inside via `Shift + Wheel` (or horizontal trackpad swipe), letting plain vertical
+            // mouse wheel bubble up to scroll the parent note (`TASK-173`).
+            let scroll_handle = self.scroll_handle.clone();
             div()
-                .id(("tbl-hscroll", self.table.from))
+                .relative()
                 .w_full()
-                .overflow_x_scroll()
-                .child(div().min_w(px((col_count as f32) * 148.0)).child(table_el))
+                .rounded_md()
+                .border_1()
+                .border_color(border_color)
+                .bg(table_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("tbl-hscroll", self.table.from))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&self.scroll_handle)
+                        .on_scroll(cx.listener(move |_this, event: &ScrollEvent, window, cx| {
+                            if handle_gated_horizontal_wheel(&scroll_handle, event, window) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px((col_count as f32) * 148.0))
+                                .child(table_el),
+                        ),
+                )
+                .child(horizontal_fade_overlay(
+                    self.scroll_handle.clone(),
+                    table_bg,
+                    DEFAULT_HORIZONTAL_FADE_WIDTH_PX,
+                    px(0.0),
+                ))
                 .into_any_element()
         } else {
+            table_el = table_el.border_1().border_color(border_color).rounded_md();
             div().w_full().child(table_el).into_any_element()
         };
 
@@ -1389,5 +1425,53 @@ mod tests {
         let serialized = draft.serialize();
         assert!(serialized.contains("left \\| right"));
         assert!(serialized.contains("Column 2"));
+    }
+
+    #[test]
+    fn wide_table_wheel_gating_only_consumes_shift_or_horizontal_gestures() {
+        use crate::editor::hscroll::{
+            HorizontalFadeState, HorizontalWheelAction, classify_horizontal_wheel,
+        };
+
+        let md = "| C1 | C2 | C3 | C4 | C5 | C6 |\n| --- | --- | --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 | 5 | 6 |";
+        let table = &parse_tables(md)[0];
+        assert_eq!(table.layout_mode(), TableLayoutMode::HorizontalScroll);
+
+        // Plain vertical wheel over a wide table passes through so the parent note scrolls.
+        assert_eq!(
+            classify_horizontal_wheel(0.0, -72.0, false, 240.0),
+            HorizontalWheelAction::PassThrough
+        );
+        // Shift + wheel scrolls the table horizontally instead of scrolling the note.
+        assert_eq!(
+            classify_horizontal_wheel(-72.0, 0.0, true, 240.0),
+            HorizontalWheelAction::ConsumeNativeHorizontal
+        );
+        assert_eq!(
+            classify_horizontal_wheel(0.0, -72.0, true, 240.0),
+            HorizontalWheelAction::ApplyHorizontalDelta(-72.0)
+        );
+        // Edge fade reflects overflow on right initially, both in middle, left at end.
+        assert_eq!(
+            HorizontalFadeState::from_scroll(0.0, 240.0),
+            HorizontalFadeState {
+                show_left: false,
+                show_right: true
+            }
+        );
+        assert_eq!(
+            HorizontalFadeState::from_scroll(-120.0, 240.0),
+            HorizontalFadeState {
+                show_left: true,
+                show_right: true
+            }
+        );
+        assert_eq!(
+            HorizontalFadeState::from_scroll(-240.0, 240.0),
+            HorizontalFadeState {
+                show_left: true,
+                show_right: false
+            }
+        );
     }
 }

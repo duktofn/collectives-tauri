@@ -11,6 +11,7 @@
 pub mod chart;
 pub mod commands;
 pub mod highlight;
+pub mod hscroll;
 pub mod html_preview;
 pub mod markdown;
 pub mod slash_menu;
@@ -19,9 +20,9 @@ pub mod view;
 pub mod wikilink;
 
 pub use chart::{
-    CHART_COLORS, ChartBlockView, ChartKind, ChartMarkdownPlugin, ChartSeries, ChartSpec,
-    ChartWidgetEvent, format_percentage, parse_chart_spec, pie_shares, render_chart_plot,
-    serialize_chart_spec, wcag_prefers_dark_text,
+    CHART_COLORS, ChartAxisLayout, ChartBlockView, ChartKind, ChartMarkdownPlugin, ChartSeries,
+    ChartSpec, ChartWidgetEvent, compute_chart_axis_layout, format_percentage, parse_chart_spec,
+    pie_shares, render_chart_plot, serialize_chart_spec, wcag_prefers_dark_text,
 };
 pub use commands::{
     DelimiterEdit, LinePrefixKind, TextEditResult, can_format_document, code_bracket_edit,
@@ -37,6 +38,11 @@ pub use highlight::{
     collectives_highlighter_factory, custom_grammar_for_language, format_code_language_label,
     highlight_markdown_source, resolve_language_for_fence, resolve_language_for_path,
     syntect_language_token, tokenize_custom_grammar, uses_custom_highlighter,
+};
+pub use hscroll::{
+    DEFAULT_HORIZONTAL_FADE_WIDTH_PX, HORIZONTAL_FADE_THRESHOLD_PX, HorizontalFadeState,
+    HorizontalWheelAction, classify_horizontal_wheel, handle_gated_horizontal_wheel,
+    horizontal_fade_overlay,
 };
 pub use html_preview::{
     HtmlPreviewDocument, parse_css_color, render_standalone_html_preview, sanitize_html_for_sandbox,

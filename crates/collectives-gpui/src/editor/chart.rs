@@ -5,14 +5,17 @@
 //! toggleable percentage legend, session-verified Edit/Delete widget actions,
 //! and a built-in `ChartMarkdownPlugin` (`MarkdownPlugin`) for `TextView::markdown`.
 
+use crate::editor::hscroll::{
+    DEFAULT_HORIZONTAL_FADE_WIDTH_PX, handle_gated_horizontal_wheel, horizontal_fade_overlay,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, BarChart, LineChart, PieChart};
 use gpui_kit::component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, EventEmitter, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px, rgb,
+    ParentElement as _, Render, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 use serde_yaml::Value;
 use std::ops::Range;
@@ -445,6 +448,110 @@ struct ChartDatum {
     color: Hsla,
 }
 
+/// Layout policy computed for Cartesian charts (`Bar`, `Line`, `Area`) to prevent
+/// x-axis label overlap and enable horizontal scrolling for wide charts (`TASK-173`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChartAxisLayout {
+    /// Whether to draw X / band-axis tick labels below the plot.
+    pub show_x_axis_labels: bool,
+    /// Stride passed to `tick_margin` when x-axis labels are shown.
+    pub tick_margin: usize,
+    /// Whether the plot should sit inside a horizontally scrollable viewport.
+    pub horizontal_scroll: bool,
+    /// Minimum plot width (in logical pixels) when `horizontal_scroll` is enabled.
+    pub min_plot_width_px: f32,
+}
+
+/// Threshold of visible bars/points above which a Cartesian chart enables horizontal scrolling.
+const CHART_SCROLL_SLOT_THRESHOLD: usize = 6;
+/// Estimated Y-axis gutter width (in logical pixels) added to minimum chart plot width.
+const CHART_Y_AXIS_GUTTER_PX: f32 = 64.0;
+/// Estimated content width (in logical pixels) above which horizontal scrolling is enabled even
+/// for fewer than `CHART_SCROLL_SLOT_THRESHOLD` items (e.g., long category names).
+const CHART_SCROLL_WIDTH_THRESHOLD_PX: f32 = 560.0;
+
+/// Compute X-axis label visibility, tick stride, and horizontal scroll width for a chart.
+///
+/// Rules (`TASK-173`):
+/// - Pie / Doughnut charts never use an X-axis or horizontal scroll.
+/// - Grouped / multi-series `Bar` charts with `show_legend == true` hide the cluttered per-bar
+///   X-axis labels (`show_x_axis_labels = false`) because the bottom legend and hover tooltips
+///   identify every bar cleanly without text overlap.
+/// - Grouped / multi-series `Bar` charts with `show_legend == false` render one clean category
+///   label per group (`tick_margin = visible_series_count`) instead of repeating `label · series`.
+/// - Wide charts (`> 6` bars/points or estimated width `> 560px`) become horizontally scrollable
+///   with a comfortable minimum width so bars and labels never collide.
+pub fn compute_chart_axis_layout(spec: &ChartSpec, visible_series_count: usize) -> ChartAxisLayout {
+    if spec.kind.is_pie() {
+        return ChartAxisLayout {
+            show_x_axis_labels: false,
+            tick_margin: 1,
+            horizontal_scroll: false,
+            min_plot_width_px: 0.0,
+        };
+    }
+
+    let series_n = visible_series_count.max(1);
+    let label_n = spec.labels.len().max(1);
+    let max_label_chars = spec
+        .labels
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0);
+    let estimated_label_slot = ((max_label_chars as f32) * 7.0 + 22.0).clamp(56.0, 160.0);
+
+    match spec.kind {
+        ChartKind::Bar => {
+            let slot_count = label_n * series_n;
+            let is_multi_series = series_n > 1;
+            let show_x_axis_labels = !(is_multi_series && spec.show_legend);
+            let tick_margin = if is_multi_series { series_n } else { 1 };
+
+            let content_width = if !show_x_axis_labels {
+                (slot_count as f32) * 52.0 + CHART_Y_AXIS_GUTTER_PX
+            } else if is_multi_series {
+                let per_bar_w = (slot_count as f32) * 52.0;
+                let per_group_label_w = (label_n as f32) * estimated_label_slot;
+                per_bar_w.max(per_group_label_w) + CHART_Y_AXIS_GUTTER_PX
+            } else {
+                (slot_count as f32) * estimated_label_slot + CHART_Y_AXIS_GUTTER_PX
+            };
+
+            let horizontal_scroll = slot_count > CHART_SCROLL_SLOT_THRESHOLD
+                || content_width > CHART_SCROLL_WIDTH_THRESHOLD_PX;
+            ChartAxisLayout {
+                show_x_axis_labels,
+                tick_margin,
+                horizontal_scroll,
+                min_plot_width_px: if horizontal_scroll {
+                    content_width
+                } else {
+                    0.0
+                },
+            }
+        }
+        ChartKind::Line | ChartKind::Area => {
+            let slot_count = label_n;
+            let point_width = estimated_label_slot.max(64.0);
+            let content_width = (slot_count as f32) * point_width + CHART_Y_AXIS_GUTTER_PX;
+            let horizontal_scroll = slot_count > CHART_SCROLL_SLOT_THRESHOLD
+                || content_width > CHART_SCROLL_WIDTH_THRESHOLD_PX;
+            ChartAxisLayout {
+                show_x_axis_labels: true,
+                tick_margin: 1,
+                horizontal_scroll,
+                min_plot_width_px: if horizontal_scroll {
+                    content_width
+                } else {
+                    0.0
+                },
+            }
+        }
+        ChartKind::Pie | ChartKind::Doughnut => unreachable!(),
+    }
+}
+
 /// Render a parsed `ChartSpec` using `gpui-component`'s built-in chart elements.
 /// Supports multi-series `Bar`, `Line`, and `Area` charts as well as `Pie` and `Doughnut`.
 pub fn render_chart_plot(
@@ -474,6 +581,8 @@ pub fn render_chart_plot(
             .child("All series are hidden. Click a legend item below to restore.")
             .into_any_element();
     }
+
+    let axis_layout = compute_chart_axis_layout(spec, visible_series.len());
 
     let first_series = visible_series
         .first()
@@ -514,6 +623,8 @@ pub fn render_chart_plot(
                     .band(|d| d.label.clone())
                     .value(move |d| d.values.get(s_idx).copied().unwrap_or(0.0))
                     .fill(|d, _, _, _| d.color)
+                    .label_axis(axis_layout.show_x_axis_labels)
+                    .tick_margin(axis_layout.tick_margin)
                     .value_axis(true)
                     .name(series_name)
                     .appear(false)
@@ -526,16 +637,28 @@ pub fn render_chart_plot(
                     value: f64,
                     color: Hsla,
                 }
-                let mut grouped = Vec::with_capacity(spec.labels.len() * visible_series.len());
+                let series_count = visible_series.len();
+                let mut grouped = Vec::with_capacity(spec.labels.len() * series_count);
+                let mut seen_labels = std::collections::HashSet::with_capacity(spec.labels.len());
                 for (i, label) in spec.labels.iter().enumerate() {
+                    // When `show_x_axis_labels` is true (legend hidden), `labeled_items`
+                    // with `tick_margin == series_count` labels `(idx + 1) % series_count == 0`
+                    // (the last bar of each group). Keep every band key unique so `ScaleBand`
+                    // never collapses bars, while only placing the clean category text on the
+                    // single labeled bar of each group.
+                    let unique_category = if seen_labels.insert(label.clone()) {
+                        label.clone()
+                    } else {
+                        format!("{label} ({})", i + 1)
+                    };
                     for (pos, &(_, series)) in visible_series.iter().enumerate() {
                         let color = parse_hex_hsla(&series.color);
-                        // Show category label on the first bar of each group and compact tag on siblings
-                        let band_label = if pos == 0 {
-                            SharedString::from(label.clone())
-                        } else {
-                            SharedString::from(format!("{label} · {}", series.label))
-                        };
+                        let band_label =
+                            if axis_layout.show_x_axis_labels && pos + 1 == series_count {
+                                SharedString::from(unique_category.clone())
+                            } else {
+                                SharedString::from(format!("{i}:{pos}"))
+                            };
                         grouped.push(GroupedBarDatum {
                             band_label,
                             tooltip_title: SharedString::from(format!(
@@ -553,6 +676,8 @@ pub fn render_chart_plot(
                     .value(|d| d.value)
                     .fill(|d, _, _, _| d.color)
                     .tooltip_title(|d| d.tooltip_title.clone())
+                    .label_axis(axis_layout.show_x_axis_labels)
+                    .tick_margin(axis_layout.tick_margin)
                     .value_axis(true)
                     .padding_inner(0.22)
                     .appear(false)
@@ -568,6 +693,8 @@ pub fn render_chart_plot(
                     .y(move |d| d.values.get(s_idx).copied().unwrap_or(0.0))
                     .stroke(parse_hex_hsla(&first_series.color))
                     .name(first_series.label.clone())
+                    .x_axis(axis_layout.show_x_axis_labels)
+                    .tick_margin(axis_layout.tick_margin)
                     .y_axis(true)
                     .dot()
                     .natural()
@@ -577,6 +704,8 @@ pub fn render_chart_plot(
                 let mut chart = AreaChart::new(data)
                     .id(("collectives-line-multi", id_seed))
                     .x(|d| d.label.clone())
+                    .x_axis(axis_layout.show_x_axis_labels)
+                    .tick_margin(axis_layout.tick_margin)
                     .y_axis(true)
                     .appear(false);
                 for (s_idx, s) in visible_series {
@@ -595,6 +724,8 @@ pub fn render_chart_plot(
             let mut chart = AreaChart::new(data)
                 .id(("collectives-area", id_seed))
                 .x(|d| d.label.clone())
+                .x_axis(axis_layout.show_x_axis_labels)
+                .tick_margin(axis_layout.tick_margin)
                 .y_axis(true)
                 .appear(false);
             for (s_idx, s) in visible_series {
@@ -818,6 +949,7 @@ pub struct ChartBlockView {
     yaml: String,
     parsed: Result<ChartSpec, String>,
     read_only: bool,
+    scroll_handle: ScrollHandle,
     slice_visibility: Vec<bool>,
     series_visibility: Vec<bool>,
 }
@@ -842,6 +974,7 @@ impl ChartBlockView {
             yaml,
             parsed,
             read_only,
+            scroll_handle: ScrollHandle::new(),
             slice_visibility: vec![true; len],
             series_visibility: vec![true; series_len],
         }
@@ -938,12 +1071,67 @@ impl Render for ChartBlockView {
 
         let body = match &self.parsed {
             Ok(spec) => {
-                let plot = div().w_full().h(px(250.0)).child(render_chart_plot(
+                let visible_series_count = spec
+                    .series
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| self.series_visibility.get(idx).copied().unwrap_or(true))
+                    .count();
+                let axis_layout = compute_chart_axis_layout(spec, visible_series_count);
+                let plot_surface = theme.secondary;
+                let plot_inner = render_chart_plot(
                     seed,
                     spec,
                     Some(&self.slice_visibility),
                     Some(&self.series_visibility),
-                ));
+                );
+                let plot = if axis_layout.horizontal_scroll {
+                    let scroll_handle = self.scroll_handle.clone();
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(250.0))
+                        .child(
+                            div()
+                                .id(("chart-hscroll", seed))
+                                .size_full()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&self.scroll_handle)
+                                .on_scroll(cx.listener(
+                                    move |_this, event: &ScrollEvent, window, cx| {
+                                        if handle_gated_horizontal_wheel(
+                                            &scroll_handle,
+                                            event,
+                                            window,
+                                        ) {
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(axis_layout.min_plot_width_px))
+                                        .h(px(250.0))
+                                        .child(plot_inner),
+                                ),
+                        )
+                        .child(horizontal_fade_overlay(
+                            self.scroll_handle.clone(),
+                            plot_surface,
+                            DEFAULT_HORIZONTAL_FADE_WIDTH_PX,
+                            px(0.0),
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .h(px(250.0))
+                        .child(plot_inner)
+                        .into_any_element()
+                };
 
                 // Interactive toggleable legend: slice percentages for Pie/Doughnut, series toggles for Bar/Line/Area
                 let legend = if spec.kind.is_pie() && spec.show_legend {
@@ -1121,5 +1309,96 @@ collectives:
         let reparsed = parse_chart_spec(&yaml).unwrap();
         assert_eq!(reparsed.kind, ChartKind::Bar);
         assert_eq!(reparsed.series[0].values, vec![10.0, 20.0]);
+    }
+
+    #[test]
+    fn multi_series_bar_with_legend_hides_cluttered_x_labels_and_enables_hscroll() {
+        let yaml = r#"
+type: bar
+data:
+  labels: [Empty, 100 files, 500 files, 1000 files, Heavy]
+  datasets:
+    - label: Idle Avg (MB)
+      data: [60, 190, 80, 210, 200]
+    - label: Stress Avg (MB)
+      data: [62, 205, 84, 218, 210]
+    - label: Overall Peak (MB)
+      data: [85, 237, 102, 228, 226]
+options:
+  plugins:
+    legend:
+      display: true
+"#;
+        let spec = parse_chart_spec(yaml).unwrap();
+        let layout = compute_chart_axis_layout(&spec, spec.series.len());
+        assert!(!layout.show_x_axis_labels);
+        assert!(layout.horizontal_scroll);
+        assert!(layout.min_plot_width_px >= 800.0);
+    }
+
+    #[test]
+    fn multi_series_bar_without_legend_uses_group_tick_margin() {
+        let yaml = r#"
+type: bar
+data:
+  labels: [Q1, Q2, Q3]
+  datasets:
+    - label: A
+      data: [10, 20, 30]
+    - label: B
+      data: [15, 25, 35]
+    - label: C
+      data: [12, 22, 32]
+options:
+  plugins:
+    legend:
+      display: false
+"#;
+        let spec = parse_chart_spec(yaml).unwrap();
+        let layout = compute_chart_axis_layout(&spec, spec.series.len());
+        assert!(layout.show_x_axis_labels);
+        assert_eq!(layout.tick_margin, 3);
+        assert!(layout.horizontal_scroll);
+    }
+
+    #[test]
+    fn compact_single_series_bar_and_pie_do_not_scroll_horizontally() {
+        let bar = parse_chart_spec(
+            "type: bar\ndata:\n  labels: [Q1, Q2, Q3, Q4]\n  datasets:\n    - label: Sales\n      data: [10, 20, 30, 40]\n",
+        )
+        .unwrap();
+        let bar_layout = compute_chart_axis_layout(&bar, 1);
+        assert!(bar_layout.show_x_axis_labels);
+        assert!(!bar_layout.horizontal_scroll);
+        assert_eq!(bar_layout.min_plot_width_px, 0.0);
+
+        let pie = parse_chart_spec(
+            "type: pie\ndata:\n  labels: [A, B, C, D, E, F, G, H]\n  datasets:\n    - data: [1, 2, 3, 4, 5, 6, 7, 8]\n",
+        )
+        .unwrap();
+        let pie_layout = compute_chart_axis_layout(&pie, 1);
+        assert!(!pie_layout.show_x_axis_labels);
+        assert!(!pie_layout.horizontal_scroll);
+    }
+
+    #[test]
+    fn wide_line_and_long_label_single_bar_enable_horizontal_scroll() {
+        let line = parse_chart_spec(
+            "type: line\ndata:\n  labels: [Jan, Feb, Mar, Apr, May, Jun, Jul, Aug]\n  datasets:\n    - label: Trend\n      data: [1, 2, 3, 4, 5, 6, 7, 8]\n",
+        )
+        .unwrap();
+        let line_layout = compute_chart_axis_layout(&line, 1);
+        assert!(line_layout.show_x_axis_labels);
+        assert!(line_layout.horizontal_scroll);
+        assert!(line_layout.min_plot_width_px >= 576.0);
+
+        let long_bar = parse_chart_spec(
+            "type: bar\ndata:\n  labels: [\"Scenario One Baseline\", \"Scenario Two Stress\", \"Scenario Three Recovery\", \"Scenario Four Peak\", \"Scenario Five Sustained\"]\n  datasets:\n    - label: RAM\n      data: [50, 120, 80, 210, 190]\n",
+        )
+        .unwrap();
+        let long_layout = compute_chart_axis_layout(&long_bar, 1);
+        assert!(long_layout.show_x_axis_labels);
+        assert!(long_layout.horizontal_scroll);
+        assert!(long_layout.min_plot_width_px > 560.0);
     }
 }

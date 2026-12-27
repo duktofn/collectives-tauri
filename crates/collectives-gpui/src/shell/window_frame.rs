@@ -1,13 +1,14 @@
 //! Unified 40px custom frameless `WindowFrame` and per-collection open-file tab strip.
 
+use crate::editor::hscroll::horizontal_fade_overlay;
 use crate::shell::icons::{
     FILE_TYPE_ICON_SIZE, ShellPalette, UiIcon, render_file_type_icon, ui_icon,
 };
 use crate::types::{SaveStatusKind, TabItem};
 use gpui_kit::{
-    AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    WindowControlArea, div, point, px, rgb,
+    AnyElement, ClickEvent, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    WindowControlArea, div, px, rgb,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -510,7 +511,8 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
         );
 
     // Center zone: horizontally scrollable open-file tab strip (NO topbar brand logo/title)
-    let scroll_handle_for_wheel = props.tab_scroll_handle.clone();
+    // Native `overflow_x_scroll` (without axis restriction) scrolls horizontally on both vertical
+    // mouse wheel and horizontal gestures, and triggers view redraw so edge fades stay in sync.
     let center_zone = if !props.tabs.is_empty() {
         let mut strip = div()
             .id("topbar-tabs-strip")
@@ -519,18 +521,7 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
             .items_center()
             .gap(px(4.0))
             .h_full()
-            .overflow_x_scroll()
-            .on_scroll(move |ev: &ScrollEvent, win, _cx| {
-                let delta = ev.delta.pixel_delta(win.line_height());
-                let dy: f32 = delta.y.into();
-                let dx: f32 = delta.x.into();
-                if dy.abs() > dx.abs() {
-                    let current = scroll_handle_for_wheel.offset();
-                    let max_x = f32::from(scroll_handle_for_wheel.max_offset().x).max(0.0);
-                    let next_x = (f32::from(current.x) + dy).clamp(-max_x, 0.0);
-                    scroll_handle_for_wheel.set_offset(point(px(next_x), current.y));
-                }
-            });
+            .overflow_x_scroll();
 
         for (idx, tab) in props.tabs.iter().cloned().enumerate() {
             let is_active = is_same_tab_path(Some(&tab.path), props.active_path);
@@ -547,13 +538,21 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
             ));
         }
 
+        let fade_surface: Hsla = rgb(palette.bg_secondary).into();
         div()
+            .relative()
             .min_w_0()
             .max_w(px(max_tabs_width))
             .h_full()
             .flex()
             .items_center()
             .child(strip)
+            .child(horizontal_fade_overlay(
+                props.tab_scroll_handle.clone(),
+                fade_surface,
+                28.0,
+                px(0.0),
+            ))
             .into_any_element()
     } else {
         div().into_any_element()
@@ -768,5 +767,40 @@ mod tests {
         assert!(!can_format_document_path("style.css"));
         assert!(!can_format_document_path("note.md"));
         assert!(!can_format_document_path("readme.txt"));
+    }
+
+    #[test]
+    fn topbar_tab_strip_fade_indicators_track_horizontal_overflow() {
+        use crate::editor::hscroll::HorizontalFadeState;
+
+        // Tabs fit within max_tabs_width -> no fades.
+        assert_eq!(
+            HorizontalFadeState::from_scroll(0.0, 0.0),
+            HorizontalFadeState::NONE
+        );
+        // Many open tabs overflowing right -> right fade only.
+        assert_eq!(
+            HorizontalFadeState::from_scroll(0.0, 320.0),
+            HorizontalFadeState {
+                show_left: false,
+                show_right: true
+            }
+        );
+        // Scrolled midway across tab strip -> both left and right fades.
+        assert_eq!(
+            HorizontalFadeState::from_scroll(-160.0, 320.0),
+            HorizontalFadeState {
+                show_left: true,
+                show_right: true
+            }
+        );
+        // Scrolled to far right tab -> left fade only.
+        assert_eq!(
+            HorizontalFadeState::from_scroll(-320.0, 320.0),
+            HorizontalFadeState {
+                show_left: true,
+                show_right: false
+            }
+        );
     }
 }
