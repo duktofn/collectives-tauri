@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -11,8 +12,8 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds, Context, Entity, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
-    point, px, size,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind,
+    WindowOptions, div, point, px, size,
 };
 
 use crate::platform::{QuickNoteJournalEntry, WindowPosition};
@@ -170,10 +171,20 @@ impl QuickNoteActiveState {
     }
 }
 
+/// Refreshed companion state returned after a bulk Quick Notes delete operation.
+#[derive(Debug, Clone)]
+pub struct BulkDeleteViewUpdate {
+    pub notes: Vec<QuickNoteSummaryItem>,
+    pub active: Option<QuickNoteActiveState>,
+    pub recoveries: Vec<QuickNoteJournalEntry>,
+    pub recovery_errors: Vec<String>,
+}
+
 /// Global singleton handle preventing duplicate Quick Notes companion windows.
 #[derive(Default)]
 pub struct QuickNotesWindowHandle {
     pub handle: Option<AnyWindowHandle>,
+    pub view: Option<WeakEntity<QuickNotesCompanionView>>,
 }
 
 impl Global for QuickNotesWindowHandle {}
@@ -187,6 +198,9 @@ pub struct QuickNotesCallbacks {
     pub on_rename:
         Option<Rc<dyn Fn(&str, u64, Option<String>) -> Result<QuickNoteActiveState, String>>>,
     pub on_delete: Option<Rc<dyn Fn(&str, u64) -> Result<(), String>>>,
+    pub on_delete_selected: Option<Rc<dyn Fn(&[String]) -> Result<BulkDeleteViewUpdate, String>>>,
+    pub on_delete_all: Option<Rc<dyn Fn() -> Result<BulkDeleteViewUpdate, String>>>,
+    pub on_close: Option<Rc<dyn Fn() -> Result<(), String>>>,
     pub on_keep_draft:
         Option<Rc<dyn Fn(&QuickNoteActiveState) -> Result<QuickNoteActiveState, String>>>,
     pub on_use_saved: Option<Rc<dyn Fn(&str) -> Result<Option<QuickNoteActiveState>, String>>>,
@@ -212,14 +226,26 @@ pub struct QuickNotesCallbacks {
 #[derive(Debug, Clone)]
 enum ConfirmModal {
     DeleteActive,
+    DeleteSelected(Vec<String>),
+    DeleteAll,
     DiscardActiveDraft,
     DiscardOrphan(QuickNoteJournalEntry),
 }
 
 #[cfg(windows)]
-fn apply_windows_topmost(window: &Window, topmost: bool) {
+fn win32_hwnd(window: &Window) -> Option<isize> {
     use raw_window_handle::RawWindowHandle;
 
+    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        return Some(win32.hwnd.get());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn apply_windows_topmost(window: &Window, topmost: bool) {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -239,9 +265,7 @@ fn apply_windows_topmost(window: &Window, topmost: bool) {
         ) -> i32;
     }
 
-    if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(win32) = handle.as_raw()
-    {
+    if let Some(hwnd) = win32_hwnd(window) {
         let insert_after = if topmost {
             HWND_TOPMOST
         } else {
@@ -249,7 +273,7 @@ fn apply_windows_topmost(window: &Window, topmost: bool) {
         };
         unsafe {
             SetWindowPos(
-                win32.hwnd.get(),
+                hwnd,
                 insert_after,
                 0,
                 0,
@@ -263,6 +287,53 @@ fn apply_windows_topmost(window: &Window, topmost: bool) {
 
 #[cfg(not(windows))]
 fn apply_windows_topmost(_window: &Window, _topmost: bool) {}
+
+#[cfg(windows)]
+fn is_windows_window_foreground(window: &Window) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+    }
+    let Some(hwnd) = win32_hwnd(window) else {
+        return false;
+    };
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+#[cfg(not(windows))]
+fn is_windows_window_foreground(window: &Window) -> bool {
+    window.is_window_active()
+}
+
+#[cfg(windows)]
+fn bring_windows_window_to_foreground(window: &Window) {
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_windows_window_to_foreground(_window: &Window) {}
 
 fn current_window_screen_position(window: &Window) -> WindowPosition {
     let bounds = window.window_bounds().get_bounds();
@@ -284,6 +355,7 @@ pub struct QuickNotesCompanionView {
     pub always_on_top: bool,
     pub busy: bool,
     pub window_error: Option<String>,
+    selected_note_ids: HashSet<String>,
     confirm_modal: Option<ConfirmModal>,
     editor_state: Entity<EditorState>,
     title_input: Entity<InputState>,
@@ -357,6 +429,9 @@ impl QuickNotesCompanionView {
         });
 
         apply_windows_topmost(window, always_on_top);
+        if initial_active.is_some() {
+            editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
 
         Self {
             notes: initial_notes,
@@ -369,6 +444,7 @@ impl QuickNotesCompanionView {
             always_on_top,
             busy: false,
             window_error: None,
+            selected_note_ids: HashSet::new(),
             confirm_modal: None,
             editor_state,
             title_input,
@@ -468,6 +544,7 @@ impl QuickNotesCompanionView {
         self.active = Some(note);
         self.orphan = None;
         self.library_open = false;
+        self.selected_note_ids.clear();
         self.renaming = false;
         self.syncing_editor = true;
         self.editor_state
@@ -475,6 +552,49 @@ impl QuickNotesCompanionView {
         self.syncing_editor = false;
         self.editor_state.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    fn apply_bulk_delete_update(
+        &mut self,
+        update: BulkDeleteViewUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_active_id = self.active.as_ref().map(|a| a.id.clone());
+        self.notes = update.notes;
+        self.recoveries = update.recoveries;
+        self.recovery_errors = update.recovery_errors;
+        self.selected_note_ids.clear();
+        self.renaming = false;
+        self.window_error = None;
+
+        match update.active {
+            Some(next_active) => {
+                let changed = prev_active_id.as_deref() != Some(next_active.id.as_str());
+                let content = next_active.content.clone();
+                self.active = Some(next_active);
+                if changed {
+                    self.syncing_editor = true;
+                    self.editor_state
+                        .update(cx, |s, cx| s.set_value(content, window, cx));
+                    self.syncing_editor = false;
+                }
+            }
+            None => {
+                self.active = None;
+                self.syncing_editor = true;
+                self.editor_state
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                self.syncing_editor = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.library_open && !self.renaming && self.active.is_some() {
+            self.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -559,8 +679,18 @@ impl QuickNotesCompanionView {
                 break;
             }
         }
+        if let Some(on_close) = self.callbacks.on_close.clone()
+            && let Err(err) = on_close()
+        {
+            self.window_error = Some(err);
+            cx.notify();
+            return false;
+        }
         if cx.has_global::<QuickNotesWindowHandle>() {
-            cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = None);
+            cx.update_global::<QuickNotesWindowHandle, _>(|g, _| {
+                g.handle = None;
+                g.view = None;
+            });
         }
         true
     }
@@ -578,6 +708,10 @@ impl QuickNotesCompanionView {
                     self.notes = notes;
                     self.recoveries = recoveries;
                     self.recovery_errors = errors;
+                    let valid_ids: HashSet<&str> =
+                        self.notes.iter().map(|n| n.id.as_str()).collect();
+                    self.selected_note_ids
+                        .retain(|id| valid_ids.contains(id.as_str()));
                 }
                 Err(err) => self.window_error = Some(err),
             }
@@ -611,6 +745,14 @@ impl Render for QuickNotesCompanionView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                    && event.keystroke.modifiers.shift
+                    && key.eq_ignore_ascii_case("q")
+                {
+                    cx.stop_propagation();
+                    this.request_close(window, cx);
+                    return;
+                }
+                if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
                     && key == "s"
                 {
                     cx.stop_propagation();
@@ -628,6 +770,7 @@ impl Render for QuickNotesCompanionView {
                         cx.notify();
                     } else if this.library_open {
                         this.library_open = false;
+                        this.selected_note_ids.clear();
                         this.editor_state.update(cx, |s, cx| s.focus(window, cx));
                         cx.notify();
                     } else {
@@ -724,6 +867,8 @@ impl Render for QuickNotesCompanionView {
                                                 this.library_open = !this.library_open;
                                                 if this.library_open {
                                                     this.refresh_library(cx);
+                                                } else {
+                                                    this.selected_note_ids.clear();
                                                 }
                                                 cx.notify();
                                             })),
@@ -994,106 +1139,349 @@ impl Render for QuickNotesCompanionView {
                     // Full-width seamless library overlay (editor stays mounted underneath)
                     .when(self.library_open, |container| {
                         let active_id = self.active.as_ref().map(|a| a.id.clone());
+                        let total_notes = self.notes.len();
+                        let selected_count = self
+                            .notes
+                            .iter()
+                            .filter(|n| self.selected_note_ids.contains(&n.id))
+                            .count();
+                        let all_selected = total_notes > 0 && selected_count == total_notes;
+
                         container.child(
                             div()
-                                .id("qn-library-list")
                                 .absolute()
                                 .inset_0()
                                 .bg(theme.background)
-                                .p_3()
-                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .when(self.notes.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .p_4()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("No notes yet. Capture your first thought."),
-                                    )
-                                })
-                                .children(self.notes.iter().map(|note| {
-                                    let is_current = active_id.as_deref() == Some(note.id.as_str());
-                                    let title = if is_current {
-                                        self.active
-                                            .as_ref()
-                                            .map(QuickNoteActiveState::display_title)
-                                            .unwrap_or_else(|| note.display_title.clone())
-                                    } else {
-                                        note.display_title.clone()
-                                    };
-                                    let note_id = note.id.clone();
+                                .overflow_hidden()
+                                // Compact bulk-action toolbar at top of library
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("qn-note-{note_id}")))
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
                                         .px_3()
                                         .py_2()
-                                        .rounded_md()
-                                        .when(is_current, |r| {
-                                            r.bg(theme.list_hover)
-                                                .border_l_2()
-                                                .border_color(theme.primary)
-                                        })
-                                        .hover(|s| s.bg(theme.list_hover))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if !this.flush_active(cx) {
-                                                this.window_error = Some("Save needs attention before switching notes.".into());
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if let Some(cb) = this.callbacks.on_select.clone() {
-                                                match cb(&note_id) {
-                                                    Ok(selected) => this.set_active_note(selected, window, cx),
-                                                    Err(err) => {
-                                                        this.window_error = Some(err);
+                                        .flex_shrink_0()
+                                        .border_b_1()
+                                        .border_color(theme.border.alpha(0.5))
+                                        .child(
+                                            Checkbox::new("qn-select-all")
+                                                .checked(all_selected)
+                                                .disabled(blocked || total_notes == 0)
+                                                .label("All")
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        if *checked {
+                                                            this.selected_note_ids = this
+                                                                .notes
+                                                                .iter()
+                                                                .map(|n| n.id.clone())
+                                                                .collect();
+                                                        } else {
+                                                            this.selected_note_ids.clear();
+                                                        }
                                                         cx.notify();
-                                                    }
-                                                }
-                                            }
-                                        }))
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("qn-delete-selected")
+                                                        .danger()
+                                                        .xsmall()
+                                                        .label(format!(
+                                                            "Delete selected ({selected_count})"
+                                                        ))
+                                                        .disabled(blocked || selected_count == 0)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if !this.flush_active(cx) {
+                                                                this.window_error = Some(
+                                                                    "Save needs attention before deleting notes."
+                                                                        .into(),
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            let ids: Vec<String> = this
+                                                                .notes
+                                                                .iter()
+                                                                .filter(|n| {
+                                                                    this.selected_note_ids
+                                                                        .contains(&n.id)
+                                                                })
+                                                                .map(|n| n.id.clone())
+                                                                .collect();
+                                                            if !ids.is_empty() {
+                                                                this.confirm_modal = Some(
+                                                                    ConfirmModal::DeleteSelected(
+                                                                        ids,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("qn-delete-all")
+                                                        .outline()
+                                                        .xsmall()
+                                                        .label("Delete all")
+                                                        .disabled(blocked || total_notes == 0)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if !this.flush_active(cx) {
+                                                                this.window_error = Some(
+                                                                    "Save needs attention before deleting all notes."
+                                                                        .into(),
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            if !this.notes.is_empty() {
+                                                                this.confirm_modal =
+                                                                    Some(ConfirmModal::DeleteAll);
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("qn-library-list")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .p_3()
+                                        .overflow_y_scroll()
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title))
-                                        .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from(note.updated_at_label.clone())))
-                                }))
-                                .when(!self.recoveries.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .mt_4()
-                                            .pt_3()
-                                            .border_t_1()
-                                            .border_color(theme.border)
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(div().px_2().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(theme.muted_foreground).child("Recovered drafts"))
-                                            .children(self.recoveries.iter().map(|entry| {
-                                                let entry_clone = entry.clone();
-                                                let title = quick_note_display_title(entry.draft.title.as_deref(), &entry.draft.content);
+                                        .when(self.notes.is_empty(), |list| {
+                                            list.child(
                                                 div()
-                                                    .id(SharedString::from(format!("qn-rec-{}", entry.key)))
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded_md()
-                                                    .hover(|s| s.bg(theme.list_hover))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.orphan = Some(entry_clone.clone());
-                                                        this.active = None;
-                                                        this.library_open = false;
-                                                        cx.notify();
-                                                    }))
+                                                    .p_4()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("No notes yet. Capture your first thought."),
+                                            )
+                                        })
+                                        .children(self.notes.iter().map(|note| {
+                                            let is_current =
+                                                active_id.as_deref() == Some(note.id.as_str());
+                                            let is_selected =
+                                                self.selected_note_ids.contains(&note.id);
+                                            let title = if is_current {
+                                                self.active
+                                                    .as_ref()
+                                                    .map(QuickNoteActiveState::display_title)
+                                                    .unwrap_or_else(|| note.display_title.clone())
+                                            } else {
+                                                note.display_title.clone()
+                                            };
+                                            let note_id_select = note.id.clone();
+                                            let note_id_open = note.id.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "qn-note-{}",
+                                                    note.id
+                                                )))
+                                                .px_2()
+                                                .py_2()
+                                                .rounded_md()
+                                                .when(is_current, |r| {
+                                                    r.bg(theme.list_hover)
+                                                        .border_l_2()
+                                                        .border_color(theme.primary)
+                                                })
+                                                .when(is_selected && !is_current, |r| {
+                                                    r.bg(theme.primary.alpha(0.08))
+                                                })
+                                                .hover(|s| s.bg(theme.list_hover))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(
+                                                            Checkbox::new(SharedString::from(
+                                                                format!(
+                                                                    "qn-select-{}",
+                                                                    note.id
+                                                                ),
+                                                            ))
+                                                            .checked(is_selected)
+                                                            .disabled(blocked)
+                                                            .on_change(cx.listener(
+                                                                move |this,
+                                                                      checked: &bool,
+                                                                      _,
+                                                                      cx| {
+                                                                    if *checked {
+                                                                        this.selected_note_ids
+                                                                            .insert(
+                                                                                note_id_select
+                                                                                    .clone(),
+                                                                            );
+                                                                    } else {
+                                                                        this.selected_note_ids
+                                                                            .remove(
+                                                                                &note_id_select,
+                                                                            );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "qn-open-{}",
+                                                            note.id
+                                                        )))
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if !this.flush_active(cx) {
+                                                                    this.window_error = Some(
+                                                                        "Save needs attention before switching notes."
+                                                                            .into(),
+                                                                    );
+                                                                    cx.notify();
+                                                                    return;
+                                                                }
+                                                                if let Some(cb) =
+                                                                    this.callbacks.on_select.clone()
+                                                                {
+                                                                    match cb(&note_id_open) {
+                                                                        Ok(selected) => {
+                                                                            this.set_active_note(
+                                                                                selected, window,
+                                                                                cx,
+                                                                            )
+                                                                        }
+                                                                        Err(err) => {
+                                                                            this.window_error =
+                                                                                Some(err);
+                                                                            cx.notify();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                        ))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .truncate()
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(SharedString::from(
+                                                                    note.updated_at_label.clone(),
+                                                                )),
+                                                        ),
+                                                )
+                                        }))
+                                        .when(!self.recoveries.is_empty(), |list| {
+                                            list.child(
+                                                div()
+                                                    .mt_4()
+                                                    .pt_3()
+                                                    .border_t_1()
+                                                    .border_color(theme.border)
                                                     .flex()
                                                     .flex_col()
                                                     .gap_1()
-                                                    .child(div().text_xs().font_weight(gpui_kit::FontWeight::SEMIBOLD).truncate().child(title))
-                                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Review recovered text"))
-                                            })),
-                                    )
-                                }),
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("Recovered drafts"),
+                                                    )
+                                                    .children(self.recoveries.iter().map(
+                                                        |entry| {
+                                                            let entry_clone = entry.clone();
+                                                            let title = quick_note_display_title(
+                                                                entry.draft.title.as_deref(),
+                                                                &entry.draft.content,
+                                                            );
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "qn-rec-{}",
+                                                                    entry.key
+                                                                )))
+                                                                .px_3()
+                                                                .py_2()
+                                                                .rounded_md()
+                                                                .hover(|s| s.bg(theme.list_hover))
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.orphan = Some(
+                                                                            entry_clone.clone(),
+                                                                        );
+                                                                        this.active = None;
+                                                                        this.library_open = false;
+                                                                        this.selected_note_ids
+                                                                            .clear();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(title),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .child(
+                                                                            "Review recovered text",
+                                                                        ),
+                                                                )
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
                         )
                     }),
             )
@@ -1160,26 +1548,72 @@ impl Render for QuickNotesCompanionView {
             )
             // Delete / discard confirmation overlays
             .when_some(self.confirm_modal.clone(), |root, modal| {
-                let (title, body, confirm_label, preview) = match &modal {
-                    ConfirmModal::DeleteActive => {
-                        let a = self.active.as_ref();
-                        (
-                            "Delete Quick Note permanently?",
-                            format!(
-                                "“{}” and its recovered drafts will be deleted. This cannot be undone.",
-                                a.map(QuickNoteActiveState::display_title).unwrap_or_default()
-                            ),
-                            "Delete permanently",
-                            a.map(|x| x.content.clone()),
-                        )
-                    }
-                    ConfirmModal::DiscardActiveDraft | ConfirmModal::DiscardOrphan(_) => (
-                        "Discard this local draft?",
-                        "The local recovery text will be removed. The saved note will stay as it is.".to_string(),
-                        "Discard draft",
-                        None,
-                    ),
-                };
+                let (title, body, confirm_label, preview): (String, String, String, Option<String>) =
+                    match &modal {
+                        ConfirmModal::DeleteActive => {
+                            let a = self.active.as_ref();
+                            (
+                                "Delete Quick Note permanently?".to_string(),
+                                format!(
+                                    "“{}” and its recovered drafts will be deleted. This cannot be undone.",
+                                    a.map(QuickNoteActiveState::display_title)
+                                        .unwrap_or_default()
+                                ),
+                                "Delete permanently".to_string(),
+                                a.map(|x| x.content.clone()),
+                            )
+                        }
+                        ConfirmModal::DeleteSelected(ids) => {
+                            let count = ids.len();
+                            let noun = if count == 1 { "note" } else { "notes" };
+                            let mut preview_lines: Vec<String> = ids
+                                .iter()
+                                .take(5)
+                                .map(|id| {
+                                    let label = self
+                                        .notes
+                                        .iter()
+                                        .find(|n| &n.id == id)
+                                        .map(|n| n.display_title.as_str())
+                                        .unwrap_or("Untitled");
+                                    format!("• {label}")
+                                })
+                                .collect();
+                            if count > 5 {
+                                preview_lines.push(format!("…and {} more", count - 5));
+                            }
+                            (
+                                format!(
+                                    "Delete {count} selected Quick {} permanently?",
+                                    if count == 1 { "Note" } else { "Notes" }
+                                ),
+                                format!(
+                                    "{count} selected quick {noun} and any matching recovered drafts will be permanently deleted. This cannot be undone."
+                                ),
+                                format!("Delete {count} permanently"),
+                                (!preview_lines.is_empty()).then(|| preview_lines.join("\n")),
+                            )
+                        }
+                        ConfirmModal::DeleteAll => {
+                            let count = self.notes.len();
+                            let noun = if count == 1 { "note" } else { "notes" };
+                            (
+                                "Delete all Quick Notes permanently?".to_string(),
+                                format!(
+                                    "All {count} quick {noun} and their recovered drafts will be permanently deleted. This cannot be undone."
+                                ),
+                                "Delete all permanently".to_string(),
+                                None,
+                            )
+                        }
+                        ConfirmModal::DiscardActiveDraft | ConfirmModal::DiscardOrphan(_) => (
+                            "Discard this local draft?".to_string(),
+                            "The local recovery text will be removed. The saved note will stay as it is."
+                                .to_string(),
+                            "Discard draft".to_string(),
+                            None,
+                        ),
+                    };
                 root.child(
                     div()
                         .absolute()
@@ -1202,7 +1636,12 @@ impl Render for QuickNotesCompanionView {
                                 .flex()
                                 .flex_col()
                                 .gap_3()
-                                .child(div().text_base().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(title))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child(SharedString::from(title)),
+                                )
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(body))
                                 .when_some(preview, |c, text| {
                                     c.child(
@@ -1247,14 +1686,67 @@ impl Render for QuickNotesCompanionView {
                                                                     match cb(&active.id, active.revision) {
                                                                         Ok(()) => {
                                                                             this.notes.retain(|n| n.id != active.id);
+                                                                            this.selected_note_ids.remove(&active.id);
                                                                             this.active = None;
                                                                         }
                                                                         Err(err) => this.window_error = Some(err),
                                                                     }
                                                                 } else {
                                                                     this.notes.retain(|n| n.id != active.id);
+                                                                    this.selected_note_ids.remove(&active.id);
                                                                     this.active = None;
                                                                 }
+                                                            }
+                                                        }
+                                                        ConfirmModal::DeleteSelected(ids) => {
+                                                            if let Some(cb) =
+                                                                this.callbacks.on_delete_selected.clone()
+                                                            {
+                                                                match cb(ids) {
+                                                                    Ok(update) => this
+                                                                        .apply_bulk_delete_update(
+                                                                            update, window, cx,
+                                                                        ),
+                                                                    Err(err) => {
+                                                                        this.window_error = Some(err)
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                let id_set: HashSet<&str> = ids
+                                                                    .iter()
+                                                                    .map(String::as_str)
+                                                                    .collect();
+                                                                this.notes.retain(|n| {
+                                                                    !id_set.contains(n.id.as_str())
+                                                                });
+                                                                this.selected_note_ids.clear();
+                                                                if this.active.as_ref().is_some_and(
+                                                                    |a| {
+                                                                        id_set
+                                                                            .contains(a.id.as_str())
+                                                                    },
+                                                                ) {
+                                                                    this.active = None;
+                                                                }
+                                                            }
+                                                        }
+                                                        ConfirmModal::DeleteAll => {
+                                                            if let Some(cb) =
+                                                                this.callbacks.on_delete_all.clone()
+                                                            {
+                                                                match cb() {
+                                                                    Ok(update) => this
+                                                                        .apply_bulk_delete_update(
+                                                                            update, window, cx,
+                                                                        ),
+                                                                    Err(err) => {
+                                                                        this.window_error = Some(err)
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                this.notes.clear();
+                                                                this.selected_note_ids.clear();
+                                                                this.active = None;
                                                             }
                                                         }
                                                         ConfirmModal::DiscardActiveDraft => {
@@ -1292,6 +1784,50 @@ impl Render for QuickNotesCompanionView {
     }
 }
 
+/// If the singleton Quick Notes companion window is already open, either close it cleanly when
+/// it is already the active foreground window, or bring it to the foreground and focus its editor.
+/// Returns `true` if an open window was handled, or `false` if the caller should open a new window.
+pub fn toggle_existing_quick_notes_window(cx: &mut App) -> bool {
+    if !cx.has_global::<QuickNotesWindowHandle>() {
+        return false;
+    }
+    let (handle, view_weak) = {
+        let state = cx.global::<QuickNotesWindowHandle>();
+        (state.handle, state.view.clone())
+    };
+    let Some(existing) = handle else {
+        return false;
+    };
+
+    let handled = existing.update(cx, |_, window, cx| {
+        if is_windows_window_foreground(window) {
+            if let Some(view) = view_weak.clone() {
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.request_close(window, cx));
+                });
+            }
+        } else {
+            bring_windows_window_to_foreground(window);
+            window.activate_window();
+            if let Some(view) = view_weak.clone() {
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.focus_editor(window, cx));
+                });
+            }
+        }
+    });
+
+    if handled.is_ok() {
+        true
+    } else {
+        cx.update_global::<QuickNotesWindowHandle, _>(|g, _| {
+            g.handle = None;
+            g.view = None;
+        });
+        false
+    }
+}
+
 /// Open or focus the singleton frameless Quick Notes companion window.
 #[allow(clippy::too_many_arguments)]
 pub fn open_or_focus_quick_notes_window(
@@ -1306,9 +1842,19 @@ pub fn open_or_focus_quick_notes_window(
     if !cx.has_global::<QuickNotesWindowHandle>() {
         cx.set_global(QuickNotesWindowHandle::default());
     }
-    if let Some(existing) = cx.global::<QuickNotesWindowHandle>().handle {
-        let focused = existing.update(cx, |_, window, _| {
+    let (existing_handle, existing_view) = {
+        let g = cx.global::<QuickNotesWindowHandle>();
+        (g.handle, g.view.clone())
+    };
+    if let Some(existing) = existing_handle {
+        let focused = existing.update(cx, |_, window, cx| {
+            bring_windows_window_to_foreground(window);
             window.activate_window();
+            if let Some(view) = existing_view.clone() {
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.focus_editor(window, cx));
+                });
+            }
         });
         if focused.is_ok() {
             return Ok(existing);
@@ -1386,14 +1932,20 @@ pub fn open_or_focus_quick_notes_window(
         })
     })?;
     let view_weak = view.downgrade();
+    let close_weak = view_weak.clone();
     let _ = handle.update(cx, |_, window, cx| {
+        bring_windows_window_to_foreground(window);
+        window.activate_window();
         window.on_window_should_close(cx, move |window, cx| {
-            view_weak
+            close_weak
                 .update(cx, |this, cx| this.allow_os_close(window, cx))
                 .unwrap_or(true)
         });
     });
-    cx.update_global::<QuickNotesWindowHandle, _>(|g, _| g.handle = Some(handle));
+    cx.update_global::<QuickNotesWindowHandle, _>(|g, _| {
+        g.handle = Some(handle);
+        g.view = Some(view_weak);
+    });
     Ok(handle)
 }
 

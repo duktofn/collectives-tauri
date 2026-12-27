@@ -31,8 +31,9 @@ pub use navigation::{
     extract_outline_headings, tab_label_for_path,
 };
 pub use quick_notes::{
-    QUICK_NOTE_DEBOUNCE_MS, QuickNoteBlockedKind, QuickNoteSession, QuickNoteSessionState,
-    QuickNotesWorkspace, RecoveryRelation, classify_recovery_relation, quick_note_display_title,
+    BulkDeleteOutcome, QUICK_NOTE_DEBOUNCE_MS, QuickNoteBlockedKind, QuickNoteSession,
+    QuickNoteSessionState, QuickNotesWorkspace, RecoveryRelation, classify_recovery_relation,
+    is_quick_note_empty, quick_note_display_title,
 };
 
 use crate::platform::UiStateStore;

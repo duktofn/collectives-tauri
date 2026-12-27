@@ -29,6 +29,20 @@ pub fn quick_note_display_title(title: Option<&str>, content: &str) -> String {
         .unwrap_or_else(|| "Untitled".to_string())
 }
 
+/// Returns `true` when both the explicit title and body content are empty or whitespace-only.
+pub fn is_quick_note_empty(title: Option<&str>, content: &str) -> bool {
+    let title_empty = title.is_none_or(|value| value.trim().is_empty());
+    title_empty && content.trim().is_empty()
+}
+
+/// Outcome of a confirmed bulk Quick Notes deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkDeleteOutcome {
+    pub deleted_ids: Vec<String>,
+    pub active_was_deleted: bool,
+    pub skipped: usize,
+}
+
 /// Exact 5-rule lineage replay check (`DEC-021`).
 pub fn classify_recovery_relation(
     draft: &QuickNoteRecoveryDraft,
@@ -709,6 +723,118 @@ impl QuickNotesWorkspace {
         }
     }
 
+    /// Flush any dirty active note, permanently delete each specified note ID, clean up matching
+    /// recovery journals, refresh the library list, and switch to the next remaining note if the
+    /// active note was deleted.
+    pub fn delete_many_confirmed(
+        &mut self,
+        repo: &QuickNoteRepository,
+        ui_state: &UiStateStore,
+        note_ids: &[String],
+    ) -> Result<BulkDeleteOutcome, String> {
+        self.error = None;
+        if note_ids.is_empty() {
+            return Ok(BulkDeleteOutcome {
+                deleted_ids: Vec::new(),
+                active_was_deleted: false,
+                skipped: 0,
+            });
+        }
+        if !self.flush_active(repo, ui_state) {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Save needs attention before deleting notes.".into()));
+        }
+
+        let mut unique_ids = Vec::with_capacity(note_ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(note_ids.len());
+        for id in note_ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.clone());
+            }
+        }
+
+        let active_id = self.active.as_ref().map(|session| session.state().note.id);
+        let mut deleted_ids = Vec::new();
+        let mut active_was_deleted = false;
+        let mut skipped = 0usize;
+        let mut cleanup_errors = Vec::new();
+
+        for id in &unique_ids {
+            let Some(current) = repo.read(id)? else {
+                skipped += 1;
+                if active_id.as_deref() == Some(id.as_str()) {
+                    self.active = None;
+                    active_was_deleted = true;
+                }
+                if let Err(cause) = ui_state.remove_quick_note_recoveries_for_note(id) {
+                    cleanup_errors.push(cause);
+                }
+                continue;
+            };
+            match repo.delete(&current.id, current.revision, true)? {
+                DeleteQuickNoteResult::Deleted { id: deleted_id } => {
+                    if active_id.as_deref() == Some(deleted_id.as_str()) {
+                        if let Some(session) = self.active.as_mut() {
+                            let _ = session.retire_deleted(&deleted_id);
+                        }
+                        self.active = None;
+                        active_was_deleted = true;
+                    }
+                    if let Err(cause) = ui_state.remove_quick_note_recoveries_for_note(&deleted_id)
+                    {
+                        cleanup_errors.push(cause);
+                    }
+                    deleted_ids.push(deleted_id);
+                }
+                DeleteQuickNoteResult::Stale { .. }
+                | DeleteQuickNoteResult::NotFound { .. }
+                | DeleteQuickNoteResult::ConfirmationRequired => {
+                    skipped += 1;
+                }
+            }
+        }
+
+        self.notes = repo.list()?;
+        self.reload_recoveries(ui_state);
+
+        if active_was_deleted && let Some(next_id) = self.notes.first().map(|item| item.id.clone())
+        {
+            let _ = self.select(repo, ui_state, &next_id)?;
+        }
+
+        if !cleanup_errors.is_empty() {
+            self.error = Some(format!(
+                "Notes deleted, but recovery cleanup needs attention: {}",
+                cleanup_errors.join("; ")
+            ));
+        }
+
+        Ok(BulkDeleteOutcome {
+            deleted_ids,
+            active_was_deleted,
+            skipped,
+        })
+    }
+
+    /// Flush any dirty active note and permanently delete every persisted Quick Note.
+    pub fn delete_all_confirmed(
+        &mut self,
+        repo: &QuickNoteRepository,
+        ui_state: &UiStateStore,
+    ) -> Result<BulkDeleteOutcome, String> {
+        self.error = None;
+        if !self.flush_active(repo, ui_state) {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "Save needs attention before deleting all notes.".into()));
+        }
+        let all_ids: Vec<String> = repo.list()?.into_iter().map(|item| item.id).collect();
+        self.delete_many_confirmed(repo, ui_state, &all_ids)
+    }
+
     pub fn keep_draft(&mut self, repo: &QuickNoteRepository, ui_state: &UiStateStore) -> bool {
         let Some(session) = self.active.as_mut() else {
             return false;
@@ -781,10 +907,60 @@ impl QuickNotesWorkspace {
         self.flush_active(repo, ui_state)
     }
 
+    /// Delete any persisted empty quick notes (both title and content empty/whitespace) that have
+    /// no active unsaved recovery drafts.
+    fn prune_empty_notes(&mut self, repo: &QuickNoteRepository, ui_state: &UiStateStore) {
+        self.reload_recoveries(ui_state);
+        let protected_ids: std::collections::HashSet<&str> = self
+            .recoveries
+            .iter()
+            .map(|entry| entry.draft.note_id.as_str())
+            .collect();
+
+        let Ok(persisted) = repo.list() else {
+            return;
+        };
+
+        let mut deleted_any = false;
+        for summary in &persisted {
+            if protected_ids.contains(summary.id.as_str()) {
+                continue;
+            }
+            // Fast pre-filter: empty notes always have empty/blank title and "Untitled" display title.
+            if summary
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty())
+                || summary.display_title != "Untitled"
+            {
+                continue;
+            }
+            if let Ok(Some(note)) = repo.read(&summary.id)
+                && is_quick_note_empty(note.title.as_deref(), &note.content)
+                && matches!(
+                    repo.delete(&note.id, note.revision, true),
+                    Ok(DeleteQuickNoteResult::Deleted { .. })
+                )
+            {
+                let _ = ui_state.remove_quick_note_recoveries_for_note(&note.id);
+                deleted_any = true;
+            }
+        }
+
+        if deleted_any {
+            if let Ok(updated) = repo.list() {
+                self.notes = updated;
+            }
+        } else {
+            self.notes = persisted;
+        }
+    }
+
     pub fn close(&mut self, repo: &QuickNoteRepository, ui_state: &UiStateStore) -> bool {
         if !self.release(repo, ui_state) {
             return false;
         }
+        self.prune_empty_notes(repo, ui_state);
         self.is_open = false;
         self.reload_recoveries(ui_state);
         true
@@ -923,5 +1099,143 @@ mod tests {
         assert_ne!(saved.id, target.id);
         assert_eq!(saved.title.as_deref(), Some("Recovered"));
         assert!(ws.close(repo, ui));
+    }
+
+    #[test]
+    fn detects_empty_quick_notes_accurately() {
+        assert!(is_quick_note_empty(None, ""));
+        assert!(is_quick_note_empty(None, "   \r\n\t  "));
+        assert!(is_quick_note_empty(Some(""), ""));
+        assert!(is_quick_note_empty(Some("   \t "), " \n "));
+
+        assert!(!is_quick_note_empty(Some("Title only"), ""));
+        assert!(!is_quick_note_empty(Some("  Title  "), "   "));
+        assert!(!is_quick_note_empty(None, "Body only"));
+        assert!(!is_quick_note_empty(Some("   "), "\n  Untitled  \n"));
+        assert!(!is_quick_note_empty(Some("T"), "Body"));
+    }
+
+    #[test]
+    fn close_auto_deletes_empty_active_and_persisted_notes_while_preserving_non_empty_and_conflicts()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            BackendRuntime::initialize(AppPaths::from_root(temp.path().join("app"))).unwrap();
+        let repo = &runtime.services.quick_notes;
+        let ui = &runtime.ui_state_store;
+
+        // Seed notes:
+        // 1. Persisted empty note (should be pruned on close)
+        let stale_empty = repo.create(Some("   ".into()), " \n ".into()).unwrap();
+        // 2. Title-only note (must be kept)
+        let title_only = repo.create(Some("Keep title".into()), "".into()).unwrap();
+        // 3. Body-only note whose body literally equals "Untitled" (must be kept)
+        let untitled_body = repo.create(None, "Untitled".into()).unwrap();
+        // 4. Persisted empty note that has an active unsaved recovery draft (must NOT be pruned)
+        let protected_empty = repo.create(None, String::new()).unwrap();
+        let protected_key = UiStateStore::new_quick_note_journal_key();
+        ui.write_quick_note_recovery(
+            &protected_key,
+            &QuickNoteRecoveryDraft {
+                version: 1,
+                note_id: protected_empty.id.clone(),
+                base_revision: protected_empty.revision,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                pending_write_id: None,
+                title: None,
+                content: "Unsaved draft text".into(),
+            },
+        )
+        .unwrap();
+
+        let mut ws = QuickNotesWorkspace::new();
+        assert!(ws.open(repo, ui).unwrap());
+        let active_empty_id = ws.active_state().unwrap().note.id;
+
+        // Close without typing anything: both the active empty note and stale_empty are deleted.
+        assert!(ws.close(repo, ui));
+        assert!(!ws.is_open);
+        assert!(ws.active.is_none());
+        assert!(repo.read(&active_empty_id).unwrap().is_none());
+        assert!(repo.read(&stale_empty.id).unwrap().is_none());
+        assert!(repo.read(&title_only.id).unwrap().is_some());
+        assert!(repo.read(&untitled_body.id).unwrap().is_some());
+        assert!(repo.read(&protected_empty.id).unwrap().is_some());
+
+        // Safe-close barrier (DEC-021): a non-empty note with a save conflict still blocks close.
+        assert!(ws.open(repo, ui).unwrap());
+        let key = ws.active_key;
+        let conflict_id = ws.active_state().unwrap().note.id;
+        assert!(ws.edit(ui, "Local important draft".into(), None, key));
+        repo.write(
+            &conflict_id,
+            1,
+            None,
+            "External edit".into(),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        assert!(!ws.close(repo, ui));
+        assert!(ws.is_open);
+        assert_eq!(
+            ws.active_state().unwrap().status,
+            QuickNoteSaveStatus::Conflict
+        );
+    }
+
+    #[test]
+    fn bulk_delete_selected_and_delete_all_update_active_and_clean_recoveries() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            BackendRuntime::initialize(AppPaths::from_root(temp.path().join("app"))).unwrap();
+        let repo = &runtime.services.quick_notes;
+        let ui = &runtime.ui_state_store;
+
+        let n1 = repo.create(Some("Note 1".into()), "Body 1".into()).unwrap();
+        let n2 = repo.create(Some("Note 2".into()), "Body 2".into()).unwrap();
+        let n3 = repo.create(Some("Note 3".into()), "Body 3".into()).unwrap();
+
+        // Add a recovery journal entry for n2 to verify cleanup.
+        let rec_key = UiStateStore::new_quick_note_journal_key();
+        ui.write_quick_note_recovery(
+            &rec_key,
+            &QuickNoteRecoveryDraft {
+                version: 1,
+                note_id: n2.id.clone(),
+                base_revision: n2.revision,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                pending_write_id: None,
+                title: Some("Note 2".into()),
+                content: "Pending draft".into(),
+            },
+        )
+        .unwrap();
+
+        let mut ws = QuickNotesWorkspace::new();
+        assert!(ws.refresh(repo, ui).is_ok());
+        assert!(ws.select(repo, ui, &n1.id).unwrap());
+        assert_eq!(ws.active_state().unwrap().note.id, n1.id);
+
+        // Delete selected notes including the active note (n1) and n2 -> switches cleanly to n3.
+        let outcome = ws
+            .delete_many_confirmed(repo, ui, &[n1.id.clone(), n2.id.clone(), n1.id.clone()])
+            .unwrap();
+        assert_eq!(outcome.deleted_ids.len(), 2);
+        assert!(outcome.active_was_deleted);
+        assert_eq!(outcome.skipped, 0);
+        assert!(repo.read(&n1.id).unwrap().is_none());
+        assert!(repo.read(&n2.id).unwrap().is_none());
+        assert!(repo.read(&n3.id).unwrap().is_some());
+        assert!(ui.read_quick_note_recoveries().entries.is_empty());
+        assert_eq!(ws.notes.len(), 1);
+        assert_eq!(ws.active_state().unwrap().note.id, n3.id);
+
+        // Delete all -> deletes remaining n3 and transitions active to blank (None).
+        let all_outcome = ws.delete_all_confirmed(repo, ui).unwrap();
+        assert_eq!(all_outcome.deleted_ids, vec![n3.id.clone()]);
+        assert!(all_outcome.active_was_deleted);
+        assert!(ws.notes.is_empty());
+        assert!(ws.active.is_none());
+        assert!(repo.list().unwrap().is_empty());
     }
 }

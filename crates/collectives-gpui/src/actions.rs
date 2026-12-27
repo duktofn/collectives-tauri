@@ -55,6 +55,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-right", NavigateForward, None),
         KeyBinding::new("ctrl-s", SaveDocument, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-q", OpenQuickNotes, None),
         KeyBinding::new("ctrl-q", Quit, None),
         // Editor formatting shortcuts (scoped to Editor context)
         KeyBinding::new("ctrl-b", ToggleBold, Some("Editor")),

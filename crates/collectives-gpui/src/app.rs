@@ -24,8 +24,8 @@ use crate::editor::{
 };
 use crate::platform::{NativeDialogs, StartupThemeSnapshot};
 use crate::quick_notes::{
-    QuickNoteActiveState, QuickNoteSummaryItem, QuickNotesCallbacks,
-    open_or_focus_quick_notes_window,
+    BulkDeleteViewUpdate, GlobalQuickNoteHotkey, QuickNoteActiveState, QuickNoteSummaryItem,
+    QuickNotesCallbacks, open_or_focus_quick_notes_window, toggle_existing_quick_notes_window,
 };
 use crate::shell::{CollectivesShellView, ShellCallbacks, tab_label_for_path};
 use crate::sidebar::{collect_move_targets, ensure_picked_markdown_files_exist};
@@ -937,6 +937,7 @@ pub struct CollectivesApp {
     synced_session_key: String,
     synced_content: String,
     synced_wikilink_statuses: Option<HashMap<String, WikiLinkStatus>>,
+    quick_note_hotkey: Option<GlobalQuickNoteHotkey>,
     _editor_sub: Subscription,
     _background_tasks: Vec<Task<()>>,
 }
@@ -1003,6 +1004,7 @@ impl CollectivesApp {
             synced_session_key: String::new(),
             synced_content: String::new(),
             synced_wikilink_statuses: None,
+            quick_note_hotkey: GlobalQuickNoteHotkey::register_default().ok(),
             _editor_sub: editor_sub,
             _background_tasks: Vec::new(),
         };
@@ -1090,6 +1092,13 @@ impl CollectivesApp {
                     .timer(Duration::from_millis(EVENT_POLL_INTERVAL_MS))
                     .await;
                 let keep_going = this.update_in(cx, |app, window, cx| {
+                    if app
+                        .quick_note_hotkey
+                        .as_ref()
+                        .is_some_and(GlobalQuickNoteHotkey::take_triggered)
+                    {
+                        app.toggle_or_focus_quick_notes_companion(cx);
+                    }
                     let now = Instant::now();
                     let mut changed = false;
                     let mut shell_only_changed = false;
@@ -4284,6 +4293,12 @@ impl CollectivesApp {
 
     // --- Singleton Quick Notes Companion Window ---
 
+    fn toggle_or_focus_quick_notes_companion(&mut self, cx: &mut Context<Self>) {
+        if !toggle_existing_quick_notes_window(cx) {
+            self.open_quick_notes_companion(cx);
+        }
+    }
+
     fn open_quick_notes_companion(&mut self, cx: &mut Context<Self>) {
         let (stored_pos, always_on_top, notes, active, recoveries) = {
             let mut ctrl = self.controller.borrow_mut();
@@ -4325,6 +4340,9 @@ impl CollectivesApp {
         let c_save = self.controller.clone();
         let c_rename = self.controller.clone();
         let c_delete = self.controller.clone();
+        let c_delete_selected = self.controller.clone();
+        let c_delete_all = self.controller.clone();
+        let c_close = self.controller.clone();
         let c_keep = self.controller.clone();
         let c_use = self.controller.clone();
         let c_orphan = self.controller.clone();
@@ -4414,6 +4432,44 @@ impl CollectivesApp {
                             .clone()
                             .unwrap_or_else(|| "Could not delete quick note.".into()));
                     }
+                }
+                Ok(())
+            })),
+            on_delete_selected: Some(Rc::new(move |ids| {
+                let mut ctrl = c_delete_selected.borrow_mut();
+                let repo = ctrl.store.runtime.services.quick_notes.clone();
+                let ui = ctrl.store.runtime.ui_state_store.clone();
+                let _ = ctrl
+                    .store
+                    .quick_notes
+                    .delete_many_confirmed(&repo, &ui, ids)?;
+                Ok(BulkDeleteViewUpdate {
+                    notes: ctrl.quick_note_summaries(),
+                    active: ctrl.quick_note_active_state(),
+                    recoveries: ctrl.store.quick_notes.recoveries.clone(),
+                    recovery_errors: ctrl.store.quick_notes.recovery_errors.clone(),
+                })
+            })),
+            on_delete_all: Some(Rc::new(move || {
+                let mut ctrl = c_delete_all.borrow_mut();
+                let repo = ctrl.store.runtime.services.quick_notes.clone();
+                let ui = ctrl.store.runtime.ui_state_store.clone();
+                let _ = ctrl.store.quick_notes.delete_all_confirmed(&repo, &ui)?;
+                Ok(BulkDeleteViewUpdate {
+                    notes: ctrl.quick_note_summaries(),
+                    active: ctrl.quick_note_active_state(),
+                    recoveries: ctrl.store.quick_notes.recoveries.clone(),
+                    recovery_errors: ctrl.store.quick_notes.recovery_errors.clone(),
+                })
+            })),
+            on_close: Some(Rc::new(move || {
+                let mut ctrl = c_close.borrow_mut();
+                let repo = ctrl.store.runtime.services.quick_notes.clone();
+                let ui = ctrl.store.runtime.ui_state_store.clone();
+                if !ctrl.store.quick_notes.close(&repo, &ui) {
+                    return Err(ctrl.store.quick_notes.error.clone().unwrap_or_else(|| {
+                        "Save needs attention. Your note is kept open.".into()
+                    }));
                 }
                 Ok(())
             })),
