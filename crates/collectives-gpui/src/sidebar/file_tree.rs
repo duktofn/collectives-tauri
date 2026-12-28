@@ -6,7 +6,7 @@
 use crate::shell::icons::{
     FILE_TYPE_ICON_SIZE, ShellPalette, UiIcon, render_file_type_icon, ui_icon,
 };
-use crate::types::DocumentFileKind;
+use crate::types::{DocumentFileKind, is_media_path};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{
     AnyElement, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -454,9 +454,10 @@ fn collect_matching_fs_children(
                     .cloned()
                     .unwrap_or(FolderRefChildReadiness::Ready);
                 let is_broken = matches!(readiness, FolderRefChildReadiness::Broken { .. });
-                let is_supported = child
-                    .is_text
-                    .unwrap_or_else(|| is_supported_file_path(&child.path));
+                let is_supported = is_media_path(&child.path)
+                    || child
+                        .is_text
+                        .unwrap_or_else(|| is_supported_file_path(&child.path));
                 let is_selected = is_folder_ref_child_open(
                     &child.path,
                     params.selected_entry_id,
@@ -653,9 +654,10 @@ fn flatten_fs_children(
                 .cloned()
                 .unwrap_or(FolderRefChildReadiness::Ready);
             let is_broken = matches!(readiness, FolderRefChildReadiness::Broken { .. });
-            let is_supported = child
-                .is_text
-                .unwrap_or_else(|| is_supported_file_path(&child.path));
+            let is_supported = is_media_path(&child.path)
+                || child
+                    .is_text
+                    .unwrap_or_else(|| is_supported_file_path(&child.path));
             let is_selected = is_folder_ref_child_open(
                 &child.path,
                 params.selected_entry_id,

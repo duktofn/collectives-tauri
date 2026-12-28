@@ -101,11 +101,68 @@ fn read_document_bytes(path: &std::path::Path) -> Result<Vec<u8>, SafetyError> {
     Ok(bytes)
 }
 
+fn decode_media_snapshot(
+    path: &std::path::Path,
+    kind: crate::file_capabilities_generated::FileKind,
+) -> Result<FileSnapshot, SafetyError> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SafetyError::new("stale_read", format!("Failed to read file: {error}")).with_details(
+                serde_json::json!({
+                    "classification": "retryable",
+                    "reason": "absent_or_create_rename"
+                }),
+            )
+        } else {
+            unsupported_error(
+                "unreadable",
+                &format!("File metadata could not be read: {error}"),
+            )
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(unsupported_error(
+            "not_regular_file",
+            "Only regular files can be opened",
+        ));
+    }
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"media-v1:");
+    hasher.update(&metadata.len().to_le_bytes());
+    hasher.update(&modified_nanos.to_le_bytes());
+    hasher.update(path.to_string_lossy().as_bytes());
+    let token = hasher.finalize().to_hex().to_string();
+    let kind_wire = match kind {
+        crate::file_capabilities_generated::FileKind::Image => "image",
+        crate::file_capabilities_generated::FileKind::Audio => "audio",
+        crate::file_capabilities_generated::FileKind::Video => "video",
+        crate::file_capabilities_generated::FileKind::Markdown => "markdown",
+        crate::file_capabilities_generated::FileKind::TextSource => "text-source",
+    };
+    Ok(FileSnapshot {
+        content: String::new(),
+        version_token: token,
+        file_kind: Some(kind_wire.into()),
+        had_utf8_bom: Some(false),
+        line_ending: Some("none".into()),
+        byte_size: Some(metadata.len()),
+    })
+}
+
 fn decode_document_bytes(
     path: &std::path::Path,
     bytes: &[u8],
 ) -> Result<FileSnapshot, SafetyError> {
     let kind = file_kind(path)?;
+    if kind.is_media() {
+        return decode_media_snapshot(path, kind);
+    }
     if bytes.contains(&0) {
         return Err(unsupported_error("nul", "File contains NUL bytes"));
     }
@@ -126,6 +183,9 @@ fn decode_document_bytes(
         file_kind: Some(match kind {
             crate::file_capabilities_generated::FileKind::Markdown => "markdown".into(),
             crate::file_capabilities_generated::FileKind::TextSource => "text-source".into(),
+            crate::file_capabilities_generated::FileKind::Image => "image".into(),
+            crate::file_capabilities_generated::FileKind::Audio => "audio".into(),
+            crate::file_capabilities_generated::FileKind::Video => "video".into(),
         }),
         had_utf8_bom: Some(had_bom),
         line_ending: Some(line_ending(content_bytes).into()),
@@ -134,6 +194,10 @@ fn decode_document_bytes(
 }
 
 fn decode_document(path: &std::path::Path) -> Result<FileSnapshot, SafetyError> {
+    let kind = file_kind(path)?;
+    if kind.is_media() {
+        return decode_media_snapshot(path, kind);
+    }
     decode_document_bytes(path, &read_document_bytes(path)?)
 }
 
@@ -449,7 +513,12 @@ fn write_file_with_cleanup(
         ));
     }
     let path = std::path::Path::new(&path);
-    file_kind(path)?;
+    if file_kind(path)?.is_media() {
+        return Err(unsupported_error(
+            "binary",
+            "Media files cannot be overwritten as text",
+        ));
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -579,7 +648,12 @@ pub fn create_file(path: String, content: String) -> Result<DocumentWriteReceipt
     use std::path::Path;
 
     let destination = Path::new(&path);
-    file_kind(destination)?;
+    if file_kind(destination)?.is_media() {
+        return Err(unsupported_error(
+            "binary",
+            "Media files cannot be created as text documents",
+        ));
+    }
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1339,6 +1413,72 @@ mod staged_cleanup_tests {
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
             assert_eq!(names, vec![std::ffi::OsString::from("note.md")], "{stage}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod media_document_tests {
+    use super::*;
+    use crate::file_capabilities_generated::{classify_extension, FileKind};
+
+    #[test]
+    fn classifies_all_supported_media_extensions() {
+        for ext in ["png", "PNG", "webp", "jpeg", "jpg", "gif"] {
+            let kind = classify_extension(ext).unwrap();
+            assert_eq!(kind, FileKind::Image);
+            assert!(kind.is_media());
+        }
+        for ext in ["mp3", "MP3", "wav", "WAV"] {
+            let kind = classify_extension(ext).unwrap();
+            assert_eq!(kind, FileKind::Audio);
+            assert!(kind.is_media());
+        }
+        let mp4 = classify_extension("mp4").unwrap();
+        assert_eq!(mp4, FileKind::Video);
+        assert!(mp4.is_media());
+    }
+
+    #[test]
+    fn reads_binary_media_without_utf8_failure_and_blocks_text_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "shot.png",
+                "image",
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d".as_slice(),
+            ),
+            (
+                "track.mp3",
+                "audio",
+                b"ID3\x03\x00\x00\x00\x00\x00\x00".as_slice(),
+            ),
+            (
+                "clip.mp4",
+                "video",
+                b"\x00\x00\x00\x18ftypmp42\x00\x00".as_slice(),
+            ),
+        ];
+        for (name, expected_wire, bytes) in cases {
+            let path = root.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let path_str = path.to_string_lossy().into_owned();
+            let snap = read_file(path_str.clone()).expect("media read should succeed");
+            assert_eq!(snap.file_kind.as_deref(), Some(expected_wire));
+            assert!(snap.content.is_empty());
+            assert_eq!(snap.byte_size, Some(bytes.len() as u64));
+            assert!(!snap.version_token.is_empty());
+
+            let write_err = write_file(
+                path_str.clone(),
+                "corrupt".into(),
+                WritePrecondition::Version {
+                    token: snap.version_token,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(write_err.code, "unsupported_file");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
 }

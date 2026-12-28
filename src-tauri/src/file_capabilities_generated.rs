@@ -5,9 +5,19 @@
 pub enum FileKind {
     Markdown,
     TextSource,
+    Image,
+    Audio,
+    Video,
+}
+
+impl FileKind {
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Audio | Self::Video)
+    }
 }
 
 pub const FILE_CAPABILITIES_VERSION: &str = "file-capabilities.v1";
+pub const MEDIA_EXTENSIONS: &[&str] = &["png", "webp", "jpeg", "jpg", "gif", "mp4", "mp3", "wav"];
 pub const FILE_PICKER_EXTENSIONS: &[&str] = &[
     "md", "markdown", "txt", "cs", "json", "jsonc", "toml", "yaml", "yml", "xml", "html", "htm",
     "js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "css", "scss", "sass", "less", "uss",
@@ -16,7 +26,8 @@ pub const FILE_PICKER_EXTENSIONS: &[&str] = &[
     "glsl", "vert", "frag", "comp", "wgsl", "shader", "cginc", "svelte", "vue", "astro", "graphql",
     "gql", "tf", "tfvars", "hcl", "nix", "prisma", "sol", "sh", "bash", "zsh", "fish", "ps1",
     "psm1", "psd1", "bat", "cmd", "sql", "diff", "patch", "proto", "cmake", "mk", "csproj", "xaml",
-    "uxml", "asmdef", "env", "ini", "cfg", "conf", "log",
+    "uxml", "asmdef", "env", "ini", "cfg", "conf", "log", "png", "webp", "jpeg", "jpg", "gif",
+    "mp4", "mp3", "wav",
 ];
 
 pub fn classify_extension(extension: &str) -> Option<FileKind> {
@@ -115,6 +126,9 @@ pub fn classify_extension(extension: &str) -> Option<FileKind> {
         "cfg" => Some(FileKind::TextSource),
         "conf" => Some(FileKind::TextSource),
         "log" => Some(FileKind::TextSource),
+        "png" | "webp" | "jpeg" | "jpg" | "gif" => Some(FileKind::Image),
+        "mp3" | "wav" => Some(FileKind::Audio),
+        "mp4" => Some(FileKind::Video),
         _ => Some(FileKind::TextSource),
     }
 }

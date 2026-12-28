@@ -7,6 +7,7 @@ use crate::editor::commands::{
     TextEditResult, all_line_bounds, clamp_char_boundary, is_inside_markdown_code, line_bounds_at,
 };
 use crate::editor::highlight::format_code_language_label;
+use crate::editor::media_paste::{MediaEmbedSpec, parse_standalone_media_embed_line};
 use crate::editor::table::{TableModel, parse_tables};
 use crate::editor::wikilink::{WikiLinkStatus, preprocess_markdown_for_text_view};
 use crate::shell::icons::{mix_rgb, parse_hex_rgb};
@@ -51,7 +52,7 @@ static SHARED_MARKDOWN_EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(
 });
 
 /// High-level segmented Markdown block used by `EditorMode::EditRender` (real-time live render).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MarkdownBlockKind {
     Frontmatter,
     Heading {
@@ -69,6 +70,7 @@ pub enum MarkdownBlockKind {
         closed: bool,
     },
     Table(TableModel),
+    MediaEmbed(MediaEmbedSpec),
     Blockquote {
         depth: u8,
     },
@@ -82,7 +84,7 @@ pub enum MarkdownBlockKind {
     Paragraph,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MarkdownBlock {
     pub index: usize,
     pub range: Range<usize>,
@@ -236,6 +238,17 @@ pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
             continue;
         }
 
+        // Standalone media embed (`![[file.png]]`, `![[clip.mp4]]`, `![alt](rel/img.webp)`)
+        if let Some(embed) = parse_standalone_media_embed_line(line) {
+            blocks.push(MarkdownBlock {
+                index: blocks.len(),
+                range: s..e,
+                kind: MarkdownBlockKind::MediaEmbed(embed),
+            });
+            i += 1;
+            continue;
+        }
+
         // Blockquote (consecutive `>` lines)
         if line.trim_start().starts_with('>') {
             let start = s;
@@ -304,6 +317,7 @@ pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
                 || ATX_HEADING_RE.is_match(jl)
                 || FENCE_OPEN_RE.is_match(jl)
                 || HR_RE.is_match(jl)
+                || parse_standalone_media_embed_line(jl).is_some()
                 || jl.trim_start().starts_with('>')
                 || is_list_or_task_start(jl)
                 || tables.iter().any(|t| t.from == js)
@@ -1369,5 +1383,26 @@ mod tests {
         assert_eq!(headings.len(), 2);
         assert_eq!(headings[0].level, 1);
         assert_eq!(headings[1].text, "Two");
+    }
+
+    #[test]
+    fn segments_media_embeds_and_excludes_them_from_wikilinks() {
+        let doc = "# Media Note\n\n![[Pasted image 1.png]]\n\n![[demo.mp4]]\n\n![alt](rel/img.webp)\n\nSee [[TargetNote]].";
+        let blocks = parse_markdown_blocks(doc);
+        let embeds: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                MarkdownBlockKind::MediaEmbed(spec) => Some(spec.target.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            embeds,
+            vec!["Pasted image 1.png", "demo.mp4", "rel/img.webp"]
+        );
+
+        let wikilinks = crate::editor::wikilink::find_wikilinks_outside_code(doc);
+        assert_eq!(wikilinks.len(), 1);
+        assert_eq!(wikilinks[0].token.note_name, "TargetNote");
     }
 }

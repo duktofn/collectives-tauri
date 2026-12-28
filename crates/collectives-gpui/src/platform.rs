@@ -427,7 +427,11 @@ impl NativeDialogs {
         rfd::FileDialog::new()
             .set_title(title)
             .add_filter("All files", &["*"])
-            .add_filter("Common text files", Self::common_text_extensions())
+            .add_filter("Common text & media files", Self::common_text_extensions())
+            .add_filter(
+                "Media files",
+                tauri_app_lib::file_capabilities_generated::MEDIA_EXTENSIONS,
+            )
             .pick_files()
     }
 

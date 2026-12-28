@@ -11,12 +11,15 @@ pub enum EditorMode {
     EditRender,
 }
 
-/// High-level document kind aligned with `contracts/file-capabilities.v1.json`.
+/// High-level document kind aligned with `contracts/file-capabilities.v1.json` plus native media types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DocumentFileKind {
     Markdown,
     TextSource,
+    Image,
+    Audio,
+    Video,
 }
 
 impl DocumentFileKind {
@@ -24,8 +27,27 @@ impl DocumentFileKind {
         match value {
             "markdown" => Some(Self::Markdown),
             "text-source" => Some(Self::TextSource),
+            "image" => Some(Self::Image),
+            "audio" => Some(Self::Audio),
+            "video" => Some(Self::Video),
             _ => None,
         }
+    }
+
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Audio | Self::Video)
+    }
+
+    pub const fn is_image(self) -> bool {
+        matches!(self, Self::Image)
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Audio)
+    }
+
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::Video)
     }
 
     pub fn classify_path(path: &str) -> Option<Self> {
@@ -40,9 +62,25 @@ impl DocumentFileKind {
             Some(tauri_app_lib::file_capabilities_generated::FileKind::TextSource) => {
                 Some(Self::TextSource)
             }
+            Some(tauri_app_lib::file_capabilities_generated::FileKind::Image) => Some(Self::Image),
+            Some(tauri_app_lib::file_capabilities_generated::FileKind::Audio) => Some(Self::Audio),
+            Some(tauri_app_lib::file_capabilities_generated::FileKind::Video) => Some(Self::Video),
             None => Some(Self::TextSource),
         }
     }
+}
+
+/// Returns true when the lowercased file extension is a supported in-app media format.
+pub fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "webp" | "jpeg" | "jpg" | "gif" | "mp4" | "mp3" | "wav"
+    )
+}
+
+/// Returns true when `path` points to a supported in-app image, GIF, audio, or video file.
+pub fn is_media_path(path: &str) -> bool {
+    DocumentFileKind::classify_path(path).is_some_and(DocumentFileKind::is_media)
 }
 
 /// Returns true when the path refers to a standalone `.html` or `.htm` document.

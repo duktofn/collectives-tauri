@@ -264,6 +264,143 @@ impl CollectivesController {
         Ok(entry_id)
     }
 
+    /// Collect all file paths known to the active collection (manifest files + loaded FolderRef children)
+    /// for resolving Obsidian `![[filename.ext]]` media embeds.
+    pub fn active_collection_file_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        if let Some(col) = self.store.collections.active_collection() {
+            fn collect_manifest(entries: &[Entry], out: &mut Vec<String>) {
+                for entry in entries {
+                    match entry {
+                        Entry::File { path, .. } => out.push(path.clone()),
+                        Entry::Group { children, .. } => collect_manifest(children, out),
+                        Entry::FolderRef { .. } => {}
+                    }
+                }
+            }
+            collect_manifest(&col.entries, &mut paths);
+        }
+        for children in self.store.collections.folder_ref_children.values() {
+            for child in children {
+                if !child.is_dir {
+                    paths.push(child.path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    /// Fallback directory for pasted media attachments when a note has no explicit parent directory.
+    pub fn active_collection_fallback_attachment_dir(&self) -> Option<PathBuf> {
+        let active_id = self.store.collections.active_collection_id.as_deref()?;
+        if let Some(saved) = self
+            .store
+            .persisted_ui()
+            .note_directories
+            .get(active_id)
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+        {
+            return Some(saved);
+        }
+        Some(
+            self.store
+                .runtime
+                .paths
+                .collections_dir()
+                .join("notes")
+                .join(active_id),
+        )
+    }
+
+    /// Automatically add newly pasted media files to the active Collection (in the same group as
+    /// the current note when applicable, or at the collection root) without creating duplicate entries.
+    pub fn register_pasted_media_in_active_collection(
+        &mut self,
+        paths: &[String],
+    ) -> Result<usize, String> {
+        let Some(active_col) = self.store.collections.active_collection().cloned() else {
+            return Ok(0);
+        };
+        let parent_group_id = self
+            .store
+            .document
+            .open_entry_id
+            .as_deref()
+            .and_then(|eid| self.store.collections.get_parent_group_id(eid));
+
+        let mut new_paths = Vec::new();
+        for raw in paths {
+            let normalized = raw.replace('\\', "/");
+            if crate::state::find_entry_id_by_path(&active_col.entries, &normalized).is_none()
+                && !new_paths
+                    .iter()
+                    .any(|p: &String| paths_equal(Some(p), Some(&normalized)))
+            {
+                new_paths.push(normalized);
+            }
+        }
+
+        let added_count = new_paths.len();
+        if !new_paths.is_empty() {
+            self.store.collections.add_files(
+                &self.store.runtime.services,
+                &self.store.runtime.watch_state,
+                &self.store.runtime.identity_cache,
+                &new_paths,
+                parent_group_id.as_deref(),
+                &self.store.expanded_nodes,
+            )?;
+        }
+
+        // If any pasted file landed inside a loaded FolderRef directory, refresh its cached children too.
+        let mut refreshed_dirs = Vec::new();
+        for raw in paths {
+            if let Some(parent) = Path::new(raw).parent() {
+                let parent_str = path_to_string(parent);
+                let norm = crate::state::normalize_path_key(&parent_str);
+                if self
+                    .store
+                    .collections
+                    .folder_ref_children
+                    .contains_key(&norm)
+                    && !refreshed_dirs.contains(&norm)
+                {
+                    let _ = self
+                        .store
+                        .collections
+                        .load_folder_ref_children(&self.store.runtime.services, &parent_str);
+                    refreshed_dirs.push(norm);
+                }
+            }
+        }
+
+        if added_count > 0 {
+            self.store.navigation.invalidate_link_cache();
+            let label = if added_count == 1 {
+                "Added pasted media file to collection.".to_string()
+            } else {
+                format!("Added {added_count} pasted media files to collection.")
+            };
+            self.announcer.polite(&label, "media-paste", false);
+        }
+        Ok(added_count)
+    }
+
+    /// Open a media file path in a tab inside the active collection (registering it first if needed).
+    pub fn open_media_path_in_active_collection(&mut self, path: &str) -> Result<bool, String> {
+        let normalized = path.replace('\\', "/");
+        if self.store.select_entry(Some(normalized.clone()))? {
+            return Ok(true);
+        }
+        if Path::new(&normalized).is_file() {
+            let _ =
+                self.register_pasted_media_in_active_collection(std::slice::from_ref(&normalized))?;
+            return self.store.select_entry(Some(normalized));
+        }
+        Ok(false)
+    }
+
     /// Handle live editor content edit; returns `true` if accepted for the active session key.
     pub fn on_editor_content_changed(
         &mut self,
@@ -1979,7 +2116,19 @@ impl CollectivesApp {
     }
 
     fn sync_editor_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (session_key, path, file_kind, content, read_only, mode, tokens, templates, link_map) = {
+        let (
+            session_key,
+            path,
+            file_kind,
+            content,
+            read_only,
+            mode,
+            tokens,
+            templates,
+            link_map,
+            collection_paths,
+            fallback_attachment_dir,
+        ) = {
             let mut ctrl = self.controller.borrow_mut();
             let sk = ctrl.store.document.session_key();
             let path = ctrl.store.document.open_file_path.clone();
@@ -1998,8 +2147,20 @@ impl CollectivesApp {
             } else {
                 HashMap::new()
             };
+            let collection_paths = ctrl.active_collection_file_paths();
+            let fallback_attachment_dir = ctrl.active_collection_fallback_attachment_dir();
             (
-                sk, path, kind, content, ro, mode, tokens, templates, link_map,
+                sk,
+                path,
+                kind,
+                content,
+                ro,
+                mode,
+                tokens,
+                templates,
+                link_map,
+                collection_paths,
+                fallback_attachment_dir,
             )
         };
 
@@ -2024,6 +2185,7 @@ impl CollectivesApp {
         self.editor.update(cx, |ed, cx| {
             ed.set_theme_tokens(tokens, cx);
             ed.set_custom_templates(templates, cx);
+            ed.set_collection_media_context(collection_paths, fallback_attachment_dir, cx);
             if let Some(resolver) = next_resolver {
                 ed.set_wikilink_status_resolver(resolver, cx);
             }
@@ -2152,6 +2314,57 @@ impl CollectivesApp {
                     yaml_range,
                 });
                 self.open_chart_editor_modal(yaml, window, cx);
+            }
+            EditorViewEvent::MediaFilesPasted { paths } => {
+                let res = self
+                    .controller
+                    .borrow_mut()
+                    .register_pasted_media_in_active_collection(&paths);
+                if let Err(err) = res {
+                    self.controller.borrow_mut().store.set_notice(
+                        "Media paste",
+                        err,
+                        NoticeSeverity::Warning,
+                    );
+                }
+                let (collection_paths, fallback_dir) = {
+                    let ctrl = self.controller.borrow();
+                    (
+                        ctrl.active_collection_file_paths(),
+                        ctrl.active_collection_fallback_attachment_dir(),
+                    )
+                };
+                self.editor.update(cx, |ed, cx| {
+                    ed.set_collection_media_context(collection_paths, fallback_dir, cx);
+                });
+                self.sync_shell_from_store(cx);
+            }
+            EditorViewEvent::OpenMediaPathRequested { path } => {
+                let open_res = self
+                    .controller
+                    .borrow_mut()
+                    .open_media_path_in_active_collection(&path);
+                match open_res {
+                    Ok(true) => {
+                        self.sync_all_views(window, cx);
+                    }
+                    Ok(false) => {
+                        self.controller.borrow_mut().store.set_notice(
+                            "Media",
+                            format!("Could not open media file: {path}"),
+                            NoticeSeverity::Warning,
+                        );
+                        self.sync_shell_from_store(cx);
+                    }
+                    Err(err) => {
+                        self.controller.borrow_mut().store.set_notice(
+                            "Media",
+                            err,
+                            NoticeSeverity::Error,
+                        );
+                        self.sync_shell_from_store(cx);
+                    }
+                }
             }
             EditorViewEvent::Notice { message } => {
                 self.controller.borrow_mut().store.set_notice(
@@ -4693,5 +4906,132 @@ mod tests {
         assert!(resolve_renamed_file_path(&a, "..").is_err());
         assert!(resolve_renamed_file_path(&a, "sub/file.md").is_err());
         assert!(resolve_renamed_file_path(&a, "bad:name.md").is_err());
+    }
+
+    #[test]
+    fn paste_media_to_collection_creates_file_inserts_embed_and_registers_in_group() {
+        use crate::editor::{
+            ClipboardMediaPayload, MarkdownBlockKind, parse_markdown_blocks, save_pasted_media,
+        };
+        use crate::types::EditorMode;
+        use image::{ImageBuffer, Rgba};
+        use std::io::Cursor;
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_root = temp.path().join("appdata");
+        let notes_dir = temp.path().join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+
+        let runtime = BackendRuntime::initialize(
+            tauri_app_lib::platform_paths::AppPaths::from_root(&app_root),
+        )
+        .unwrap();
+        let mut ctrl = CollectivesController::new(runtime, true);
+        let col = ctrl
+            .store
+            .collections
+            .create_collection(&ctrl.store.runtime.services, "Media Workspace")
+            .unwrap();
+        let _ = ctrl.store.open_collection(&col.id).unwrap();
+
+        // Create a group and a note inside that group
+        let group = ctrl
+            .store
+            .collections
+            .create_group(
+                &ctrl.store.runtime.services,
+                &ctrl.store.runtime.watch_state,
+                "Research",
+                Vec::new(),
+                &ctrl.store.expanded_nodes,
+            )
+            .unwrap();
+        let group_id = match group {
+            Entry::Group { id, .. } => id,
+            _ => panic!("expected group"),
+        };
+        let note_path = notes_dir.join("Lab.md");
+        std::fs::write(&note_path, "# Lab\n\n").unwrap();
+        let note_str = path_to_string(&note_path);
+        ctrl.store
+            .collections
+            .add_files(
+                &ctrl.store.runtime.services,
+                &ctrl.store.runtime.watch_state,
+                &ctrl.store.runtime.identity_cache,
+                std::slice::from_ref(&note_str),
+                Some(&group_id),
+                &ctrl.store.expanded_nodes,
+            )
+            .unwrap();
+        let note_entry_id = ctrl
+            .store
+            .collections
+            .active_collection()
+            .and_then(|c| crate::state::find_entry_id_by_path(&c.entries, &note_str))
+            .unwrap();
+        assert!(ctrl.store.select_entry(Some(note_entry_id)).unwrap());
+
+        // Simulate pasting a clipboard PNG image into the active note
+        let mut png_buf = Cursor::new(Vec::new());
+        ImageBuffer::from_pixel(4, 4, Rgba([20u8, 120, 220, 255]))
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        let pasted = save_pasted_media(
+            ClipboardMediaPayload::Image {
+                bytes: png_buf.into_inner(),
+                extension: "png",
+            },
+            &notes_dir,
+        )
+        .unwrap();
+        assert_eq!(pasted.len(), 1);
+        assert!(pasted[0].path.is_file());
+
+        // Insert Markdown embed into active note & verify MarkdownBlockKind::MediaEmbed parsing
+        let updated_md = format!("# Lab\n\n{}\n", pasted[0].markdown_embed);
+        let sk = ctrl.store.document.session_key();
+        assert!(ctrl.on_editor_content_changed(&sk, updated_md.clone(), Instant::now()));
+        let blocks = parse_markdown_blocks(&updated_md);
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b.kind, MarkdownBlockKind::MediaEmbed(_)))
+        );
+
+        // Register pasted file into active collection (same group as note) & verify deduplication
+        let pasted_path_str = path_to_string(&pasted[0].path);
+        let added = ctrl
+            .register_pasted_media_in_active_collection(std::slice::from_ref(&pasted_path_str))
+            .unwrap();
+        assert_eq!(added, 1);
+        let dup_added = ctrl
+            .register_pasted_media_in_active_collection(std::slice::from_ref(&pasted_path_str))
+            .unwrap();
+        assert_eq!(dup_added, 0);
+
+        let media_entry_id = ctrl
+            .store
+            .collections
+            .active_collection()
+            .and_then(|c| crate::state::find_entry_id_by_path(&c.entries, &pasted_path_str))
+            .expect("pasted PNG must be registered in active collection");
+        assert_eq!(
+            ctrl.store.collections.get_parent_group_id(&media_entry_id),
+            Some(group_id)
+        );
+
+        // Opening the registered PNG switches DocumentSession cleanly to Image View mode without UTF-8 error
+        assert!(
+            ctrl.open_media_path_in_active_collection(&pasted_path_str)
+                .unwrap()
+        );
+        assert_eq!(ctrl.store.document.file_kind, Some(DocumentFileKind::Image));
+        assert_eq!(ctrl.store.document.mode, EditorMode::View);
+        assert!(!ctrl.store.document.is_dirty);
+        ctrl.store
+            .document
+            .update_content(&ctrl.store.runtime.ui_state_store, "ignored".into());
+        assert!(!ctrl.store.document.is_dirty);
     }
 }

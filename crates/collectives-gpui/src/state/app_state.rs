@@ -941,6 +941,9 @@ impl AppStore {
                 file_kind: self.document.file_kind.map(|k| match k {
                     DocumentFileKind::Markdown => "markdown".into(),
                     DocumentFileKind::TextSource => "text-source".into(),
+                    DocumentFileKind::Image => "image".into(),
+                    DocumentFileKind::Audio => "audio".into(),
+                    DocumentFileKind::Video => "video".into(),
                 }),
                 had_utf8_bom: None,
                 line_ending: None,

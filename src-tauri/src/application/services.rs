@@ -736,6 +736,12 @@ fn document_validation(
 ) -> Result<(bool, u64), String> {
     match result {
         Ok(snapshot) => {
+            if matches!(
+                snapshot.file_kind.as_deref(),
+                Some("image" | "audio" | "video")
+            ) {
+                return Ok((false, 0));
+            }
             let content_size = snapshot.content.len() as u64
                 + if snapshot.had_utf8_bom == Some(true) {
                     3

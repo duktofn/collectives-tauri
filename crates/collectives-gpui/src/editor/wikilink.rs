@@ -124,10 +124,14 @@ pub fn serialize_wikilink(note_name: &str, fragment: Option<&WikiLinkFragment>) 
     out
 }
 
-/// Find all valid WikiLinks in `text`, strictly excluding fenced code, indented code, and inline code spans.
+/// Find all valid WikiLinks in `text`, strictly excluding fenced code, indented code, inline code spans,
+/// and Obsidian `![[...]]` embeds.
 pub fn find_wikilinks_outside_code(text: &str) -> Vec<WikiLinkSpan> {
     let mut result = Vec::new();
     for m in WIKILINK_SCAN_RE.find_iter(text) {
+        if m.start() > 0 && text.as_bytes()[m.start() - 1] == b'!' {
+            continue;
+        }
         if is_inside_markdown_code(text, m.start()) {
             continue;
         }

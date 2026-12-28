@@ -266,6 +266,9 @@ impl DocumentSession {
             return EditorMode::View;
         }
         match file_kind {
+            Some(DocumentFileKind::Image | DocumentFileKind::Audio | DocumentFileKind::Video) => {
+                EditorMode::View
+            }
             Some(DocumentFileKind::TextSource) => {
                 if is_html_file_path(Some(path)) {
                     EditorMode::View
@@ -277,8 +280,15 @@ impl DocumentSession {
         }
     }
 
-    /// Enforce mode transition rules for Markdown, standalone HTML, text-source, and read-only files.
+    /// Enforce mode transition rules for Markdown, standalone HTML, text-source, media, and read-only files.
     pub fn set_mode(&mut self, mode: EditorMode) -> bool {
+        if self.file_kind.is_some_and(DocumentFileKind::is_media) {
+            if mode != EditorMode::View {
+                return false;
+            }
+            self.mode = EditorMode::View;
+            return true;
+        }
         if self.file_kind == Some(DocumentFileKind::TextSource) {
             if is_html_file_path(self.open_file_path.as_deref()) {
                 if mode != EditorMode::View && mode != EditorMode::EditSource {
@@ -487,7 +497,7 @@ impl DocumentSession {
 
     /// Record local content edit, mark dirty, and persist/clear the editor recovery draft.
     pub fn update_content(&mut self, ui_state: &UiStateStore, content: String) {
-        if self.is_read_only {
+        if self.is_read_only || self.file_kind.is_some_and(DocumentFileKind::is_media) {
             return;
         }
         self.revision = self.revision.saturating_add(1);
@@ -525,7 +535,10 @@ impl DocumentSession {
         precondition: Option<WritePrecondition>,
     ) -> Option<SaveSnapshot> {
         let path = self.open_file_path.as_ref()?;
-        if self.is_read_only || !self.is_dirty {
+        if self.is_read_only
+            || !self.is_dirty
+            || self.file_kind.is_some_and(DocumentFileKind::is_media)
+        {
             return None;
         }
         Some(SaveSnapshot {

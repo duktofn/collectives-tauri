@@ -14,6 +14,9 @@ pub mod highlight;
 pub mod hscroll;
 pub mod html_preview;
 pub mod markdown;
+pub mod media;
+pub mod media_paste;
+pub mod media_playback;
 pub mod slash_menu;
 pub mod table;
 pub mod view;
@@ -52,6 +55,18 @@ pub use markdown::{
     build_live_markdown_decorations, build_markdown_text_view, extract_outline_headings,
     finish_inline_formatting_on_enter, inline_formatting_at, is_active_empty_formatting_run,
     is_span_active, normalize_draft_on_exit, parse_markdown_blocks,
+};
+pub use media::{InlineMediaEmbedEvent, InlineMediaEmbedView, MediaViewerView};
+pub use media_paste::{
+    ClipboardMediaPayload, MediaEmbedKind, MediaEmbedSpec, PastedMediaFile,
+    extract_clipboard_media, extract_inline_media_embeds, generate_pasted_image_filename,
+    generate_unique_filename, parse_standalone_media_embed_line, resolve_media_embed_path,
+    save_pasted_media,
+};
+pub use media_playback::{
+    AudioMetadata, AudioPlayerEngine, DecodedImageAsset, ImageZoomMode, PlaybackSnapshot,
+    VideoFrameSnapshot, VideoPlayerEngine, decode_image_file, format_media_duration,
+    probe_audio_metadata,
 };
 pub use slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,

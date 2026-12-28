@@ -154,6 +154,8 @@ fn file_type_metadata(extension: &str) -> Option<(&'static str, Option<&'static 
         "log" => ("Log", None),
         "csv" | "tsv" => ("Delimited data", None),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" => ("Image", None),
+        "mp3" | "wav" => ("Audio", None),
+        "mp4" => ("Video", None),
         "zip" | "rar" | "7z" | "tar" | "gz" => ("Archive", None),
         "pdf" => ("PDF document", None),
         _ => return None,
@@ -258,7 +260,12 @@ impl FileTypePresentation {
             "db" => "DB",
             "makefile" | "makefile_3" => "MK",
             "csv" => "CS",
-            "image" | "svg" => "IM",
+            "image" | "svg" => match self.extension.as_str() {
+                "gif" => "GF",
+                _ => "IM",
+            },
+            "audio" => "AU",
+            "video" => "VD",
             "zip" | "zip_1" => "ZP",
             "pdf" => "PF",
             "docker" => "DK",
@@ -277,6 +284,10 @@ impl FileTypePresentation {
                 "proto" => "PB",
                 "cmake" => "CM",
                 "log" => "LG",
+                "gif" => "GF",
+                "png" | "jpg" | "jpeg" | "webp" => "IM",
+                "mp3" | "wav" => "AU",
+                "mp4" => "VD",
                 _ => "•",
             },
         }
@@ -394,14 +405,24 @@ pub fn file_type_presentation(path: &str, is_dark: bool) -> FileTypePresentation
     let light_codepoint = parse_seti_codepoint(&light_def.font_character);
     let fallback_hex = if is_dark { "#d4d7d6" } else { "#498ba7" };
 
-    let color_hex = dark_def
-        .font_color
-        .clone()
-        .unwrap_or_else(|| fallback_hex.to_string());
-    let light_color_hex = light_def
-        .font_color
-        .clone()
-        .unwrap_or_else(|| color_hex.clone());
+    let color_hex = match extension.as_str() {
+        "gif" => "#c678dd".to_string(),
+        "mp3" | "wav" => "#e5c07b".to_string(),
+        "mp4" => "#e06c75".to_string(),
+        _ => dark_def
+            .font_color
+            .clone()
+            .unwrap_or_else(|| fallback_hex.to_string()),
+    };
+    let light_color_hex = match extension.as_str() {
+        "gif" => "#9b4dca".to_string(),
+        "mp3" | "wav" => "#b07d2b".to_string(),
+        "mp4" => "#c23b45".to_string(),
+        _ => light_def
+            .font_color
+            .clone()
+            .unwrap_or_else(|| color_hex.clone()),
+    };
     let color_rgb = parse_hex_rgb(&color_hex).unwrap_or(0xd4d7d6);
     let light_color_rgb = parse_hex_rgb(&light_color_hex).unwrap_or(color_rgb);
 
@@ -507,6 +528,17 @@ pub enum UiIcon {
     WindowMinimize,
     WindowMaximize,
     WindowRestore,
+    Play,
+    Pause,
+    Volume2,
+    VolumeX,
+    ZoomIn,
+    ZoomOut,
+    Maximize,
+    ExternalLink,
+    Image,
+    Film,
+    Music,
 }
 
 impl UiIcon {
@@ -560,6 +592,17 @@ impl UiIcon {
             Self::WindowMinimize => "icons/window-minimize.svg",
             Self::WindowMaximize => "icons/window-maximize.svg",
             Self::WindowRestore => "icons/window-restore.svg",
+            Self::Play => "icons/play.svg",
+            Self::Pause => "icons/pause.svg",
+            Self::Volume2 => "icons/volume-2.svg",
+            Self::VolumeX => "icons/volume-x.svg",
+            Self::ZoomIn => "icons/zoom-in.svg",
+            Self::ZoomOut => "icons/zoom-out.svg",
+            Self::Maximize => "icons/maximize.svg",
+            Self::ExternalLink => "icons/external-link.svg",
+            Self::Image => "icons/image.svg",
+            Self::Film => "icons/film.svg",
+            Self::Music => "icons/music.svg",
         }
     }
 
@@ -612,6 +655,17 @@ impl UiIcon {
             Self::WindowMinimize,
             Self::WindowMaximize,
             Self::WindowRestore,
+            Self::Play,
+            Self::Pause,
+            Self::Volume2,
+            Self::VolumeX,
+            Self::ZoomIn,
+            Self::ZoomOut,
+            Self::Maximize,
+            Self::ExternalLink,
+            Self::Image,
+            Self::Film,
+            Self::Music,
         ]
     }
 }
@@ -841,8 +895,8 @@ mod tests {
             "xaml", "uxml", "html", "htm", "css", "uss", "scss", "sass", "less", "sh", "bash",
             "zsh", "fish", "ps1", "psm1", "psd1", "bat", "cmd", "sql", "diff", "patch", "proto",
             "cmake", "mk", "env", "ini", "cfg", "conf", "config", "log", "csv", "tsv", "png",
-            "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "zip", "rar", "7z", "tar", "gz",
-            "pdf",
+            "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "mp3", "wav", "mp4", "zip", "rar",
+            "7z", "tar", "gz", "pdf",
         ];
         assert!(extensions.len() >= 94);
         for ext in extensions {
@@ -853,6 +907,11 @@ mod tests {
             assert!(!dark.badge_text().is_empty());
             assert_eq!(dark.icon_id, light.icon_id);
         }
+        assert_eq!(file_type_presentation("anim.gif", true).badge_text(), "GF");
+        assert_eq!(file_type_presentation("photo.png", true).badge_text(), "IM");
+        assert_eq!(file_type_presentation("track.mp3", true).badge_text(), "AU");
+        assert_eq!(file_type_presentation("voice.wav", true).badge_text(), "AU");
+        assert_eq!(file_type_presentation("clip.mp4", true).badge_text(), "VD");
     }
 
     #[test]

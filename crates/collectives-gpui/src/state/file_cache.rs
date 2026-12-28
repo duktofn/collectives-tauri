@@ -217,6 +217,9 @@ impl CollectionFileCache {
                 entry.snapshot.file_kind = Some(match kind {
                     DocumentFileKind::Markdown => "markdown".into(),
                     DocumentFileKind::TextSource => "text-source".into(),
+                    DocumentFileKind::Image => "image".into(),
+                    DocumentFileKind::Audio => "audio".into(),
+                    DocumentFileKind::Video => "video".into(),
                 });
             }
             entry.byte_size = byte_size;
@@ -786,8 +789,10 @@ fn discover_folder_ref_files(
             if tauri_app_lib::fs_layer::owned_artifacts::is_owned_document_artifact(&path) {
                 continue;
             }
-            if tauri_app_lib::file_capabilities_generated::classify_path(&path).is_none() {
-                continue;
+            match tauri_app_lib::file_capabilities_generated::classify_path(&path) {
+                None => continue,
+                Some(kind) if kind.is_media() => continue,
+                Some(_) => {}
             }
             files.push(path);
         }

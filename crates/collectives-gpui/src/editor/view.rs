@@ -39,6 +39,11 @@ use crate::editor::markdown::{
     dedent_list_item_for_render, extract_outline_headings, normalize_draft_on_exit,
     parse_markdown_blocks,
 };
+use crate::editor::media::{InlineMediaEmbedEvent, InlineMediaEmbedView, MediaViewerView};
+use crate::editor::media_paste::{
+    MediaEmbedKind, MediaEmbedSpec, extract_clipboard_media, extract_inline_media_embeds,
+    resolve_media_embed_path, save_pasted_media,
+};
 use crate::editor::slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,
     apply_builtin_slash_command, apply_custom_template_insertion, detect_slash_query,
@@ -76,6 +81,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -118,6 +124,12 @@ pub enum EditorViewEvent {
         yaml_range: Range<usize>,
         yaml: String,
     },
+    MediaFilesPasted {
+        paths: Vec<String>,
+    },
+    OpenMediaPathRequested {
+        path: String,
+    },
     Notice {
         message: String,
     },
@@ -136,6 +148,12 @@ pub fn available_modes_for(
     path: Option<&str>,
     read_only: bool,
 ) -> Vec<ModeButtonSpec> {
+    if file_kind.is_media() {
+        return vec![ModeButtonSpec {
+            mode: EditorMode::View,
+            label: "View",
+        }];
+    }
     if file_kind == DocumentFileKind::TextSource {
         if is_html_file_path(path) {
             if read_only {
@@ -195,6 +213,9 @@ pub fn initial_mode_for_document(
         return EditorMode::View;
     }
     match file_kind {
+        DocumentFileKind::Image | DocumentFileKind::Audio | DocumentFileKind::Video => {
+            EditorMode::View
+        }
         DocumentFileKind::TextSource => {
             if is_html_file_path(path) {
                 EditorMode::View
@@ -239,6 +260,11 @@ pub fn estimate_block_height(kind: &MarkdownBlockKind) -> f32 {
         MarkdownBlockKind::Heading { .. } => 36.0,
         MarkdownBlockKind::Table(t) => (40.0 + t.rows.len() as f32 * 36.0).clamp(80.0, 600.0),
         MarkdownBlockKind::Chart { .. } => 320.0,
+        MarkdownBlockKind::MediaEmbed(spec) => match spec.kind {
+            MediaEmbedKind::Audio => 108.0,
+            MediaEmbedKind::Video => 360.0,
+            MediaEmbedKind::Image | MediaEmbedKind::Gif => 320.0,
+        },
         MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => 140.0,
         MarkdownBlockKind::Blockquote { .. } => 56.0,
         MarkdownBlockKind::ListItem { .. } => 32.0,
@@ -944,6 +970,10 @@ pub struct EditorView {
     // Cached interactive block widgets (keyed by block start byte)
     table_widgets: HashMap<usize, Entity<InteractiveTableWidget>>,
     chart_widgets: HashMap<usize, Entity<ChartBlockView>>,
+    media_widgets: HashMap<(usize, usize), Entity<InlineMediaEmbedView>>,
+    media_viewer: Entity<MediaViewerView>,
+    collection_file_paths: Vec<String>,
+    fallback_attachment_dir: Option<PathBuf>,
     /// Preprocessed Markdown cache keyed by `(block_slice_hash, render_version)` so scroll/hover
     /// frames never re-run WikiLink/block-ID preprocessing regexes on unchanged blocks.
     block_markdown_cache: HashMap<u64, SharedString>,
@@ -1007,6 +1037,7 @@ impl EditorView {
                 .soft_wrap(true)
                 .placeholder("Type Markdown or '/' for commands…")
         });
+        let media_viewer = cx.new(|_| MediaViewerView::new());
 
         let src_sub = cx.subscribe_in(
             &source_editor,
@@ -1099,6 +1130,10 @@ impl EditorView {
             last_rendered_selection: None,
             table_widgets: HashMap::new(),
             chart_widgets: HashMap::new(),
+            media_widgets: HashMap::new(),
+            media_viewer,
+            collection_file_paths: Vec::new(),
+            fallback_attachment_dir: None,
             block_markdown_cache: HashMap::new(),
             widget_subscriptions: Vec::new(),
             source_editor_subscription: src_sub,
@@ -1155,11 +1190,27 @@ impl EditorView {
         self.redo_stack.clear();
         self.table_widgets.clear();
         self.chart_widgets.clear();
+        self.media_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
         self.html_scroll_handle = ScrollHandle::new();
+
+        if file_kind.is_media() {
+            if let Some(media_path) = self.file_path.as_deref() {
+                let path_buf = PathBuf::from(media_path);
+                self.media_viewer.update(cx, |mv, cx| {
+                    mv.open_media(path_buf, file_kind, cx);
+                });
+            } else {
+                self.media_viewer.update(cx, |mv, cx| mv.clear(cx));
+            }
+            self.rebuild_derived_state();
+            cx.notify();
+            return;
+        }
+        self.media_viewer.update(cx, |mv, cx| mv.clear(cx));
         self.rebuild_derived_state();
         let (list_state, measures_all) = build_block_list_state(&self.blocks);
         self.block_list_state = list_state;
@@ -1173,6 +1224,9 @@ impl EditorView {
                 .map(resolve_language_for_path)
                 .map(syntect_language_token)
                 .unwrap_or("plaintext"),
+            DocumentFileKind::Image | DocumentFileKind::Audio | DocumentFileKind::Video => {
+                "plaintext"
+            }
         };
 
         let needs_custom = uses_custom_highlighter(lang);
@@ -1260,6 +1314,7 @@ impl EditorView {
         self.slash_items.clear();
         self.table_widgets.clear();
         self.chart_widgets.clear();
+        self.media_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
@@ -1316,6 +1371,23 @@ impl EditorView {
         self.wikilink_status_resolver = resolver;
         self.render_version = self.render_version.wrapping_add(1);
         self.block_markdown_cache.clear();
+        cx.notify();
+    }
+
+    pub fn set_collection_media_context(
+        &mut self,
+        file_paths: Vec<String>,
+        fallback_attachment_dir: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.collection_file_paths != file_paths
+            || self.fallback_attachment_dir != fallback_attachment_dir;
+        if !changed {
+            return;
+        }
+        self.collection_file_paths = file_paths;
+        self.fallback_attachment_dir = fallback_attachment_dir;
+        self.media_widgets.clear();
         cx.notify();
     }
 
@@ -1412,6 +1484,7 @@ impl EditorView {
         self.rebuild_derived_state();
         self.table_widgets.clear();
         self.chart_widgets.clear();
+        self.media_widgets.clear();
         self.block_markdown_cache.clear();
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
@@ -2230,15 +2303,28 @@ impl EditorView {
                     _ => None,
                 })
                 .collect();
+            let live_media_starts: std::collections::HashSet<usize> = self
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.kind {
+                    MarkdownBlockKind::MediaEmbed(_) | MarkdownBlockKind::Paragraph => {
+                        Some(b.range.start)
+                    }
+                    _ => None,
+                })
+                .collect();
             self.table_widgets
                 .retain(|k, _| live_table_keys.contains(k));
             self.chart_widgets
                 .retain(|k, _| live_chart_keys.contains(k));
+            self.media_widgets
+                .retain(|(start, _), _| live_media_starts.contains(start));
         } else {
             self.blocks.clear();
             self.outline_headings.clear();
             self.table_widgets.clear();
             self.chart_widgets.clear();
+            self.media_widgets.clear();
         }
         if self.blocks.len() != prev_len {
             let prev_scroll = self.block_list_state.logical_scroll_top();
@@ -2602,6 +2688,145 @@ impl EditorView {
         widget
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_media_widget(
+        &mut self,
+        block_start: usize,
+        sub_idx: usize,
+        block_index: usize,
+        spec: &MediaEmbedSpec,
+        read_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InlineMediaEmbedView> {
+        let key = (block_start, sub_idx);
+        let resolved = resolve_media_embed_path(
+            &spec.target,
+            self.file_path.as_deref(),
+            &self.collection_file_paths,
+        );
+        if let Some(existing) = self.media_widgets.get(&key) {
+            if !existing
+                .read(cx)
+                .matches(spec, resolved.as_ref(), read_only)
+            {
+                existing.update(cx, |w, cx| {
+                    w.sync(block_index, spec.clone(), resolved.clone(), read_only, cx);
+                });
+            }
+            return existing.clone();
+        }
+        let spec_owned = spec.clone();
+        let widget = cx
+            .new(|cx| InlineMediaEmbedView::new(block_index, spec_owned, resolved, read_only, cx));
+        let sub = cx.subscribe_in(
+            &widget,
+            window,
+            |this, _, event: &InlineMediaEmbedEvent, window, cx| match event {
+                InlineMediaEmbedEvent::EditSourceRequested { block_index } => {
+                    if !this.read_only && this.mode == EditorMode::EditRender {
+                        this.activate_block(*block_index, None, window, cx);
+                    }
+                }
+                InlineMediaEmbedEvent::OpenInTabRequested { path } => {
+                    cx.emit(EditorViewEvent::OpenMediaPathRequested { path: path.clone() });
+                }
+            },
+        );
+        self.widget_subscriptions.push(sub);
+        self.media_widgets.insert(key, widget.clone());
+        widget
+    }
+
+    /// Attempt Obsidian-style paste of clipboard images or copied media files.
+    /// Returns `true` when media was handled (persisted + embed inserted + event emitted).
+    fn try_paste_media(
+        &mut self,
+        item: Option<&ClipboardItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only
+            || self.file_kind != DocumentFileKind::Markdown
+            || self.mode == EditorMode::View
+        {
+            return false;
+        }
+        let Some(payload) = extract_clipboard_media(item) else {
+            return false;
+        };
+
+        let target_dir = self
+            .file_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+            .or_else(|| self.fallback_attachment_dir.clone());
+        let Some(target_dir) = target_dir else {
+            cx.emit(EditorViewEvent::Notice {
+                message: "Save this note to a folder before pasting media attachments.".into(),
+            });
+            return true;
+        };
+
+        let pasted = match save_pasted_media(payload, &target_dir) {
+            Ok(files) => files,
+            Err(err) => {
+                cx.emit(EditorViewEvent::Notice { message: err });
+                return true;
+            }
+        };
+
+        let embed_block = pasted
+            .iter()
+            .map(|f| f.markdown_embed.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let saved_paths: Vec<String> = pasted
+            .iter()
+            .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        // Register paths locally right away so inline rendering resolves immediately on next frame.
+        for path in &saved_paths {
+            if !self.collection_file_paths.iter().any(|p| p == path) {
+                self.collection_file_paths.push(path.clone());
+            }
+        }
+
+        let sel = if self.mode == EditorMode::EditRender && self.active_block_index.is_none() {
+            let end = self.source.len();
+            end..end
+        } else {
+            self.current_selection(cx)
+        };
+        let start = clamp_char_boundary(&self.source, sel.start);
+        let end = clamp_char_boundary(&self.source, sel.end);
+
+        let needs_leading_nl =
+            start > 0 && !self.source[..start].ends_with('\n') && self.active_block_index.is_none();
+        let insert_str = if needs_leading_nl {
+            format!("\n{embed_block}")
+        } else {
+            embed_block
+        };
+
+        self.push_undo_snapshot();
+        let mut next = String::with_capacity(self.source.len() + insert_str.len());
+        next.push_str(&self.source[..start]);
+        next.push_str(&insert_str);
+        next.push_str(&self.source[end..]);
+        let new_caret = start + insert_str.len();
+
+        // In Write mode, deactivate active block after pasting so the image/video renders immediately!
+        if self.mode == EditorMode::EditRender {
+            self.active_block_index = None;
+            self.active_block_deco_fingerprint = None;
+        }
+        self.replace_document(next, new_caret..new_caret, window, cx);
+        cx.emit(EditorViewEvent::MediaFilesPasted { paths: saved_paths });
+        true
+    }
+
     fn make_text_view_hooks(
         &self,
         block_offset: usize,
@@ -2741,6 +2966,7 @@ impl EditorView {
         &mut self,
         i: usize,
         is_write_mode: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let note_width_px = self.theme_tokens.note_width.max(480.0);
@@ -2907,6 +3133,12 @@ impl EditorView {
                         .unwrap_or_default()
                 })
                 .on_paste(move |item, window, cx| {
+                    let handled_media = weak_paste
+                        .update(cx, |this, cx| this.try_paste_media(Some(item), window, cx))
+                        .unwrap_or(false);
+                    if handled_media {
+                        return true;
+                    }
                     let Some(clip_text) = item.text() else {
                         return false;
                     };
@@ -2983,6 +3215,18 @@ impl EditorView {
                     self.ensure_chart_widget(block_range, yaml_range, &yaml, read_only, cx);
                 wrap_item(widget.into_any_element(), top_margin, is_first)
             }
+            MarkdownBlockKind::MediaEmbed(spec) => {
+                let widget = self.ensure_media_widget(
+                    block_range.start,
+                    0,
+                    block_idx,
+                    &spec,
+                    read_only,
+                    window,
+                    cx,
+                );
+                wrap_item(widget.into_any_element(), top_margin, is_first)
+            }
             MarkdownBlockKind::ListItem { indent_spaces } => {
                 let raw_slice = self.source[block_range.clone()].to_string();
                 let render_slice = dedent_list_item_for_render(&raw_slice, indent_spaces);
@@ -3044,6 +3288,7 @@ impl EditorView {
             }
             _ => {
                 let raw_slice = self.source[block_range.clone()].to_string();
+                let inline_embeds = extract_inline_media_embeds(&raw_slice);
                 let processed = self.cached_preprocessed_markdown(&raw_slice);
                 let hooks = self.make_text_view_hooks(block_range.start, read_only, cx);
                 let tv = build_markdown_text_view_cached(
@@ -3052,7 +3297,22 @@ impl EditorView {
                     processed,
                     hooks,
                 );
-                let item_el = if is_write_mode {
+                let embed_widgets: Vec<Entity<InlineMediaEmbedView>> = inline_embeds
+                    .iter()
+                    .enumerate()
+                    .map(|(sub_idx, spec)| {
+                        self.ensure_media_widget(
+                            block_range.start,
+                            sub_idx + 1,
+                            block_idx,
+                            spec,
+                            read_only,
+                            window,
+                            cx,
+                        )
+                    })
+                    .collect();
+                let base_el = if is_write_mode {
                     // Use `on_click` (not `on_mouse_down`) so interactive children inside `TextView`
                     // (task checkboxes, WikiLinks, external links, code copy buttons) receive clicks
                     // and stop propagation before block activation replaces the view with raw text.
@@ -3098,6 +3358,16 @@ impl EditorView {
                 } else {
                     tv.into_any_element()
                 };
+                let item_el = if embed_widgets.is_empty() {
+                    base_el
+                } else {
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(base_el)
+                        .children(embed_widgets)
+                        .into_any_element()
+                };
                 wrap_item(item_el, top_margin, is_first)
             }
         }
@@ -3142,9 +3412,9 @@ impl EditorView {
                 }),
             )
             .child(
-                list(self.block_list_state.clone(), move |ix, _window, cx| {
+                list(self.block_list_state.clone(), move |ix, window, cx| {
                     editor_entity.update(cx, |this, cx| {
-                        this.render_markdown_block_item(ix, is_write_mode, cx)
+                        this.render_markdown_block_item(ix, is_write_mode, window, cx)
                     })
                 })
                 .size_full(),
@@ -3183,6 +3453,12 @@ impl EditorView {
                             .unwrap_or_default()
                     })
                     .on_paste(move |item, window, cx| {
+                        let handled_media = weak_paste
+                            .update(cx, |this, cx| this.try_paste_media(Some(item), window, cx))
+                            .unwrap_or(false);
+                        if handled_media {
+                            return true;
+                        }
                         let Some(clip_text) = item.text() else {
                             return false;
                         };
@@ -3458,6 +3734,22 @@ impl EditorView {
         let mods = &event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
         let is_md = self.file_kind == DocumentFileKind::Markdown;
+
+        // Ctrl+V when Write mode has no active block: paste clipboard image/media directly into note
+        if primary
+            && !mods.alt
+            && !mods.shift
+            && key == "v"
+            && is_md
+            && self.mode == EditorMode::EditRender
+            && self.active_block_index.is_none()
+        {
+            let clip = cx.read_from_clipboard();
+            if self.try_paste_media(clip.as_ref(), window, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         // Undo / Redo (full-document history)
         if primary && !mods.alt {
@@ -3790,6 +4082,18 @@ impl EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.file_kind.is_media() {
+            return div()
+                .id("collectives-editor-root")
+                .key_context("Editor")
+                .track_focus(&self.focus_handle)
+                .relative()
+                .size_full()
+                .bg(cx.theme().background)
+                .child(self.media_viewer.clone())
+                .into_any_element();
+        }
+
         let is_html_preview =
             is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode);
 
