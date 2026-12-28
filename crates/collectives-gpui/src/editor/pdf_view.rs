@@ -20,7 +20,7 @@ use gpui_kit::{
     InspectorElementId, InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point,
     Render, RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, Window, div, fill, img, point,
+    StyledImage as _, Subscription, Task, WeakEntity, Window, div, fill, img, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
 use hayro::hayro_interpret::InterpreterSettings;
@@ -30,11 +30,12 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::{Frame, RgbaImage};
 use pdf_oxide::PdfDocument;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
 pub const PDF_MIN_ZOOM: f32 = 0.5;
 pub const PDF_MAX_ZOOM: f32 = 3.0;
@@ -43,7 +44,8 @@ const PDF_PAGE_GAP_PX: f32 = 20.0;
 const PDF_VIEWPORT_PAD_Y_PX: f32 = 24.0;
 const PDF_VIEWPORT_PAD_X_PX: f32 = 32.0;
 const PDF_MAX_RENDER_CACHE_ENTRIES: usize = 24;
-const PDF_MAX_TEXTURE_DIM: f32 = 3600.0;
+const PDF_MAX_TEXTURE_DIM: f32 = 2800.0;
+const PDF_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Events emitted by `PdfView` to its parent `EditorView`.
 #[derive(Debug, Clone)]
@@ -478,31 +480,38 @@ pub struct PdfParsedMetadata {
 
 /// Parse PDF page count and per-page dimensions (in PDF points) via `hayro`.
 pub fn parse_pdf_metadata(bytes: Arc<Vec<u8>>) -> Result<PdfParsedMetadata, PdfErrorKind> {
-    let pdf = Pdf::new(bytes).map_err(|err| match err {
-        LoadPdfError::Decryption(_) => PdfErrorKind::Encrypted,
-        LoadPdfError::Invalid => PdfErrorKind::Invalid("invalid PDF structure".into()),
-    })?;
-    let pages = pdf.pages();
-    if pages.is_empty() {
-        return Err(PdfErrorKind::Invalid("PDF contains no pages".into()));
+    let parsed = catch_unwind(AssertUnwindSafe(|| {
+        let pdf = Pdf::new(bytes).map_err(|err| match err {
+            LoadPdfError::Decryption(_) => PdfErrorKind::Encrypted,
+            LoadPdfError::Invalid => PdfErrorKind::Invalid("invalid PDF structure".into()),
+        })?;
+        let pages = pdf.pages();
+        if pages.is_empty() {
+            return Err(PdfErrorKind::Invalid("PDF contains no pages".into()));
+        }
+        let page_dimensions = pages
+            .iter()
+            .map(|page| {
+                let (w, h) = page.render_dimensions();
+                (w.max(1.0), h.max(1.0))
+            })
+            .collect();
+        Ok(PdfParsedMetadata { page_dimensions })
+    }));
+    match parsed {
+        Ok(res) => res,
+        Err(_) => Err(PdfErrorKind::Invalid(
+            "PDF parser panicked on malformed content".into(),
+        )),
     }
-    let page_dimensions = pages
-        .iter()
-        .map(|page| {
-            let (w, h) = page.render_dimensions();
-            (w.max(1.0), h.max(1.0))
-        })
-        .collect();
-    Ok(PdfParsedMetadata { page_dimensions })
 }
 
-/// Rasterize a single PDF page to RGBA8 pixels using `hayro`.
-pub fn rasterize_pdf_page_rgba(
-    bytes: Arc<Vec<u8>>,
+fn rasterize_page_with_parsed_pdf<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
     page_index: usize,
     scale: f32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let pdf = Pdf::new(bytes).map_err(|err| err.to_string())?;
     let pages = pdf.pages();
     let page = pages
         .get(page_index)
@@ -514,28 +523,44 @@ pub fn rasterize_pdf_page_rgba(
     let clamped_scale = if max_dim * scale > PDF_MAX_TEXTURE_DIM {
         (PDF_MAX_TEXTURE_DIM / max_dim).max(0.25)
     } else {
-        scale.clamp(0.25, 6.0)
+        scale.clamp(0.25, 4.0)
     };
 
-    let cache = RenderCache::new();
-    let pixmap = hayro::render(
-        page,
-        &cache,
-        &InterpreterSettings::default(),
-        &RenderSettings::default(),
-        &PixmapSettings {
-            x_scale: clamped_scale,
-            y_scale: clamped_scale,
-            bg_color: WHITE,
-        },
-    );
-    let width = u32::from(pixmap.width());
-    let height = u32::from(pixmap.height());
-    if width == 0 || height == 0 {
-        return Err("rendered PDF page has zero dimensions".into());
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let pixmap = hayro::render(
+            page,
+            cache,
+            &InterpreterSettings::default(),
+            &RenderSettings::default(),
+            &PixmapSettings {
+                x_scale: clamped_scale,
+                y_scale: clamped_scale,
+                bg_color: WHITE,
+            },
+        );
+        let width = u32::from(pixmap.width());
+        let height = u32::from(pixmap.height());
+        if width == 0 || height == 0 {
+            return Err("rendered PDF page has zero dimensions".into());
+        }
+        let rgba = pixmap.data_as_u8_slice().to_vec();
+        Ok((width, height, rgba))
+    }));
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err("PDF rasterizer encountered unsupported page content".into()),
     }
-    let rgba = pixmap.data_as_u8_slice().to_vec();
-    Ok((width, height, rgba))
+}
+
+/// Rasterize a single PDF page to RGBA8 pixels using `hayro`.
+pub fn rasterize_pdf_page_rgba(
+    bytes: Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let pdf = Pdf::new(bytes).map_err(|err| err.to_string())?;
+    let cache = RenderCache::new();
+    rasterize_page_with_parsed_pdf(&pdf, &cache, page_index, scale)
 }
 
 /// Convert RGBA8 pixels (from `hayro`) into GPUI's BGRA `Arc<RenderImage>`.
@@ -568,6 +593,15 @@ pub fn extract_pdf_page_text_layer(
     page_index: usize,
 ) -> Result<PdfPageTextLayer, String> {
     let hayro_pdf = Pdf::new(bytes.clone()).map_err(|err| err.to_string())?;
+    let doc = PdfDocument::from_bytes(bytes).map_err(|err| err.to_string())?;
+    extract_page_text_with_parsed_docs(&hayro_pdf, &doc, page_index)
+}
+
+fn extract_page_text_with_parsed_docs(
+    hayro_pdf: &Pdf,
+    doc: &PdfDocument,
+    page_index: usize,
+) -> Result<PdfPageTextLayer, String> {
     let hayro_page = hayro_pdf
         .pages()
         .get(page_index)
@@ -576,8 +610,10 @@ pub fn extract_pdf_page_text_layer(
     let initial_transform = hayro_page.initial_transform(true);
     let kurbo_transform = Affine::new(initial_transform.as_coeffs());
 
-    let doc = PdfDocument::from_bytes(bytes).map_err(|err| err.to_string())?;
-    let text_lines = doc.extract_text_lines(page_index).unwrap_or_default();
+    let text_lines = match catch_unwind(AssertUnwindSafe(|| doc.extract_text_lines(page_index))) {
+        Ok(Ok(lines)) => lines,
+        _ => Vec::new(),
+    };
 
     let mut text = String::new();
     let mut glyphs = Vec::new();
@@ -720,7 +756,7 @@ pub fn extract_pdf_page_text_layer(
                 });
             }
         }
-    } else if let Ok(spans) = doc.extract_spans(page_index) {
+    } else if let Ok(Ok(spans)) = catch_unwind(AssertUnwindSafe(|| doc.extract_spans(page_index))) {
         // Fallback: use span boxes directly if line clustering returned empty.
         let mut items: Vec<(PdfRect, String)> = spans
             .into_iter()
@@ -905,22 +941,522 @@ impl Element for PdfPageSelectionOverlay {
     }
 }
 
-/// Interactive multi-page native PDF viewer with lazy background rasterization,
+/// Zero-overhead GPUI element observing `ScrollHandle` offset & viewport bounds changes
+/// (from wheel, trackpad, scrollbar drag, or window resize) and notifying `PdfView` once per
+/// change so newly visible pages are scheduled and the page counter stays live.
+struct PdfScrollObserver {
+    scroll_handle: ScrollHandle,
+    last_observed: Rc<Cell<(f32, f32, f32, f32)>>,
+    view: WeakEntity<PdfView>,
+}
+
+impl IntoElement for PdfScrollObserver {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PdfScrollObserver {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name("pdf-scroll-observer".into()))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = gpui_kit::Style {
+            position: gpui_kit::Position::Absolute,
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let off = self.scroll_handle.offset();
+        let b = self.scroll_handle.bounds();
+        let cur = (
+            f32::from(off.x),
+            f32::from(off.y),
+            f32::from(b.size.width),
+            f32::from(b.size.height),
+        );
+        let prev = self.last_observed.get();
+        if (cur.0 - prev.0).abs() > 0.5
+            || (cur.1 - prev.1).abs() > 0.5
+            || (cur.2 - prev.2).abs() > 0.5
+            || (cur.3 - prev.3).abs() > 0.5
+        {
+            self.last_observed.set(cur);
+            let weak = self.view.clone();
+            window.defer(cx, move |_window, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _req: &mut (),
+        _pre: &mut (),
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
+/// Requests sent from `PdfView` to its dedicated single-parse background PDF worker thread.
+#[derive(Debug, Clone)]
+enum PdfWorkerRequest {
+    RenderPage {
+        page_index: usize,
+        bucket: u16,
+        scale: f32,
+    },
+    ExtractText {
+        page_index: usize,
+        urgent: bool,
+    },
+    UpdateActiveBucket {
+        bucket: u16,
+        visible_start: usize,
+        visible_end: usize,
+    },
+    ExtractAllText {
+        pages: Vec<usize>,
+    },
+}
+
+/// Responses sent from the background PDF worker thread back to `PdfView`.
+enum PdfWorkerResponse {
+    Loaded {
+        generation: u64,
+        result: Result<PdfParsedMetadata, PdfErrorKind>,
+    },
+    PageRendered {
+        generation: u64,
+        page_index: usize,
+        bucket: u16,
+        result: Result<(u32, u32, Vec<u8>), String>,
+    },
+    TextExtracted {
+        generation: u64,
+        page_index: usize,
+        layer: PdfPageTextLayer,
+    },
+    SelectAllReady {
+        generation: u64,
+    },
+}
+
+enum PdfWorkSource {
+    Path(String),
+    #[cfg(test)]
+    Bytes(Arc<Vec<u8>>),
+}
+
+/// Spawn a dedicated background worker thread with an 8 MiB stack that parses `hayro::Pdf`
+/// and `pdf_oxide::PdfDocument` ONCE per document, prioritizes visible page rasterization
+/// over background text extraction, and wraps every parser/renderer call in `catch_unwind`.
+fn spawn_pdf_worker(
+    generation: u64,
+    source: PdfWorkSource,
+) -> (
+    mpsc::Sender<PdfWorkerRequest>,
+    mpsc::Receiver<PdfWorkerResponse>,
+) {
+    let (req_tx, req_rx) = mpsc::channel::<PdfWorkerRequest>();
+    let (res_tx, res_rx) = mpsc::channel::<PdfWorkerResponse>();
+    let res_tx_err = res_tx.clone();
+
+    let builder = std::thread::Builder::new()
+        .name(format!("pdf-worker-{generation}"))
+        .stack_size(PDF_WORKER_STACK_BYTES);
+    let spawn_res = builder.spawn(move || {
+        let bytes = match source {
+            PdfWorkSource::Path(path) => match std::fs::read(&path) {
+                Ok(b) => Arc::new(b),
+                Err(e) => {
+                    let _ = res_tx.send(PdfWorkerResponse::Loaded {
+                        generation,
+                        result: Err(PdfErrorKind::Io(format!("Failed to read PDF: {e}"))),
+                    });
+                    return;
+                }
+            },
+            #[cfg(test)]
+            PdfWorkSource::Bytes(b) => b,
+        };
+
+        let parsed = catch_unwind(AssertUnwindSafe(|| {
+            let pdf = Pdf::new(bytes.clone()).map_err(|err| match err {
+                LoadPdfError::Decryption(_) => PdfErrorKind::Encrypted,
+                LoadPdfError::Invalid => PdfErrorKind::Invalid("invalid PDF structure".into()),
+            })?;
+            let pages = pdf.pages();
+            if pages.is_empty() {
+                return Err(PdfErrorKind::Invalid("PDF contains no pages".into()));
+            }
+            let page_dimensions: Vec<(f32, f32)> = pages
+                .iter()
+                .map(|page| {
+                    let (w, h) = page.render_dimensions();
+                    (w.max(1.0), h.max(1.0))
+                })
+                .collect();
+            Ok((pdf, page_dimensions))
+        }));
+
+        let (hayro_pdf, page_dimensions) = match parsed {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(err)) => {
+                let _ = res_tx.send(PdfWorkerResponse::Loaded {
+                    generation,
+                    result: Err(err),
+                });
+                return;
+            }
+            Err(_) => {
+                let _ = res_tx.send(PdfWorkerResponse::Loaded {
+                    generation,
+                    result: Err(PdfErrorKind::Invalid(
+                        "PDF parser panicked on malformed content".into(),
+                    )),
+                });
+                return;
+            }
+        };
+
+        if res_tx
+            .send(PdfWorkerResponse::Loaded {
+                generation,
+                result: Ok(PdfParsedMetadata {
+                    page_dimensions: page_dimensions.clone(),
+                }),
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        let render_cache = RenderCache::new();
+        let mut oxide_doc: Option<Option<PdfDocument>> = None;
+        let mut render_queue: VecDeque<(usize, u16, f32)> = VecDeque::new();
+        let mut urgent_text_queue: VecDeque<usize> = VecDeque::new();
+        let mut lazy_text_queue: VecDeque<usize> = VecDeque::new();
+        let mut select_all_remaining: usize = 0;
+        let mut active_bucket: Option<u16> = None;
+        let mut visible_range: Range<usize> = 0..page_dimensions.len().min(3);
+
+        let enqueue_req = |req: PdfWorkerRequest,
+                           render_queue: &mut VecDeque<(usize, u16, f32)>,
+                           urgent_text_queue: &mut VecDeque<usize>,
+                           lazy_text_queue: &mut VecDeque<usize>,
+                           select_all_remaining: &mut usize,
+                           active_bucket: &mut Option<u16>,
+                           visible_range: &mut Range<usize>| {
+            match req {
+                PdfWorkerRequest::RenderPage {
+                    page_index,
+                    bucket,
+                    scale,
+                } => {
+                    if active_bucket.is_some_and(|ab| ab != bucket) {
+                        return;
+                    }
+                    if !render_queue
+                        .iter()
+                        .any(|&(p, b, _)| p == page_index && b == bucket)
+                    {
+                        render_queue.push_back((page_index, bucket, scale));
+                    }
+                }
+                PdfWorkerRequest::ExtractText { page_index, urgent } => {
+                    if urgent {
+                        if !urgent_text_queue.contains(&page_index) {
+                            urgent_text_queue.push_back(page_index);
+                        }
+                    } else if !lazy_text_queue.contains(&page_index)
+                        && !urgent_text_queue.contains(&page_index)
+                    {
+                        lazy_text_queue.push_back(page_index);
+                    }
+                }
+                PdfWorkerRequest::UpdateActiveBucket {
+                    bucket,
+                    visible_start,
+                    visible_end,
+                } => {
+                    *active_bucket = Some(bucket);
+                    *visible_range = visible_start..visible_end;
+                    // Drop stale zoom-bucket render jobs immediately so zoom feels snappy.
+                    render_queue.retain(|&(_, b, _)| b == bucket);
+                }
+                PdfWorkerRequest::ExtractAllText { pages } => {
+                    for p in pages {
+                        if !lazy_text_queue.contains(&p) && !urgent_text_queue.contains(&p) {
+                            lazy_text_queue.push_back(p);
+                            *select_all_remaining += 1;
+                        }
+                    }
+                    if *select_all_remaining == 0 {
+                        *select_all_remaining = 1;
+                    }
+                }
+            }
+        };
+
+        loop {
+            // Drain any immediately queued requests first to keep viewport priority fresh.
+            let mut disconnected = false;
+            while let Ok(req) = req_rx.try_recv() {
+                enqueue_req(
+                    req,
+                    &mut render_queue,
+                    &mut urgent_text_queue,
+                    &mut lazy_text_queue,
+                    &mut select_all_remaining,
+                    &mut active_bucket,
+                    &mut visible_range,
+                );
+            }
+
+            if render_queue.is_empty() && urgent_text_queue.is_empty() && lazy_text_queue.is_empty()
+            {
+                if select_all_remaining > 0 {
+                    select_all_remaining = 0;
+                    if res_tx
+                        .send(PdfWorkerResponse::SelectAllReady { generation })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                match req_rx.recv() {
+                    Ok(req) => {
+                        enqueue_req(
+                            req,
+                            &mut render_queue,
+                            &mut urgent_text_queue,
+                            &mut lazy_text_queue,
+                            &mut select_all_remaining,
+                            &mut active_bucket,
+                            &mut visible_range,
+                        );
+                        while let Ok(more) = req_rx.try_recv() {
+                            enqueue_req(
+                                more,
+                                &mut render_queue,
+                                &mut urgent_text_queue,
+                                &mut lazy_text_queue,
+                                &mut select_all_remaining,
+                                &mut active_bucket,
+                                &mut visible_range,
+                            );
+                        }
+                    }
+                    Err(_) => disconnected = true,
+                }
+            }
+
+            if disconnected {
+                break;
+            }
+
+            // Priority 1: Urgent text extraction (user clicked a page before text finished)
+            if let Some(page_index) = urgent_text_queue.pop_front() {
+                let doc_ref = oxide_doc.get_or_insert_with(|| {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        PdfDocument::from_bytes(bytes.clone()).ok()
+                    }))
+                    .ok()
+                    .flatten()
+                });
+                let (w, h) = page_dimensions
+                    .get(page_index)
+                    .copied()
+                    .unwrap_or((612.0, 792.0));
+                let layer = match doc_ref {
+                    Some(doc) => extract_page_text_with_parsed_docs(&hayro_pdf, doc, page_index)
+                        .unwrap_or_else(|_| PdfPageTextLayer::empty(page_index, w, h)),
+                    None => PdfPageTextLayer::empty(page_index, w, h),
+                };
+                if res_tx
+                    .send(PdfWorkerResponse::TextExtracted {
+                        generation,
+                        page_index,
+                        layer,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+
+            // Priority 2: Visible page bitmaps FIRST (nearest visible page first)
+            if !render_queue.is_empty() {
+                let best_pos = render_queue
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &(p, _, _))| {
+                        let in_vis = p >= visible_range.start && p < visible_range.end;
+                        let dist = p.abs_diff(visible_range.start);
+                        (!in_vis, dist)
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                if let Some((page_index, bucket, scale)) = render_queue.remove(best_pos) {
+                    let result = rasterize_page_with_parsed_pdf(
+                        &hayro_pdf,
+                        &render_cache,
+                        page_index,
+                        scale,
+                    );
+                    if res_tx
+                        .send(PdfWorkerResponse::PageRendered {
+                            generation,
+                            page_index,
+                            bucket,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // Priority 3: Background text extraction (only after visible page bitmaps are ready)
+            if let Some(page_index) = lazy_text_queue.pop_front() {
+                let doc_ref = oxide_doc.get_or_insert_with(|| {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        PdfDocument::from_bytes(bytes.clone()).ok()
+                    }))
+                    .ok()
+                    .flatten()
+                });
+                let (w, h) = page_dimensions
+                    .get(page_index)
+                    .copied()
+                    .unwrap_or((612.0, 792.0));
+                let layer = match doc_ref {
+                    Some(doc) => extract_page_text_with_parsed_docs(&hayro_pdf, doc, page_index)
+                        .unwrap_or_else(|_| PdfPageTextLayer::empty(page_index, w, h)),
+                    None => PdfPageTextLayer::empty(page_index, w, h),
+                };
+                if res_tx
+                    .send(PdfWorkerResponse::TextExtracted {
+                        generation,
+                        page_index,
+                        layer,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if select_all_remaining > 0 {
+                    select_all_remaining -= 1;
+                    if select_all_remaining == 0
+                        && res_tx
+                            .send(PdfWorkerResponse::SelectAllReady { generation })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    if let Err(err) = spawn_res {
+        let _ = res_tx_err.send(PdfWorkerResponse::Loaded {
+            generation,
+            result: Err(PdfErrorKind::Io(format!(
+                "Failed to spawn PDF worker thread: {err}"
+            ))),
+        });
+    }
+
+    (req_tx, res_rx)
+}
+
+/// Compute the `[start..end)` page range overlapping `[scroll_top, scroll_top + viewport_height]`
+/// plus a small prefetch margin (`1` page above, `2` pages below).
+pub fn visible_page_range_for_scroll(
+    page_dimensions: &[(f32, f32)],
+    zoom: f32,
+    scroll_top: f32,
+    viewport_height: f32,
+    fallback_page: usize,
+) -> Range<usize> {
+    if page_dimensions.is_empty() {
+        return 0..0;
+    }
+    let scroll_top = scroll_top.max(0.0);
+    let scroll_bottom = scroll_top + viewport_height.max(400.0);
+    let mut y = PDF_VIEWPORT_PAD_Y_PX;
+    let mut first = None;
+    let mut last = 0usize;
+    for (idx, &(_, h)) in page_dimensions.iter().enumerate() {
+        let top = y;
+        let bottom = y + h * zoom;
+        if bottom >= scroll_top && top <= scroll_bottom {
+            if first.is_none() {
+                first = Some(idx);
+            }
+            last = idx;
+        }
+        y = bottom + PDF_PAGE_GAP_PX;
+    }
+    let first_vis = first.unwrap_or_else(|| fallback_page.min(page_dimensions.len() - 1));
+    let last_vis = if first.is_some() { last } else { first_vis };
+    let start = first_vis.saturating_sub(1);
+    let end = (last_vis + 3).min(page_dimensions.len());
+    start..end
+}
+
+/// Interactive multi-page native PDF viewer with single-parse background worker,
 /// zoom & page controls, text selection, clipboard copy, and right-click context menu.
 pub struct PdfView {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    last_observed_scroll: Rc<Cell<(f32, f32, f32, f32)>>,
     file_path: Option<String>,
     load_generation: u64,
     loading: bool,
     error: Option<PdfErrorKind>,
 
-    pdf_bytes: Option<Arc<Vec<u8>>>,
     page_dimensions: Vec<(f32, f32)>,
     text_layers: Vec<Option<PdfPageTextLayer>>,
     text_extracting: HashSet<usize>,
     rendered_pages: HashMap<(usize, u16), Arc<RenderImage>>,
     rendering_pages: HashSet<(usize, u16)>,
+    failed_pages: HashMap<(usize, u16), String>,
     render_access_seq: HashMap<(usize, u16), u64>,
     access_counter: u64,
 
@@ -936,7 +1472,8 @@ pub struct PdfView {
     selection: Option<PdfSelection>,
     is_selecting: bool,
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
-    bg_tasks: Vec<Task<()>>,
+    worker_tx: Option<mpsc::Sender<PdfWorkerRequest>>,
+    worker_task: Option<Task<()>>,
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
@@ -973,16 +1510,17 @@ impl PdfView {
         Self {
             focus_handle,
             scroll_handle: ScrollHandle::new(),
+            last_observed_scroll: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             file_path: None,
             load_generation: 0,
             loading: false,
             error: None,
-            pdf_bytes: None,
             page_dimensions: Vec::new(),
             text_layers: Vec::new(),
             text_extracting: HashSet::new(),
             rendered_pages: HashMap::new(),
             rendering_pages: HashSet::new(),
+            failed_pages: HashMap::new(),
             render_access_seq: HashMap::new(),
             access_counter: 0,
             zoom: 1.0,
@@ -996,7 +1534,8 @@ impl PdfView {
             selection: None,
             is_selecting: false,
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
-            bg_tasks: Vec::new(),
+            worker_tx: None,
+            worker_task: None,
         }
     }
 
@@ -1019,7 +1558,7 @@ impl PdfView {
     /// Open a PDF file from disk asynchronously so large PDFs never block the UI thread.
     pub fn open_path(&mut self, path: String, cx: &mut Context<Self>) {
         if self.file_path.as_deref() == Some(path.as_str())
-            && (self.loading || self.pdf_bytes.is_some())
+            && (self.loading || !self.page_dimensions.is_empty())
         {
             return;
         }
@@ -1037,57 +1576,129 @@ impl PdfView {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
 
+        // Drop any previous worker channel/task immediately so old work aborts cleanly.
+        self.worker_tx = None;
+        self.worker_task = None;
+
         self.file_path = Some(path.clone());
         self.loading = true;
         self.error = None;
-        self.pdf_bytes = None;
         self.page_dimensions.clear();
         self.text_layers.clear();
         self.text_extracting.clear();
         self.rendered_pages.clear();
         self.rendering_pages.clear();
+        self.failed_pages.clear();
         self.render_access_seq.clear();
         self.current_page = 0;
         self.selection = None;
         self.is_selecting = false;
         self.page_bounds.borrow_mut().clear();
         self.scroll_handle = ScrollHandle::new();
-        self.bg_tasks.clear();
-        cx.notify();
+        self.last_observed_scroll.set((0.0, 0.0, 0.0, 0.0));
 
+        let (req_tx, res_rx) = spawn_pdf_worker(generation, PdfWorkSource::Path(path));
+        self.worker_tx = Some(req_tx);
+
+        let rx_shared = Arc::new(Mutex::new(res_rx));
         let task = cx.spawn(async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let bytes = std::fs::read(&path)
-                        .map_err(|e| PdfErrorKind::Io(format!("Failed to read PDF: {e}")))?;
-                    let arc_bytes = Arc::new(bytes);
-                    let meta = parse_pdf_metadata(arc_bytes.clone())?;
-                    Ok::<(Arc<Vec<u8>>, PdfParsedMetadata), PdfErrorKind>((arc_bytes, meta))
-                })
-                .await;
+            loop {
+                let rx_bg = rx_shared.clone();
+                let next_msg = cx
+                    .background_executor()
+                    .spawn(async move { rx_bg.lock().ok().and_then(|guard| guard.recv().ok()) })
+                    .await;
+                let Some(msg) = next_msg else {
+                    break;
+                };
 
-            let _ = weak.update(cx, |this, cx| {
-                if this.load_generation != generation {
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        this.handle_worker_response(msg, cx);
+                        this.load_generation == generation
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.worker_task = Some(task);
+        cx.notify();
+    }
+
+    fn handle_worker_response(&mut self, msg: PdfWorkerResponse, cx: &mut Context<Self>) {
+        match msg {
+            PdfWorkerResponse::Loaded { generation, result } => {
+                if self.load_generation != generation {
                     return;
                 }
-                this.loading = false;
+                self.loading = false;
                 match result {
-                    Ok((bytes, meta)) => {
+                    Ok(meta) => {
                         let count = meta.page_dimensions.len();
-                        this.pdf_bytes = Some(bytes);
-                        this.page_dimensions = meta.page_dimensions;
-                        this.text_layers = vec![None; count];
-                        this.error = None;
+                        self.page_dimensions = meta.page_dimensions;
+                        self.text_layers = vec![None; count];
+                        self.error = None;
                     }
                     Err(err) => {
-                        this.error = Some(err);
+                        self.error = Some(err);
+                        self.worker_tx = None;
                     }
                 }
                 cx.notify();
-            });
-        });
-        self.bg_tasks.push(task);
+            }
+            PdfWorkerResponse::PageRendered {
+                generation,
+                page_index,
+                bucket,
+                result,
+            } => {
+                if self.load_generation != generation {
+                    return;
+                }
+                let key = (page_index, bucket);
+                self.rendering_pages.remove(&key);
+                match result {
+                    Ok((w, h, rgba)) => {
+                        if let Some(image) = rgba_to_render_image(w, h, rgba) {
+                            self.failed_pages.remove(&key);
+                            self.access_counter = self.access_counter.wrapping_add(1);
+                            self.rendered_pages.insert(key, image);
+                            self.render_access_seq.insert(key, self.access_counter);
+                            self.evict_render_cache_if_needed();
+                        } else {
+                            self.failed_pages
+                                .insert(key, "Failed to upload rendered page image.".into());
+                        }
+                    }
+                    Err(err) => {
+                        self.failed_pages.insert(key, err);
+                    }
+                }
+                cx.notify();
+            }
+            PdfWorkerResponse::TextExtracted {
+                generation,
+                page_index,
+                layer,
+            } => {
+                if self.load_generation != generation {
+                    return;
+                }
+                self.text_extracting.remove(&page_index);
+                if let Some(slot) = self.text_layers.get_mut(page_index) {
+                    *slot = Some(layer);
+                }
+                cx.notify();
+            }
+            PdfWorkerResponse::SelectAllReady { generation } => {
+                if self.load_generation != generation {
+                    return;
+                }
+                self.apply_select_all_loaded(cx);
+            }
+        }
     }
 
     fn sync_jump_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1191,77 +1802,48 @@ impl PdfView {
     }
 
     fn visible_page_range(&self, zoom: f32) -> Range<usize> {
-        if self.page_dimensions.is_empty() {
-            return 0..0;
-        }
         let scroll_top: f32 = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-        let scroll_bottom = scroll_top + self.last_viewport_height.max(400.0);
-        let mut y = PDF_VIEWPORT_PAD_Y_PX;
-        let mut first = None;
-        let mut last = 0usize;
-        for (idx, &(_, h)) in self.page_dimensions.iter().enumerate() {
-            let top = y;
-            let bottom = y + h * zoom;
-            if bottom >= scroll_top && top <= scroll_bottom {
-                if first.is_none() {
-                    first = Some(idx);
-                }
-                last = idx;
-            }
-            y = bottom + PDF_PAGE_GAP_PX;
-        }
-        let start = first.unwrap_or(self.current_page).saturating_sub(1);
-        let end = (last + 3).min(self.page_dimensions.len());
-        start..end
+        visible_page_range_for_scroll(
+            &self.page_dimensions,
+            zoom,
+            scroll_top,
+            self.last_viewport_height,
+            self.current_page,
+        )
     }
 
-    fn ensure_pages_scheduled(
-        &mut self,
-        range: Range<usize>,
-        zoom: f32,
-        hidpi: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(bytes) = self.pdf_bytes.clone() else {
+    fn ensure_pages_scheduled(&mut self, range: Range<usize>, zoom: f32, hidpi: f32) {
+        let Some(tx) = self.worker_tx.clone() else {
             return;
         };
-        let generation = self.load_generation;
+        if range.is_empty() {
+            return;
+        }
         let bucket = Self::zoom_bucket(zoom, hidpi);
-        let render_scale = (zoom * hidpi).clamp(0.5, 5.0);
+        let render_scale = (zoom * hidpi).clamp(0.5, 4.0);
+
+        let _ = tx.send(PdfWorkerRequest::UpdateActiveBucket {
+            bucket,
+            visible_start: range.start,
+            visible_end: range.end,
+        });
+
+        // Drop stale in-flight markers from previous zoom buckets (worker dropped them too).
+        self.rendering_pages.retain(|&(_, b)| b == bucket);
 
         for page_index in range {
             let key = (page_index, bucket);
             if self.rendered_pages.contains_key(&key) {
                 self.access_counter = self.access_counter.wrapping_add(1);
                 self.render_access_seq.insert(key, self.access_counter);
-            } else if !self.rendering_pages.contains(&key) {
+            } else if !self.rendering_pages.contains(&key) && !self.failed_pages.contains_key(&key)
+            {
                 self.rendering_pages.insert(key);
-                let bytes_bg = bytes.clone();
-                let task = cx.spawn(async move |weak, cx| {
-                    let rendered = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let (w, h, rgba) =
-                                rasterize_pdf_page_rgba(bytes_bg, page_index, render_scale)?;
-                            rgba_to_render_image(w, h, rgba)
-                                .ok_or_else(|| "failed to build RenderImage".to_string())
-                        })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.load_generation != generation {
-                            return;
-                        }
-                        this.rendering_pages.remove(&key);
-                        if let Ok(image) = rendered {
-                            this.access_counter = this.access_counter.wrapping_add(1);
-                            this.rendered_pages.insert(key, image);
-                            this.render_access_seq.insert(key, this.access_counter);
-                            this.evict_render_cache_if_needed();
-                            cx.notify();
-                        }
-                    });
+                let _ = tx.send(PdfWorkerRequest::RenderPage {
+                    page_index,
+                    bucket,
+                    scale: render_scale,
                 });
-                self.bg_tasks.push(task);
             }
 
             if self
@@ -1271,36 +1853,17 @@ impl PdfView {
                 && !self.text_extracting.contains(&page_index)
             {
                 self.text_extracting.insert(page_index);
-                let bytes_bg = bytes.clone();
-                let task = cx.spawn(async move |weak, cx| {
-                    let extracted = cx
-                        .background_executor()
-                        .spawn(async move { extract_pdf_page_text_layer(bytes_bg, page_index) })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.load_generation != generation {
-                            return;
-                        }
-                        this.text_extracting.remove(&page_index);
-                        if let Some(slot) = this.text_layers.get_mut(page_index) {
-                            match extracted {
-                                Ok(layer) => *slot = Some(layer),
-                                Err(_) => {
-                                    let (w, h) = this
-                                        .page_dimensions
-                                        .get(page_index)
-                                        .copied()
-                                        .unwrap_or((612.0, 792.0));
-                                    *slot = Some(PdfPageTextLayer::empty(page_index, w, h));
-                                }
-                            }
-                            cx.notify();
-                        }
-                    });
+                let _ = tx.send(PdfWorkerRequest::ExtractText {
+                    page_index,
+                    urgent: false,
                 });
-                self.bg_tasks.push(task);
             }
         }
+    }
+
+    fn retry_failed_page(&mut self, page_index: usize, bucket: u16, cx: &mut Context<Self>) {
+        self.failed_pages.remove(&(page_index, bucket));
+        cx.notify();
     }
 
     fn evict_render_cache_if_needed(&mut self) {
@@ -1407,7 +1970,6 @@ impl PdfView {
         if self.page_dimensions.is_empty() {
             return;
         }
-        // If some pages have not been extracted yet, extract all on background and then select all.
         let missing: Vec<usize> = self
             .text_layers
             .iter()
@@ -1416,42 +1978,12 @@ impl PdfView {
             .collect();
 
         if !missing.is_empty()
-            && let Some(bytes) = self.pdf_bytes.clone()
+            && let Some(tx) = &self.worker_tx
         {
-            let generation = self.load_generation;
-            let task = cx.spawn(async move |weak, cx| {
-                let results = cx
-                    .background_executor()
-                    .spawn(async move {
-                        missing
-                            .into_iter()
-                            .map(|idx| (idx, extract_pdf_page_text_layer(bytes.clone(), idx)))
-                            .collect::<Vec<_>>()
-                    })
-                    .await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.load_generation != generation {
-                        return;
-                    }
-                    for (idx, res) in results {
-                        if let Some(slot) = this.text_layers.get_mut(idx) {
-                            match res {
-                                Ok(layer) => *slot = Some(layer),
-                                Err(_) => {
-                                    let (w, h) = this
-                                        .page_dimensions
-                                        .get(idx)
-                                        .copied()
-                                        .unwrap_or((612.0, 792.0));
-                                    *slot = Some(PdfPageTextLayer::empty(idx, w, h));
-                                }
-                            }
-                        }
-                    }
-                    this.apply_select_all_loaded(cx);
-                });
-            });
-            self.bg_tasks.push(task);
+            for &idx in &missing {
+                self.text_extracting.insert(idx);
+            }
+            let _ = tx.send(PdfWorkerRequest::ExtractAllText { pages: missing });
         }
 
         self.apply_select_all_loaded(cx);
@@ -1505,6 +2037,13 @@ impl PdfView {
             return;
         };
         let Some(layer) = self.text_layers.get(page_idx).and_then(|l| l.as_ref()) else {
+            if let Some(tx) = &self.worker_tx {
+                self.text_extracting.insert(page_idx);
+                let _ = tx.send(PdfWorkerRequest::ExtractText {
+                    page_index: page_idx,
+                    urgent: true,
+                });
+            }
             self.selection = None;
             self.is_selecting = false;
             cx.notify();
@@ -1820,8 +2359,19 @@ impl PdfView {
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vp = window.viewport_size();
-        self.last_viewport_width = f32::from(vp.width).max(360.0);
-        self.last_viewport_height = f32::from(vp.height).max(240.0);
+        let sb = self.scroll_handle.bounds();
+        let measured_w: f32 = sb.size.width.into();
+        let measured_h: f32 = sb.size.height.into();
+        self.last_viewport_width = if measured_w > 120.0 {
+            measured_w
+        } else {
+            f32::from(vp.width).max(360.0)
+        };
+        self.last_viewport_height = if measured_h > 120.0 {
+            measured_h
+        } else {
+            (f32::from(vp.height) - 80.0).max(240.0)
+        };
         let hidpi = window.scale_factor().clamp(1.0, 2.5);
         let zoom = self.effective_zoom(self.last_viewport_width);
         let bucket = Self::zoom_bucket(zoom, hidpi);
@@ -1837,7 +2387,7 @@ impl Render for PdfView {
         }
 
         let visible_range = self.visible_page_range(zoom);
-        self.ensure_pages_scheduled(visible_range, zoom, hidpi, cx);
+        self.ensure_pages_scheduled(visible_range, zoom, hidpi);
 
         let theme = cx.theme();
         let bg = theme.background;
@@ -1861,7 +2411,7 @@ impl Render for PdfView {
                 .into_any_element()
         } else {
             let mut pages_col = v_flex()
-                .w_full()
+                .min_w_full()
                 .items_center()
                 .py(px(PDF_VIEWPORT_PAD_Y_PX))
                 .px(px(PDF_VIEWPORT_PAD_X_PX))
@@ -1871,6 +2421,7 @@ impl Render for PdfView {
                 let disp_w = (w_pt * zoom).max(1.0);
                 let disp_h = (h_pt * zoom).max(1.0);
                 let cached_img = self.best_cached_image(page_idx, bucket);
+                let page_error = self.failed_pages.get(&(page_idx, bucket)).cloned();
 
                 let sel_rects = self
                     .selection
@@ -1901,6 +2452,40 @@ impl Render for PdfView {
                             .size_full()
                             .object_fit(ObjectFit::Fill),
                     );
+                } else if let Some(err_msg) = page_error {
+                    page_box = page_box.child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .p_4()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x991b1b))
+                                    .child(SharedString::from(format!(
+                                        "Failed to render page {}",
+                                        page_idx + 1
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x6b7280))
+                                    .child(SharedString::from(err_msg)),
+                            )
+                            .child(
+                                Button::new(("pdf-retry-page", page_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Retry")
+                                    .on_click(cx.listener(move |this, _, _win, cx| {
+                                        this.retry_failed_page(page_idx, bucket, cx);
+                                    })),
+                            ),
+                    );
                 } else {
                     page_box = page_box.child(
                         div()
@@ -1910,10 +2495,7 @@ impl Render for PdfView {
                             .justify_center()
                             .text_xs()
                             .text_color(rgb(0x6b7280))
-                            .child(SharedString::from(format!(
-                                "Rendering page {}…",
-                                page_idx + 1
-                            ))),
+                            .child(SharedString::from(format!("Page {}", page_idx + 1))),
                     );
                 }
 
@@ -1930,16 +2512,42 @@ impl Render for PdfView {
             }
 
             let weak_menu = cx.entity().downgrade();
+            let weak_scroll = cx.entity().downgrade();
             let scroll_viewport = div()
                 .id("pdf-viewer-scroll-surface")
-                .size_full()
-                .min_h_0()
+                .absolute()
+                .inset_0()
                 .overflow_scroll()
                 .track_scroll(&self.scroll_handle)
+                .on_scroll(cx.listener(|_this, _ev, _win, cx| {
+                    cx.notify();
+                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
                 .on_mouse_move(cx.listener(Self::handle_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-                .child(pages_col)
+                .child(pages_col);
+
+            div()
+                .id("pdf-viewer-viewport-host")
+                .relative()
+                .size_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(scroll_viewport)
+                .child(PdfScrollObserver {
+                    scroll_handle: self.scroll_handle.clone(),
+                    last_observed: self.last_observed_scroll.clone(),
+                    view: weak_scroll,
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .right(px(4.0))
+                        .w(px(12.0))
+                        .child(Scrollbar::vertical(&self.scroll_handle)),
+                )
                 .context_menu(move |menu, _win, cx| {
                     let (has_sel, selected_text) = weak_menu
                         .read_with(cx, |this, _| (this.has_selection(), this.selected_text()))
@@ -1981,23 +2589,7 @@ impl Render for PdfView {
                             });
                         }),
                     )
-                });
-
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(scroll_viewport)
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(8.0))
-                        .bottom(px(8.0))
-                        .right(px(4.0))
-                        .w(px(12.0))
-                        .child(Scrollbar::vertical(&self.scroll_handle)),
-                )
+                })
                 .into_any_element()
         };
 
@@ -2007,10 +2599,19 @@ impl Render for PdfView {
             .track_focus(&self.focus_handle)
             .size_full()
             .min_h_0()
+            .overflow_hidden()
             .bg(bg)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.render_toolbar(zoom, cx))
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
     }
 }
 
@@ -2252,5 +2853,88 @@ mod tests {
         assert!(matches!(err, PdfErrorKind::Invalid(_)));
         assert!(!err.title().is_empty());
         assert!(!err.detail().is_empty());
+    }
+
+    #[test]
+    fn visible_page_range_advances_smoothly_as_scroll_offset_moves() {
+        let dims = vec![(612.0, 792.0); 10];
+        let r0 = visible_page_range_for_scroll(&dims, 1.0, 0.0, 700.0, 0);
+        assert_eq!(r0, 0..3);
+
+        // Scroll down to page 4 (index 4 starts around 24 + 4 * 812 = 3272)
+        let r4 = visible_page_range_for_scroll(&dims, 1.0, 3272.0, 700.0, 0);
+        assert!(r4.contains(&4));
+        assert!(r4.contains(&3));
+        assert!(r4.contains(&5));
+        assert!(!r4.contains(&0));
+    }
+
+    #[test]
+    fn single_parse_pdf_worker_prioritizes_visible_renders_and_extracts_text() {
+        let bytes = Arc::new(build_minimal_test_pdf(&[
+            &["Page One Alpha"],
+            &["Page Two Beta"],
+            &["Page Three Gamma"],
+        ]));
+        let (tx, rx) = spawn_pdf_worker(7, PdfWorkSource::Bytes(bytes));
+
+        let loaded = rx.recv().expect("worker must emit Loaded");
+        match loaded {
+            PdfWorkerResponse::Loaded { generation, result } => {
+                assert_eq!(generation, 7);
+                let meta = result.expect("valid PDF metadata");
+                assert_eq!(meta.page_dimensions.len(), 3);
+            }
+            _ => panic!("expected Loaded first"),
+        }
+
+        // Queue lazy text BEFORE page rasterization to confirm bitmaps still take priority!
+        tx.send(PdfWorkerRequest::UpdateActiveBucket {
+            bucket: 100,
+            visible_start: 0,
+            visible_end: 2,
+        })
+        .unwrap();
+        tx.send(PdfWorkerRequest::ExtractText {
+            page_index: 0,
+            urgent: false,
+        })
+        .unwrap();
+        tx.send(PdfWorkerRequest::RenderPage {
+            page_index: 0,
+            bucket: 100,
+            scale: 1.0,
+        })
+        .unwrap();
+
+        let first = rx.recv().expect("first work item");
+        assert!(
+            matches!(
+                first,
+                PdfWorkerResponse::PageRendered {
+                    page_index: 0,
+                    bucket: 100,
+                    result: Ok(_),
+                    ..
+                }
+            ),
+            "visible page bitmap must complete ahead of lazy text extraction"
+        );
+
+        let second = rx.recv().expect("second work item");
+        match second {
+            PdfWorkerResponse::TextExtracted {
+                page_index: 0,
+                layer,
+                ..
+            } => {
+                assert!(layer.text.contains("Page One Alpha"));
+            }
+            _ => panic!("expected TextExtracted for page 0"),
+        }
+
+        // Dropping tx must shut the worker thread down cleanly
+        drop(tx);
+        assert!(rx.recv().is_err());
     }
 }

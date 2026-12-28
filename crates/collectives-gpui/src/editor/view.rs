@@ -4195,7 +4195,12 @@ impl Render for EditorView {
             is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode);
 
         let main_surface: AnyElement = if is_pdf {
-            self.pdf_view.clone().into_any_element()
+            div()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .child(self.pdf_view.clone())
+                .into_any_element()
         } else if is_html_preview {
             let source_hash = {
                 use std::hash::{Hash as _, Hasher as _};
