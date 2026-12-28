@@ -188,6 +188,8 @@ pub struct TopbarRenderProps<'a> {
     pub is_formatting: bool,
     pub is_markdown: bool,
     pub reference_panel_open: bool,
+    pub settings_open: bool,
+    pub quick_notes_open: bool,
     pub active_path: Option<&'a str>,
     pub active_save_status: SaveStatusKind,
     pub active_read_only: bool,
@@ -478,7 +480,7 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
             "topbar-sidebar-toggle",
             UiIcon::PanelLeft,
             15.0,
-            false,
+            props.sidebar_open,
             palette,
             props.on_toggle_sidebar,
         ));
@@ -605,7 +607,7 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
         "topbar-quick-notes-btn",
         UiIcon::StickyNote,
         15.0,
-        false,
+        props.quick_notes_open,
         palette,
         props.on_open_quick_notes,
     ));
@@ -623,7 +625,7 @@ pub fn render_topbar(props: TopbarRenderProps<'_>) -> AnyElement {
         "topbar-settings-btn",
         UiIcon::Settings,
         15.0,
-        false,
+        props.settings_open,
         palette,
         props.on_open_settings,
     ));

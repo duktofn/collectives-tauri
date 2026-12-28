@@ -2,7 +2,7 @@
 //! sticky `FILES` action bar, virtualized `FileTree`, and footer `CollectionPicker`.
 
 use crate::platform::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
-use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
+use crate::shell::icons::{ShellPalette, UiIcon, mix_rgb, ui_icon};
 use crate::sidebar::collection_picker::{
     CollectionPickerCallbacks, render_collection_picker_popover, render_collection_picker_trigger,
 };
@@ -12,10 +12,10 @@ use crate::sidebar::file_tree::{
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, ClickEvent, CursorStyle, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, div, prelude::FluentBuilder as _,
-    px, rgb,
+    AnyElement, BoxShadow, ClickEvent, CursorStyle, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, div, point,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use std::rc::Rc;
 use tauri_app_lib::collection::model::Collection;
@@ -53,6 +53,7 @@ pub struct SidebarRenderProps<'a> {
     pub inline_edit_input: Option<&'a Entity<InputState>>,
     pub file_search_input: Option<&'a Entity<InputState>>,
     pub file_search_query: &'a str,
+    pub file_search_attention: f32,
     pub tree_focus_handle: Option<&'a FocusHandle>,
     pub tree_rows: Vec<FlattenedTreeRow>,
     pub tree_scroll_handle: &'a UniformListScrollHandle,
@@ -142,6 +143,23 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 .into_any_element()
         };
 
+        let attention = props.file_search_attention.clamp(0.0, 1.0);
+        let search_border = if attention > 0.01 {
+            mix_rgb(palette.accent, palette.border, attention)
+        } else {
+            palette.border
+        };
+        let search_bg = if attention > 0.01 {
+            mix_rgb(palette.accent, palette.bg_primary, 0.16 * attention)
+        } else {
+            palette.bg_primary
+        };
+        let search_icon_color = if attention > 0.01 {
+            mix_rgb(palette.accent, palette.text_muted, attention)
+        } else {
+            palette.text_muted
+        };
+
         let mut search_box = div()
             .id("sidebar-file-search-box")
             .flex_1()
@@ -150,13 +168,23 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
             .px(px(8.0))
             .rounded(px(7.0))
             .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.bg_primary))
+            .border_color(rgb(search_border))
+            .bg(rgb(search_bg))
+            .when(attention > 0.01, |el| {
+                let glow: Hsla = rgb(palette.accent).into();
+                el.shadow(vec![BoxShadow {
+                    color: glow.opacity(0.55 * attention),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(10.0 * attention),
+                    spread_radius: px(2.5 * attention),
+                    inset: false,
+                }])
+            })
             .flex()
             .items_center()
             .gap(px(5.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(ui_icon(UiIcon::Search, 13.0, palette.text_muted))
+            .child(ui_icon(UiIcon::Search, 13.0, search_icon_color))
             .child(div().flex_1().min_w_0().child(search_input_el));
 
         if search_has_text {
@@ -526,6 +554,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
                 .w_full()
                 .px(px(8.0))
                 .py(px(4.0))
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(render_virtual_file_tree(
                     props.tree_rows,
                     props.tree_scroll_handle,
@@ -698,6 +727,7 @@ pub fn render_sidebar(props: SidebarRenderProps<'_>) -> AnyElement {
         .overflow_hidden()
         .flex()
         .flex_col()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(top_bar)
         .child(content)
         .child(footer)

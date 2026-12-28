@@ -189,6 +189,54 @@ pub struct QuickNotesWindowHandle {
 
 impl Global for QuickNotesWindowHandle {}
 
+/// Returns `true` when the Quick Notes companion window is currently open.
+pub fn is_quick_notes_window_open(cx: &App) -> bool {
+    cx.has_global::<QuickNotesWindowHandle>()
+        && cx
+            .global::<QuickNotesWindowHandle>()
+            .handle
+            .is_some_and(|handle| cx.windows().contains(&handle))
+}
+
+/// If the Quick Notes companion window is currently open, request a safe close through
+/// `allow_os_close` and return `true` (meaning the toggle handled an open window).
+/// Returns `false` if no live Quick Notes window exists.
+pub fn close_quick_notes_window_if_open(cx: &mut App) -> bool {
+    if !cx.has_global::<QuickNotesWindowHandle>() {
+        return false;
+    }
+    let (handle, view_weak) = {
+        let g = cx.global::<QuickNotesWindowHandle>();
+        (g.handle, g.view.clone())
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    let closed_or_active = handle.update(cx, |_, window, cx| {
+        let can_close = view_weak
+            .as_ref()
+            .and_then(|weak| {
+                weak.update(cx, |this, cx| this.allow_os_close(window, cx))
+                    .ok()
+            })
+            .unwrap_or(true);
+        if can_close {
+            window.remove_window();
+        } else {
+            window.activate_window();
+        }
+    });
+    if closed_or_active.is_ok() {
+        true
+    } else {
+        cx.update_global::<QuickNotesWindowHandle, _>(|g, _| {
+            g.handle = None;
+            g.view = None;
+        });
+        false
+    }
+}
+
 /// Persistence and platform callback hooks for `QuickNotesCompanionView`.
 #[derive(Clone, Default)]
 pub struct QuickNotesCallbacks {
@@ -221,6 +269,7 @@ pub struct QuickNotesCallbacks {
             >,
         >,
     >,
+    pub on_closed: Option<Rc<dyn Fn(&mut App)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -691,6 +740,9 @@ impl QuickNotesCompanionView {
                 g.handle = None;
                 g.view = None;
             });
+        }
+        if let Some(on_closed) = self.callbacks.on_closed.clone() {
+            cx.defer(move |cx| on_closed(cx));
         }
         true
     }

@@ -775,6 +775,33 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Apply a full-document text replacement (e.g. from Search & Replace in File),
+    /// respecting read-only mode, recording an undo snapshot, updating rendered blocks
+    /// and source editor, and emitting `EditorViewEvent::ContentChanged`.
+    pub fn apply_search_replace(
+        &mut self,
+        new_source: String,
+        new_selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only || self.source == new_source {
+            return false;
+        }
+        self.commit_and_deactivate_active_block(window, cx);
+        self.push_undo_snapshot();
+        self.render_version = self.render_version.wrapping_add(1);
+        self.block_markdown_cache.clear();
+        self.table_widgets.clear();
+        self.chart_widgets.clear();
+        self.widget_subscriptions.clear();
+        self.html_preview_cache = None;
+        let prev_scroll = self.block_list_state.logical_scroll_top();
+        self.replace_document(new_source, new_selection, window, cx);
+        self.sync_block_list_state(true, Some(prev_scroll));
+        true
+    }
+
     /// Cleanly refresh rendered Markdown or HTML preview without losing document text, scroll position, or undo history.
     pub fn refresh_render(&mut self, cx: &mut Context<Self>) {
         let prev_scroll = self.block_list_state.logical_scroll_top();
@@ -2713,6 +2740,7 @@ impl EditorView {
         }))
         .on_action(cx.listener(|this, _: &RefreshRender, _window, cx| {
             this.refresh_render(cx);
+            cx.propagate();
         }))
         .on_action(cx.listener(|this, _: &FormatDocument, window, cx| {
             if let Err(err) = this.format_document(window, cx) {

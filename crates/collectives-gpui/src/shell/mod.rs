@@ -9,10 +9,12 @@ pub mod window_frame;
 pub mod workspace_home;
 
 pub use app_shell::{
-    CollectivesShellView, HOVER_EDGE_WIDTH, HOVER_HIDE_DELAY, HOVER_REVEAL_DELAY, HoverRevealState,
-    MAX_BACKLINKS, MAX_OUTLINE_HEADINGS, REFERENCE_PANEL_WIDTH, ReferencePanelTab, ShellCallbacks,
-    extract_outline_headings, filter_backlinks, heading_slug, island_gap_for_viewport,
-    render_reference_panel,
+    CollectivesShellView, DocumentSearchMatch, HOVER_EDGE_WIDTH, HOVER_HIDE_DELAY,
+    HOVER_REVEAL_DELAY, HoverRevealState, MAX_BACKLINKS, MAX_OUTLINE_HEADINGS,
+    REFERENCE_PANEL_WIDTH, ReferencePanelSearchProps, ReferencePanelTab, SEARCH_ATTENTION_DURATION,
+    SearchAttentionPulse, ShellCallbacks, attention_pulse_intensity, extract_outline_headings,
+    filter_backlinks, heading_slug, island_gap_for_viewport, render_reference_panel,
+    replace_all_document_matches, replace_document_match, search_in_document,
 };
 pub use icons::{
     FILE_TYPE_ICON_SIZE, FileTypePresentation, ShellPalette, UiIcon, brand_logo, file_extension,

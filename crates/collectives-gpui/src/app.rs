@@ -10,13 +10,13 @@
 //! - `dialogs/` (`ModalLayerView`, `ModalStack`, `Announcer`, all 8 dialogs & banners)
 //! - `quick_notes/` (`QuickNotesCompanionView`, `open_or_focus_quick_notes_window`)
 
+use crate::actions::{OpenQuickNotes, OpenSettings};
 use crate::dialogs::{
     Announcer, ChartEditorDialog, ContentSearchDialog, ContentSearchMatch, ContentSearchPage,
     ModalLayerView, ModalPlacement, ModalStack, MoveEntryDialog, MoveRelinkPromptDialog,
-    MoveTargetOption, NoteLinkCandidateItem, NoteLinkCandidatesDialog, QuickOpenCandidate,
-    QuickOpenDialog, RecoveryDialog, RecoveryDraftItem, SimpleDialogMode, SimpleDialogView,
-    ZipConflictDialog, ZipConflictItem, ZipResolution, render_editor_conflict_banner,
-    render_save_notice_banner,
+    MoveTargetOption, NoteLinkCandidateItem, NoteLinkCandidatesDialog, RecoveryDialog,
+    RecoveryDraftItem, SimpleDialogMode, SimpleDialogView, ZipConflictDialog, ZipConflictItem,
+    ZipResolution, render_editor_conflict_banner, render_save_notice_banner,
 };
 use crate::editor::{
     CustomTemplateEntry, EditorView, EditorViewEvent, WikiLinkStatus, WikiLinkToken,
@@ -25,7 +25,8 @@ use crate::editor::{
 use crate::platform::{NativeDialogs, StartupThemeSnapshot};
 use crate::quick_notes::{
     BulkDeleteViewUpdate, GlobalQuickNoteHotkey, QuickNoteActiveState, QuickNoteSummaryItem,
-    QuickNotesCallbacks, open_or_focus_quick_notes_window, toggle_existing_quick_notes_window,
+    QuickNotesCallbacks, close_quick_notes_window_if_open, is_quick_notes_window_open,
+    open_or_focus_quick_notes_window, toggle_existing_quick_notes_window,
 };
 use crate::shell::{CollectivesShellView, ShellCallbacks, tab_label_for_path};
 use crate::sidebar::{collect_move_targets, ensure_picked_markdown_files_exist};
@@ -933,6 +934,7 @@ pub struct CollectivesApp {
     editor: Entity<EditorView>,
     modal_layer: Option<Entity<ModalLayerView>>,
     modal_stack: ModalStack,
+    quick_notes_open: bool,
     pending_chart_edit: Option<PendingChartEdit>,
     synced_session_key: String,
     synced_content: String,
@@ -1000,6 +1002,7 @@ impl CollectivesApp {
             editor,
             modal_layer: None,
             modal_stack: ModalStack::new(),
+            quick_notes_open: false,
             pending_chart_edit: None,
             synced_session_key: String::new(),
             synced_content: String::new(),
@@ -1109,6 +1112,12 @@ impl CollectivesApp {
                     if app.controller.borrow_mut().store.poll_file_cache(now) {
                         shell_only_changed = true;
                     }
+                    let qn_open = is_quick_notes_window_open(cx);
+                    if qn_open != app.quick_notes_open {
+                        app.quick_notes_open = qn_open;
+                        app.shell
+                            .update(cx, |s, cx| s.set_quick_notes_open(qn_open, cx));
+                    }
                     if let Some(save_res) = app.controller.borrow_mut().flush_autosave_if_due(now) {
                         if let Err(err) = save_res {
                             app.controller.borrow_mut().store.set_notice(
@@ -1198,7 +1207,9 @@ impl CollectivesApp {
                 Some(Rc::new(move |win, cx| {
                     let w = w.clone();
                     win.defer(cx, move |win, cx| {
-                        let _ = w.update(cx, |this, cx| this.open_quick_open_modal(win, cx));
+                        let _ = w.update(cx, |this, cx| {
+                            this.shell.update(cx, |s, cx| s.focus_file_search(win, cx));
+                        });
                     });
                 }))
             },
@@ -1218,7 +1229,7 @@ impl CollectivesApp {
                 Some(Rc::new(move |win, cx| {
                     let w = w.clone();
                     win.defer(cx, move |win, cx| {
-                        let _ = w.update(cx, |this, cx| this.open_settings_modal(win, cx));
+                        let _ = w.update(cx, |this, cx| this.toggle_settings_modal(win, cx));
                     });
                 }))
             },
@@ -1227,7 +1238,7 @@ impl CollectivesApp {
                 Some(Rc::new(move |win, cx| {
                     let w = w.clone();
                     win.defer(cx, move |_win, cx| {
-                        let _ = w.update(cx, |this, cx| this.open_quick_notes_companion(cx));
+                        let _ = w.update(cx, |this, cx| this.toggle_quick_notes_companion(cx));
                     });
                 }))
             },
@@ -1493,11 +1504,7 @@ impl CollectivesApp {
                 Some(Rc::new(move |win, cx| {
                     let w = w.clone();
                     win.defer(cx, move |win, cx| {
-                        let _ = w.update(cx, |this, cx| {
-                            this.editor.update(cx, |ed, cx| ed.refresh_render(cx));
-                            let _ = this.controller.borrow_mut().store.poll_backend_events();
-                            this.sync_all_views(win, cx);
-                        });
+                        let _ = w.update(cx, |this, cx| this.reload_active_document(win, cx));
                     });
                 }))
             },
@@ -1541,6 +1548,32 @@ impl CollectivesApp {
                         let _ = w.update(cx, |this, cx| {
                             this.editor.update(cx, |ed, cx| {
                                 ed.navigate_to_position(line, col_utf16, win, cx);
+                            });
+                        });
+                    });
+                }))
+            },
+            on_replace_document_content: {
+                let w = make();
+                Some(Rc::new(move |new_content, cursor_byte, win, cx| {
+                    let w = w.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            let can_edit = {
+                                let ctrl = this.controller.borrow();
+                                ctrl.store.document.open_file_path.is_some()
+                                    && !ctrl.store.document.is_read_only
+                            };
+                            if !can_edit {
+                                return;
+                            }
+                            this.editor.update(cx, |ed, cx| {
+                                ed.apply_search_replace(
+                                    new_content,
+                                    cursor_byte..cursor_byte,
+                                    win,
+                                    cx,
+                                );
                             });
                         });
                     });
@@ -1910,10 +1943,34 @@ impl CollectivesApp {
     fn sync_shell_from_store(&mut self, cx: &mut Context<Self>) {
         let ctrl = self.controller.borrow();
         let tokens = ctrl.theme_tokens.clone();
+        let qn_open = self.quick_notes_open;
         self.shell.update(cx, |shell, cx| {
-            shell.sync_from_store(&ctrl.store, tokens, cx)
+            shell.sync_from_store(&ctrl.store, tokens, cx);
+            shell.set_quick_notes_open(qn_open, cx);
         });
         cx.notify();
+    }
+
+    /// Reload active file from disk if clean, refresh rendered blocks/preview, and drain backend events (`Ctrl+R`).
+    fn reload_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let should_reload_disk = {
+            let ctrl = self.controller.borrow();
+            ctrl.store.document.open_file_path.is_some()
+                && !ctrl.store.document.is_dirty
+                && ctrl.store.document.conflict_kind.is_none()
+        };
+        if should_reload_disk
+            && let Err(err) = self.controller.borrow_mut().reload_external_conflict()
+        {
+            self.controller.borrow_mut().store.set_notice(
+                "Reload failed",
+                err,
+                NoticeSeverity::Warning,
+            );
+        }
+        let _ = self.controller.borrow_mut().store.poll_backend_events();
+        self.sync_all_views(window, cx);
+        self.editor.update(cx, |ed, cx| ed.refresh_render(cx));
     }
 
     fn sync_all_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2133,9 +2190,13 @@ impl CollectivesApp {
         content_builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) {
+        let is_settings = kind == ModalKind::Settings;
         self.controller.borrow_mut().store.set_modal(kind);
         self.modal_stack.acquire(Some(self.focus_handle.clone()));
-        self.shell.update(cx, |s, _| s.set_modal_open(true));
+        self.shell.update(cx, |s, cx| {
+            s.set_modal_open(true);
+            s.set_settings_open(is_settings, cx);
+        });
         let app_weak = cx.entity().downgrade();
         let layer = cx.new(|cx| {
             ModalLayerView::with_placement(
@@ -2389,8 +2450,9 @@ impl CollectivesApp {
         self.pending_chart_edit = None;
         self.controller.borrow_mut().store.close_modal();
         let restored = self.modal_stack.release();
-        self.shell.update(cx, |s, _| {
-            s.set_modal_open(self.modal_stack.is_root_inert())
+        self.shell.update(cx, |s, cx| {
+            s.set_modal_open(self.modal_stack.is_root_inert());
+            s.set_settings_open(false, cx);
         });
         if let Some(handle) = restored {
             window.focus(&handle, cx);
@@ -2398,76 +2460,20 @@ impl CollectivesApp {
         cx.notify();
     }
 
-    // --- Specific Dialog Launchers ---
-
-    fn open_quick_open_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(col_id) = self
-            .controller
-            .borrow()
-            .store
-            .collections
-            .active_collection_id
-            .clone()
-        else {
-            self.controller.borrow_mut().store.set_notice(
-                "No active collection",
-                "Open or create a collection before using Quick Open.",
-                NoticeSeverity::Info,
-            );
-            self.sync_shell_from_store(cx);
-            return;
-        };
-        let services = self.controller.borrow().store.runtime.services.clone();
-        let app_weak_open = cx.entity().downgrade();
-        let app_weak_close = cx.entity().downgrade();
-        let ctrl_open = self.controller.clone();
-
-        let dialog = cx.new(|cx| {
-            QuickOpenDialog::new(
-                move |query| {
-                    let hits = services::search_link_index(
-                        &services,
-                        col_id.clone(),
-                        query.to_string(),
-                        Some(40),
-                    )?;
-                    Ok(hits
-                        .into_iter()
-                        .map(|c| QuickOpenCandidate {
-                            display_name: c.display_name,
-                            entry_id: c.entry_id,
-                            path: c.path,
-                            entry_type: c.entry_type,
-                        })
-                        .collect())
-                },
-                move |candidate| {
-                    let target = if candidate.entry_type == "folder-ref-file" {
-                        candidate.path
-                    } else {
-                        candidate.entry_id
-                    };
-                    ctrl_open.borrow_mut().store.select_entry(Some(target))
-                },
-                move |window, cx| {
-                    let _ = app_weak_open.update(cx, |this, cx| {
-                        this.dismiss_modal(window, cx);
-                        this.sync_all_views(window, cx);
-                    });
-                    let _ = app_weak_close;
-                },
-                window,
-                cx,
-            )
-        });
-
-        self.present_modal(
-            ModalKind::QuickOpen,
-            680.0,
-            move |_, _| dialog.clone().into_any_element(),
-            cx,
+    fn toggle_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_open = should_close_settings_on_toggle(
+            &self.controller.borrow().store.active_modal,
+            self.modal_layer.is_some(),
         );
+        if is_open {
+            self.dismiss_modal(window, cx);
+            self.sync_all_views(window, cx);
+        } else {
+            self.open_settings_modal(window, cx);
+        }
     }
+
+    // --- Specific Dialog Launchers ---
 
     fn open_content_search_modal(
         &mut self,
@@ -4296,7 +4302,25 @@ impl CollectivesApp {
     fn toggle_or_focus_quick_notes_companion(&mut self, cx: &mut Context<Self>) {
         if !toggle_existing_quick_notes_window(cx) {
             self.open_quick_notes_companion(cx);
+        } else {
+            let open = is_quick_notes_window_open(cx);
+            self.quick_notes_open = open;
+            self.shell
+                .update(cx, |s, cx| s.set_quick_notes_open(open, cx));
+            cx.notify();
         }
+    }
+
+    fn toggle_quick_notes_companion(&mut self, cx: &mut Context<Self>) {
+        if close_quick_notes_window_if_open(cx) {
+            let open = is_quick_notes_window_open(cx);
+            self.quick_notes_open = open;
+            self.shell
+                .update(cx, |s, cx| s.set_quick_notes_open(open, cx));
+            cx.notify();
+            return;
+        }
+        self.open_quick_notes_companion(cx);
     }
 
     fn open_quick_notes_companion(&mut self, cx: &mut Context<Self>) {
@@ -4315,7 +4339,7 @@ impl CollectivesApp {
             )
         };
 
-        let callbacks = self.build_quick_notes_callbacks();
+        let callbacks = self.build_quick_notes_callbacks(cx);
         if let Err(err) = open_or_focus_quick_notes_window(
             stored_pos,
             always_on_top,
@@ -4331,10 +4355,17 @@ impl CollectivesApp {
                 NoticeSeverity::Error,
             );
             self.sync_shell_from_store(cx);
+            return;
         }
+        let open = is_quick_notes_window_open(cx);
+        self.quick_notes_open = open;
+        self.shell
+            .update(cx, |s, cx| s.set_quick_notes_open(open, cx));
+        cx.notify();
     }
 
-    fn build_quick_notes_callbacks(&self) -> QuickNotesCallbacks {
+    fn build_quick_notes_callbacks(&self, cx: &Context<Self>) -> QuickNotesCallbacks {
+        let app_weak_closed = cx.entity().downgrade();
         let c_create = self.controller.clone();
         let c_select = self.controller.clone();
         let c_save = self.controller.clone();
@@ -4532,8 +4563,25 @@ impl CollectivesApp {
                     ctrl.store.quick_notes.recovery_errors.clone(),
                 ))
             })),
+            on_closed: Some(Rc::new(move |cx| {
+                let _ = app_weak_closed.update(cx, |this, cx| {
+                    let open = is_quick_notes_window_open(cx);
+                    this.quick_notes_open = open;
+                    this.shell
+                        .update(cx, |s, cx| s.set_quick_notes_open(open, cx));
+                    cx.notify();
+                });
+            })),
         }
     }
+}
+
+/// Pure toggle predicate for Settings drawer (`Ctrl+,` and topbar button).
+pub fn should_close_settings_on_toggle(
+    active_modal: &ModalKind,
+    modal_layer_present: bool,
+) -> bool {
+    *active_modal == ModalKind::Settings && modal_layer_present
 }
 
 /// Validate a user-entered rename filename and resolve the destination path in the same folder.
@@ -4580,8 +4628,17 @@ pub fn resolve_renamed_file_path(
 }
 
 impl Render for CollectivesApp {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div().relative().size_full().child(self.shell.clone());
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .relative()
+            .size_full()
+            .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
+                this.toggle_settings_modal(win, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickNotes, _win, cx| {
+                this.toggle_quick_notes_companion(cx);
+            }))
+            .child(self.shell.clone());
 
         if let Some(modal) = &self.modal_layer {
             root = root.child(modal.clone());
@@ -4594,6 +4651,17 @@ impl Render for CollectivesApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_toggle_predicate_closes_only_when_settings_drawer_is_open() {
+        assert!(!should_close_settings_on_toggle(&ModalKind::None, false));
+        assert!(!should_close_settings_on_toggle(
+            &ModalKind::Settings,
+            false
+        ));
+        assert!(!should_close_settings_on_toggle(&ModalKind::Confirm, true));
+        assert!(should_close_settings_on_toggle(&ModalKind::Settings, true));
+    }
 
     #[test]
     fn resolve_renamed_file_path_validates_preserves_ext_and_detects_collisions() {

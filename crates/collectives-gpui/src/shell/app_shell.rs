@@ -3,10 +3,10 @@
 
 use crate::actions::{
     CloseActiveTab, ContentSearch, FindInDocument, FormatDocument, NavigateBack, NavigateForward,
-    NewNote, OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, SaveDocument,
-    ToggleReferencePanel, ToggleSidebar,
+    NewNote, OpenQuickNotes, OpenSettings, QuickOpen, Quit, RefreshRender, ReplaceInDocument,
+    SaveDocument, ToggleReferencePanel, ToggleSidebar,
 };
-use crate::shell::icons::{ShellPalette, UiIcon, ui_icon};
+use crate::shell::icons::{ShellPalette, UiIcon, mix_rgb, ui_icon};
 use crate::shell::window_frame::{
     TabStripState, TopbarRenderProps, can_format_document_path, clamp_tab_width, is_same_tab_path,
     render_topbar, tab_label_for_path,
@@ -30,18 +30,19 @@ use crate::sidebar::sidebar_view::{
 };
 use crate::state::{AppStore, BackendRuntime};
 use crate::types::{
-    BacklinkItem, CollectionPreloadStatus, DocumentFileKind, EditorMode, NoticeBanner,
+    BacklinkItem, CollectionPreloadStatus, DocumentFileKind, EditorMode, ModalKind, NoticeBanner,
     NoticeSeverity, OutlineHeading, SaveStatusKind, StartupProgress, StartupStage, TabItem,
     ThemeTokens, is_html_preview_mode,
 };
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, Decorations, Div, Entity, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
+    AnyElement, AppContext as _, BoxShadow, ClickEvent, Context, Decorations, Div, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, rgb, transparent_black,
+    UniformListScrollHandle, Window, div, point, prelude::FluentBuilder as _, px, rgb,
+    transparent_black,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -66,18 +67,24 @@ pub const MAX_OUTLINE_HEADINGS: usize = 500;
 pub const MAX_BACKLINKS: usize = 100;
 /// Maximum in-document `Ctrl+F` matches rendered in the Outline panel.
 pub const MAX_DOCUMENT_SEARCH_MATCHES: usize = 500;
+/// Visual attention pulse duration (`850ms`) when `Ctrl+P`, `Ctrl+F`, or `Ctrl+Shift+F` focuses a sidebar search bar.
+pub const SEARCH_ATTENTION_DURATION: Duration = Duration::from_millis(850);
 
-/// Single in-document match produced by the right sidebar `Ctrl+F` search bar.
+/// Single in-document match produced by the right sidebar `Ctrl+F` / `Ctrl+Shift+F` search bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentSearchMatch {
     pub line: usize,
     pub column_utf16: usize,
+    pub byte_range: std::ops::Range<usize>,
     pub snippet: String,
     pub match_range: std::ops::Range<usize>,
 }
 
-/// Case-insensitive Unicode-safe in-document search (`Ctrl+F`) returning up to 500 matches.
-pub fn search_in_document(content: &str, query: &str) -> Vec<DocumentSearchMatch> {
+fn collect_document_matches(
+    content: &str,
+    query: &str,
+    limit: Option<usize>,
+) -> Vec<DocumentSearchMatch> {
     let needle = query.trim();
     if needle.is_empty() {
         return Vec::new();
@@ -87,10 +94,12 @@ pub fn search_in_document(content: &str, query: &str) -> Vec<DocumentSearchMatch
         return Vec::new();
     }
     let mut matches = Vec::new();
-    for (line_idx, raw_line) in content.lines().enumerate() {
-        if matches.len() >= MAX_DOCUMENT_SEARCH_MATCHES {
+    let mut line_start_byte = 0usize;
+    for (line_idx, raw_segment) in content.split_inclusive('\n').enumerate() {
+        if limit.is_some_and(|cap| matches.len() >= cap) {
             break;
         }
+        let raw_line = raw_segment.trim_end_matches('\n').trim_end_matches('\r');
         let mut lower_chars: Vec<(usize, usize, char)> = Vec::new();
         for (b_idx, ch) in raw_line.char_indices() {
             let b_end = b_idx + ch.len_utf8();
@@ -98,39 +107,180 @@ pub fn search_in_document(content: &str, query: &str) -> Vec<DocumentSearchMatch
                 lower_chars.push((b_idx, b_end, lc));
             }
         }
-        if lower_chars.len() < needle_chars.len() {
-            continue;
-        }
-        let mut pos = 0usize;
-        while pos + needle_chars.len() <= lower_chars.len() {
-            if matches.len() >= MAX_DOCUMENT_SEARCH_MATCHES {
-                break;
+        if lower_chars.len() >= needle_chars.len() {
+            let mut pos = 0usize;
+            while pos + needle_chars.len() <= lower_chars.len() {
+                if limit.is_some_and(|cap| matches.len() >= cap) {
+                    break;
+                }
+                let matched = needle_chars
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &nc)| lower_chars[pos + k].2 == nc);
+                if matched {
+                    let start_byte = lower_chars[pos].0;
+                    let end_byte = lower_chars[pos + needle_chars.len() - 1].1;
+                    let column_utf16 = raw_line[..start_byte].encode_utf16().count();
+                    let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+                    let snippet = raw_line.trim().to_string();
+                    let m_start = start_byte.saturating_sub(trimmed_start).min(snippet.len());
+                    let m_end = end_byte.saturating_sub(trimmed_start).min(snippet.len());
+                    matches.push(DocumentSearchMatch {
+                        line: line_idx + 1,
+                        column_utf16,
+                        byte_range: (line_start_byte + start_byte)..(line_start_byte + end_byte),
+                        snippet,
+                        match_range: m_start..m_end,
+                    });
+                    pos += needle_chars.len();
+                } else {
+                    pos += 1;
+                }
             }
-            let matched = needle_chars
-                .iter()
-                .enumerate()
-                .all(|(k, &nc)| lower_chars[pos + k].2 == nc);
-            if matched {
-                let start_byte = lower_chars[pos].0;
-                let end_byte = lower_chars[pos + needle_chars.len() - 1].1;
-                let column_utf16 = raw_line[..start_byte].encode_utf16().count();
-                let trimmed_start = raw_line.len() - raw_line.trim_start().len();
-                let snippet = raw_line.trim().to_string();
-                let m_start = start_byte.saturating_sub(trimmed_start).min(snippet.len());
-                let m_end = end_byte.saturating_sub(trimmed_start).min(snippet.len());
-                matches.push(DocumentSearchMatch {
-                    line: line_idx + 1,
-                    column_utf16,
-                    snippet,
-                    match_range: m_start..m_end,
-                });
-                pos += needle_chars.len();
-            } else {
-                pos += 1;
-            }
         }
+        line_start_byte += raw_segment.len();
     }
     matches
+}
+
+/// Case-insensitive Unicode-safe in-document search (`Ctrl+F`) returning up to 500 matches.
+pub fn search_in_document(content: &str, query: &str) -> Vec<DocumentSearchMatch> {
+    collect_document_matches(content, query, Some(MAX_DOCUMENT_SEARCH_MATCHES))
+}
+
+/// Replace the single match at `match_index` (clamped to valid matches) in `content`.
+/// Returns `Some((updated_content, cursor_byte_after_replacement))` or `None` when `query` is empty
+/// or has no matches.
+pub fn replace_document_match(
+    content: &str,
+    query: &str,
+    replacement: &str,
+    match_index: usize,
+) -> Option<(String, usize)> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let matches = search_in_document(content, query);
+    if matches.is_empty() {
+        return None;
+    }
+    let idx = match_index.min(matches.len() - 1);
+    let range = matches[idx].byte_range.clone();
+    if range.start > range.end
+        || range.end > content.len()
+        || !content.is_char_boundary(range.start)
+        || !content.is_char_boundary(range.end)
+    {
+        return None;
+    }
+    let mut updated =
+        String::with_capacity(content.len() + replacement.len().saturating_sub(range.len()));
+    updated.push_str(&content[..range.start]);
+    updated.push_str(replacement);
+    updated.push_str(&content[range.end..]);
+    let cursor = range.start + replacement.len();
+    Some((updated, cursor))
+}
+
+/// Replace all case-insensitive Unicode-safe occurrences of `query` in `content`.
+/// Returns `Some((updated_content, replaced_count))` or `None` when `query` is empty or matches nothing.
+pub fn replace_all_document_matches(
+    content: &str,
+    query: &str,
+    replacement: &str,
+) -> Option<(String, usize)> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let matches = collect_document_matches(content, query, None);
+    if matches.is_empty() {
+        return None;
+    }
+    let mut updated = String::with_capacity(content.len());
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+    for m in &matches {
+        let range = &m.byte_range;
+        if range.start < last_end
+            || range.end > content.len()
+            || !content.is_char_boundary(range.start)
+            || !content.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        updated.push_str(&content[last_end..range.start]);
+        updated.push_str(replacement);
+        last_end = range.end;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    updated.push_str(&content[last_end..]);
+    Some((updated, count))
+}
+
+/// Smooth two-beat visual attention pulse curve in `[0.0, 1.0]` over normalized time `t`.
+pub fn attention_pulse_intensity(t: f32) -> f32 {
+    if !(0.0..1.0).contains(&t) {
+        return 0.0;
+    }
+    if t < 0.35 {
+        let p = t / 0.35;
+        1.0 - 0.5 * ease_out_cubic(p)
+    } else if t < 0.60 {
+        let p = (t - 0.35) / 0.25;
+        0.5 + 0.4 * ease_out_cubic(p)
+    } else {
+        let p = (t - 0.60) / 0.40;
+        0.9 * (1.0 - ease_out_cubic(p))
+    }
+}
+
+/// Lightweight 60fps attention-highlight pulse state with zero work once settled.
+#[derive(Debug, Clone)]
+pub struct SearchAttentionPulse {
+    started_at: Option<Instant>,
+    pub intensity: f32,
+    pub duration: Duration,
+}
+
+impl Default for SearchAttentionPulse {
+    fn default() -> Self {
+        Self {
+            started_at: None,
+            intensity: 0.0,
+            duration: SEARCH_ATTENTION_DURATION,
+        }
+    }
+}
+
+impl SearchAttentionPulse {
+    pub fn trigger(&mut self, now: Instant) {
+        self.started_at = Some(now);
+        self.intensity = 1.0;
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let Some(started_at) = self.started_at else {
+            self.intensity = 0.0;
+            return false;
+        };
+        let dur_secs = self.duration.as_secs_f32().max(0.001);
+        let raw_t = now.saturating_duration_since(started_at).as_secs_f32() / dur_secs;
+        if raw_t >= 1.0 {
+            self.started_at = None;
+            self.intensity = 0.0;
+            false
+        } else {
+            self.intensity = attention_pulse_intensity(raw_t);
+            true
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.started_at.is_some()
+    }
 }
 
 /// Cubic ease-out interpolation curve `1 - (1 - t)^3`, clamped to `[0.0, 1.0]`.
@@ -465,7 +615,31 @@ pub fn filter_backlinks(items: Vec<BacklinkItem>, current_path: Option<&str>) ->
         .collect()
 }
 
-/// Render the collapsible & dynamic hover-reveal right-hand `Outline` / `Backlinks` + `Ctrl+F` search panel island.
+/// Search & Replace controls state and callbacks for the right-hand reference panel.
+pub struct ReferencePanelSearchProps<'a> {
+    pub doc_search_input: Option<&'a Entity<InputState>>,
+    pub doc_search_query: &'a str,
+    pub doc_search_matches: &'a [DocumentSearchMatch],
+    pub doc_search_active_index: usize,
+    pub doc_search_attention: f32,
+    pub doc_replace_open: bool,
+    pub doc_replace_input: Option<&'a Entity<InputState>>,
+    pub doc_replace_query: &'a str,
+    pub doc_replace_status: Option<&'a str>,
+    pub can_replace: bool,
+    pub is_read_only: bool,
+    pub on_toggle_replace: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_clear_doc_search: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_clear_doc_replace: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_prev_search_match: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_next_search_match: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_replace_current: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_replace_all: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
+    pub on_jump_search_match:
+        Rc<dyn Fn(usize, DocumentSearchMatch, &mut Window, &mut gpui_kit::App)>,
+}
+
+/// Render the collapsible & dynamic hover-reveal right-hand `Outline` / `Backlinks` + `Ctrl+F` / `Ctrl+Shift+F` panel island.
 #[allow(clippy::too_many_arguments)]
 pub fn render_reference_panel(
     active_tab: ReferencePanelTab,
@@ -473,16 +647,11 @@ pub fn render_reference_panel(
     backlinks: &[BacklinkItem],
     backlinks_loading: bool,
     backlinks_error: Option<&str>,
-    doc_search_input: Option<&Entity<InputState>>,
-    doc_search_query: &str,
-    doc_search_matches: &[DocumentSearchMatch],
-    doc_search_active_index: usize,
+    search: ReferencePanelSearchProps<'_>,
     overlay: bool,
     palette: ShellPalette,
     on_select_tab: Rc<dyn Fn(ReferencePanelTab, &mut Window, &mut gpui_kit::App)>,
     on_jump_heading: Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>,
-    on_clear_doc_search: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
-    on_jump_search_match: Rc<dyn Fn(usize, DocumentSearchMatch, &mut Window, &mut gpui_kit::App)>,
     on_refresh_backlinks: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>,
     on_open_backlink: Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>,
 ) -> AnyElement {
@@ -492,9 +661,29 @@ pub fn render_reference_panel(
         REFERENCE_PANEL_WIDTH
     };
 
+    let doc_search_query = search.doc_search_query;
+    let doc_search_matches = search.doc_search_matches;
+    let doc_search_active_index = search.doc_search_active_index;
     let search_has_text = !doc_search_query.is_empty();
     let search_active = !doc_search_query.trim().is_empty();
-    let search_input_el: AnyElement = if let Some(input_entity) = doc_search_input {
+    let attention = search.doc_search_attention.clamp(0.0, 1.0);
+    let search_border = if attention > 0.01 {
+        mix_rgb(palette.accent, palette.border, attention)
+    } else {
+        palette.border
+    };
+    let search_bg = if attention > 0.01 {
+        mix_rgb(palette.accent, palette.bg_primary, 0.16 * attention)
+    } else {
+        palette.bg_primary
+    };
+    let search_icon_color = if attention > 0.01 {
+        mix_rgb(palette.accent, palette.text_muted, attention)
+    } else {
+        palette.text_muted
+    };
+
+    let search_input_el: AnyElement = if let Some(input_entity) = search.doc_search_input {
         Input::new(input_entity)
             .xsmall()
             .appearance(false)
@@ -521,13 +710,23 @@ pub fn render_reference_panel(
         .px(px(8.0))
         .rounded(px(7.0))
         .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.bg_primary))
+        .border_color(rgb(search_border))
+        .bg(rgb(search_bg))
+        .when(attention > 0.01, |el| {
+            let glow: Hsla = rgb(palette.accent).into();
+            el.shadow(vec![BoxShadow {
+                color: glow.opacity(0.55 * attention),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(10.0 * attention),
+                spread_radius: px(2.5 * attention),
+                inset: false,
+            }])
+        })
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(4.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(ui_icon(UiIcon::Search, 13.0, palette.text_muted))
+        .child(ui_icon(UiIcon::Search, 13.0, search_icon_color))
         .child(div().flex_1().min_w_0().child(search_input_el));
 
     if search_active {
@@ -547,7 +746,7 @@ pub fn render_reference_panel(
     }
 
     if search_has_text {
-        let on_clear = on_clear_doc_search.clone();
+        let on_clear = search.on_clear_doc_search.clone();
         search_box = search_box.child(
             div()
                 .id("reference-doc-search-clear")
@@ -568,17 +767,327 @@ pub fn render_reference_panel(
         );
     }
 
-    let header = div()
+    let on_toggle_replace = search.on_toggle_replace.clone();
+    let toggle_replace_btn = div()
+        .id("reference-toggle-replace-btn")
+        .w(px(22.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(search.doc_replace_open, |el| {
+            el.bg(rgb(palette.accent_subtle_bg))
+        })
+        .hover(move |s| s.bg(rgb(palette.bg_hover)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev, win, cx| {
+            cx.stop_propagation();
+            on_toggle_replace(ev, win, cx);
+        })
+        .child(ui_icon(
+            if search.doc_replace_open {
+                UiIcon::ChevronDown
+            } else {
+                UiIcon::ChevronRight
+            },
+            12.0,
+            if search.doc_replace_open {
+                palette.accent
+            } else {
+                palette.text_muted
+            },
+        ));
+
+    let mut header = div()
         .id("reference-panel-top-bar")
         .w_full()
-        .h(px(40.0))
         .flex_shrink_0()
         .px(px(8.0))
+        .py(px(6.0))
         .border_b_1()
         .border_color(rgb(palette.border))
         .flex()
-        .items_center()
-        .child(search_box);
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(toggle_replace_btn)
+                .child(search_box),
+        );
+
+    let has_matches = !doc_search_matches.is_empty();
+
+    if search.doc_replace_open {
+        let replace_has_text = !search.doc_replace_query.is_empty();
+        let replace_input_el: AnyElement = if let Some(input_entity) = search.doc_replace_input {
+            Input::new(input_entity)
+                .xsmall()
+                .appearance(false)
+                .bordered(false)
+                .w_full()
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(px(12.0))
+                .text_color(rgb(palette.text_muted))
+                .child("Replace with…")
+                .into_any_element()
+        };
+
+        let mut replace_box = div()
+            .id("reference-doc-replace-box")
+            .w_full()
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.bg_primary))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(ui_icon(UiIcon::Edit, 12.0, palette.text_muted))
+            .child(div().flex_1().min_w_0().child(replace_input_el));
+
+        if replace_has_text {
+            let on_clear_rep = search.on_clear_doc_replace.clone();
+            replace_box = replace_box.child(
+                div()
+                    .id("reference-doc-replace-clear")
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                    .on_click(move |ev, win, cx| {
+                        cx.stop_propagation();
+                        on_clear_rep(ev, win, cx);
+                    })
+                    .child(ui_icon(UiIcon::Close, 11.0, palette.text_muted)),
+            );
+        }
+
+        let can_step = has_matches;
+        let can_apply_replace = search.can_replace && has_matches && !search.is_read_only;
+        let on_prev = search.on_prev_search_match.clone();
+        let on_next = search.on_next_search_match.clone();
+        let on_rep_cur = search.on_replace_current.clone();
+        let on_rep_all = search.on_replace_all.clone();
+
+        let nav_btn =
+            |id: &'static str,
+             icon: UiIcon,
+             enabled: bool,
+             cb: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>| {
+                let fg = if enabled {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                };
+                div()
+                    .id(id)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .bg(rgb(palette.bg_primary))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!enabled, |el| el.opacity(0.45))
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                            .on_click(move |ev, win, cx| {
+                                cx.stop_propagation();
+                                cb(ev, win, cx);
+                            })
+                    })
+                    .child(ui_icon(icon, 12.0, fg))
+            };
+
+        let action_btn =
+            |id: &'static str,
+             label: &'static str,
+             primary: bool,
+             enabled: bool,
+             cb: Rc<dyn Fn(&ClickEvent, &mut Window, &mut gpui_kit::App)>| {
+                let mut el = div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(24.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap();
+                if primary {
+                    el = el
+                        .bg(rgb(palette.accent))
+                        .text_color(rgb(palette.on_accent));
+                } else {
+                    el = el
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(rgb(palette.bg_primary))
+                        .text_color(rgb(palette.text_primary));
+                }
+                if enabled {
+                    el = el
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if primary {
+                                s.bg(rgb(palette.accent_hover))
+                            } else {
+                                s.bg(rgb(palette.bg_hover))
+                            }
+                        })
+                        .on_click(move |ev, win, cx| {
+                            cx.stop_propagation();
+                            cb(ev, win, cx);
+                        });
+                } else {
+                    el = el.opacity(0.45);
+                }
+                el.child(label)
+            };
+
+        header = header.child(replace_box).child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(nav_btn(
+                    "reference-search-prev",
+                    UiIcon::ChevronLeft,
+                    can_step,
+                    on_prev,
+                ))
+                .child(nav_btn(
+                    "reference-search-next",
+                    UiIcon::ChevronRight,
+                    can_step,
+                    on_next,
+                ))
+                .child(action_btn(
+                    "reference-replace-one",
+                    "Replace",
+                    true,
+                    can_apply_replace,
+                    on_rep_cur,
+                ))
+                .child(action_btn(
+                    "reference-replace-all",
+                    "Replace All",
+                    false,
+                    can_apply_replace,
+                    on_rep_all,
+                )),
+        );
+
+        if search.is_read_only {
+            header = header.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.warning))
+                    .child("Read-only file: replace is disabled."),
+            );
+        } else if let Some(status) = search.doc_replace_status {
+            header = header.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.text_muted))
+                    .child(SharedString::from(status.to_string())),
+            );
+        }
+    } else if search_active && has_matches {
+        let on_prev = search.on_prev_search_match.clone();
+        let on_next = search.on_next_search_match.clone();
+        header = header.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("reference-find-prev")
+                        .px(px(6.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(rgb(palette.bg_primary))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.text_secondary))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(rgb(palette.bg_hover))
+                                .text_color(rgb(palette.text_primary))
+                        })
+                        .on_click(move |ev, win, cx| {
+                            cx.stop_propagation();
+                            on_prev(ev, win, cx);
+                        })
+                        .child(ui_icon(UiIcon::ChevronLeft, 11.0, palette.text_secondary))
+                        .child("Prev"),
+                )
+                .child(
+                    div()
+                        .id("reference-find-next")
+                        .px(px(6.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(rgb(palette.bg_primary))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.text_secondary))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(rgb(palette.bg_hover))
+                                .text_color(rgb(palette.text_primary))
+                        })
+                        .on_click(move |ev, win, cx| {
+                            cx.stop_propagation();
+                            on_next(ev, win, cx);
+                        })
+                        .child("Next")
+                        .child(ui_icon(UiIcon::ChevronRight, 11.0, palette.text_secondary)),
+                ),
+        );
+    }
+
+    let on_jump_search_match = search.on_jump_search_match;
 
     let tab_btn = |id: &'static str, tab: ReferencePanelTab, label: &'static str| {
         let is_active = active_tab == tab;
@@ -908,6 +1417,7 @@ pub fn render_reference_panel(
         .overflow_hidden()
         .flex()
         .flex_col()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(header)
         .child(tabs)
         .child(body)
@@ -942,6 +1452,8 @@ pub struct ShellCallbacks {
     pub on_format_document: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_jump_heading: Option<Rc<dyn Fn(OutlineHeading, &mut Window, &mut gpui_kit::App)>>,
     pub on_jump_search_match: Option<Rc<dyn Fn(usize, usize, &mut Window, &mut gpui_kit::App)>>,
+    pub on_replace_document_content:
+        Option<Rc<dyn Fn(String, usize, &mut Window, &mut gpui_kit::App)>>,
     pub on_open_backlink: Option<Rc<dyn Fn(BacklinkItem, &mut Window, &mut gpui_kit::App)>>,
     pub on_review_recovery: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_review_move_prompt: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
@@ -1002,8 +1514,12 @@ pub struct CollectivesShellView {
     peek_sidebar_anim: PanelTransition,
     reference_panel_anim: PanelTransition,
     peek_reference_anim: PanelTransition,
+    left_search_attention: SearchAttentionPulse,
+    right_search_attention: SearchAttentionPulse,
     animation_task: Option<Task<()>>,
     collection_picker_open: bool,
+    settings_open: bool,
+    quick_notes_open: bool,
     inline_edit: Option<InlineTreeEdit>,
     inline_edit_input: Option<Entity<InputState>>,
     _inline_edit_sub: Option<Subscription>,
@@ -1014,8 +1530,13 @@ pub struct CollectivesShellView {
     doc_search_query: String,
     doc_search_matches: Vec<DocumentSearchMatch>,
     doc_search_active_index: usize,
+    doc_replace_input: Option<Entity<InputState>>,
+    doc_replace_query: String,
+    doc_replace_open: bool,
+    doc_replace_status: Option<String>,
     active_document_content: String,
     _doc_search_sub: Option<Subscription>,
+    _doc_replace_sub: Option<Subscription>,
     sidebar_error: Option<SidebarActionError>,
     recovery_draft_count: usize,
     show_move_reminder: bool,
@@ -1098,8 +1619,12 @@ impl CollectivesShellView {
             peek_sidebar_anim: PanelTransition::settled(false),
             reference_panel_anim: PanelTransition::settled(false),
             peek_reference_anim: PanelTransition::settled(false),
+            left_search_attention: SearchAttentionPulse::default(),
+            right_search_attention: SearchAttentionPulse::default(),
             animation_task: None,
             collection_picker_open: false,
+            settings_open: false,
+            quick_notes_open: false,
             inline_edit: None,
             inline_edit_input: None,
             _inline_edit_sub: None,
@@ -1110,8 +1635,13 @@ impl CollectivesShellView {
             doc_search_query: String::new(),
             doc_search_matches: Vec::new(),
             doc_search_active_index: 0,
+            doc_replace_input: None,
+            doc_replace_query: String::new(),
+            doc_replace_open: false,
+            doc_replace_status: None,
             active_document_content: String::new(),
             _doc_search_sub: None,
+            _doc_replace_sub: None,
             sidebar_error: None,
             recovery_draft_count: 0,
             show_move_reminder: false,
@@ -1153,7 +1683,7 @@ impl CollectivesShellView {
             let sub = cx.subscribe_in(
                 &input,
                 window,
-                |this, state, event: &InputEvent, _win, cx| match event {
+                |this, state, event: &InputEvent, win, cx| match event {
                     InputEvent::Change => {
                         let val = state.read(cx).value().to_string();
                         if this.file_search_query != val {
@@ -1167,7 +1697,55 @@ impl CollectivesShellView {
                     InputEvent::Blur => {
                         this.hover_reveal.sidebar_input_focused = false;
                     }
-                    InputEvent::PressEnter { .. } => {}
+                    InputEvent::PressEnter { .. } => {
+                        if this.file_search_query.trim().is_empty() {
+                            return;
+                        }
+                        let rows = this.flatten_active_tree();
+                        if let Some(row) = rows.into_iter().find(|r| {
+                            r.is_supported
+                                && !r.is_broken
+                                && matches!(
+                                    r.kind,
+                                    TreeRowKind::File { .. }
+                                        | TreeRowKind::FolderRefChildFile { .. }
+                                )
+                        }) {
+                            match row.kind {
+                                TreeRowKind::File { entry_id, path } => {
+                                    if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                        cb(entry_id, path, win, cx);
+                                    } else {
+                                        this.set_active_document(
+                                            Some(entry_id),
+                                            Some(path),
+                                            this.editor_mode,
+                                            SaveStatusKind::Saved,
+                                            false,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                TreeRowKind::FolderRefChildFile { path, .. } => {
+                                    if let Some(cb) = this.callbacks.on_open_file_path.clone() {
+                                        cb(path.clone(), path, win, cx);
+                                    } else {
+                                        this.set_active_document(
+                                            Some(path.clone()),
+                                            Some(path),
+                                            this.editor_mode,
+                                            SaveStatusKind::Saved,
+                                            false,
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 },
             );
             self.file_search_input = Some(input);
@@ -1185,27 +1763,14 @@ impl CollectivesShellView {
                         if this.doc_search_query != val {
                             this.doc_search_query = val;
                             this.doc_search_active_index = 0;
+                            this.doc_replace_status = None;
                             this.reference_tab = ReferencePanelTab::Outline;
                             this.recompute_doc_search_matches();
                             cx.notify();
                         }
                     }
                     InputEvent::PressEnter { shift, .. } => {
-                        if !this.doc_search_matches.is_empty() {
-                            let len = this.doc_search_matches.len();
-                            this.doc_search_active_index = if *shift {
-                                this.doc_search_active_index
-                                    .checked_sub(1)
-                                    .unwrap_or(len - 1)
-                            } else {
-                                (this.doc_search_active_index + 1) % len
-                            };
-                            let m = this.doc_search_matches[this.doc_search_active_index].clone();
-                            if let Some(cb) = this.callbacks.on_jump_search_match.clone() {
-                                cb(m.line, m.column_utf16, win, cx);
-                            }
-                            cx.notify();
-                        }
+                        this.step_doc_search_match(if *shift { -1 } else { 1 }, win, cx);
                     }
                     InputEvent::Focus => {
                         this.right_hover_reveal.sidebar_input_focused = true;
@@ -1217,6 +1782,35 @@ impl CollectivesShellView {
             );
             self.doc_search_input = Some(input);
             self._doc_search_sub = Some(sub);
+        }
+
+        if self.doc_replace_input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with…"));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |this, state, event: &InputEvent, win, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if this.doc_replace_query != val {
+                            this.doc_replace_query = val;
+                            this.doc_replace_status = None;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.replace_current_doc_match(win, cx);
+                    }
+                    InputEvent::Focus => {
+                        this.right_hover_reveal.sidebar_input_focused = true;
+                    }
+                    InputEvent::Blur => {
+                        this.right_hover_reveal.sidebar_input_focused = false;
+                    }
+                },
+            );
+            self.doc_replace_input = Some(input);
+            self._doc_replace_sub = Some(sub);
         }
     }
 
@@ -1249,8 +1843,87 @@ impl CollectivesShellView {
         self.doc_search_query.clear();
         self.doc_search_matches.clear();
         self.doc_search_active_index = 0;
+        self.doc_replace_status = None;
         if let Some(input) = &self.doc_search_input {
             input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn clear_doc_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc_replace_query.clear();
+        self.doc_replace_status = None;
+        if let Some(input) = &self.doc_replace_input {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn step_doc_search_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc_search_matches.is_empty() {
+            return;
+        }
+        let len = self.doc_search_matches.len();
+        let next_idx = if delta < 0 {
+            self.doc_search_active_index
+                .checked_sub(1)
+                .unwrap_or(len - 1)
+        } else {
+            (self.doc_search_active_index + 1) % len
+        };
+        self.doc_search_active_index = next_idx;
+        let m = self.doc_search_matches[next_idx].clone();
+        if let Some(cb) = self.callbacks.on_jump_search_match.clone() {
+            cb(m.line, m.column_utf16, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_current_doc_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_read_only || self.open_file_path.is_none() {
+            return;
+        }
+        let Some((updated, cursor_byte)) = replace_document_match(
+            &self.active_document_content,
+            &self.doc_search_query,
+            &self.doc_replace_query,
+            self.doc_search_active_index,
+        ) else {
+            return;
+        };
+        self.active_document_content = updated.clone();
+        self.recompute_doc_search_matches();
+        self.doc_replace_status = Some("Replaced 1 match".to_string());
+        if let Some(cb) = self.callbacks.on_replace_document_content.clone() {
+            cb(updated, cursor_byte, window, cx);
+        }
+        if let Some(next_match) = self.doc_search_matches.get(self.doc_search_active_index)
+            && let Some(cb) = self.callbacks.on_jump_search_match.clone()
+        {
+            cb(next_match.line, next_match.column_utf16, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_all_doc_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_read_only || self.open_file_path.is_none() {
+            return;
+        }
+        let Some((updated, count)) = replace_all_document_matches(
+            &self.active_document_content,
+            &self.doc_search_query,
+            &self.doc_replace_query,
+        ) else {
+            return;
+        };
+        self.active_document_content = updated.clone();
+        self.recompute_doc_search_matches();
+        self.doc_replace_status = Some(format!(
+            "Replaced {count} {}",
+            if count == 1 { "match" } else { "matches" }
+        ));
+        if let Some(cb) = self.callbacks.on_replace_document_content.clone() {
+            cb(updated, 0, window, cx);
         }
         cx.notify();
     }
@@ -1267,14 +1940,67 @@ impl CollectivesShellView {
         }
     }
 
-    /// Redirect `Ctrl+F` to open the right sidebar and focus its in-document search input.
-    pub fn focus_document_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Update the Settings topbar toggle active visual state.
+    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.settings_open != open {
+            self.settings_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Update the Quick Notes topbar toggle active visual state.
+    pub fn set_quick_notes_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.quick_notes_open != open {
+            self.quick_notes_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Open the left sidebar (if collapsed), focus its `"Search Files…"` input, select any existing
+    /// query text, and trigger the visual attention pulse (`Ctrl+P`).
+    pub fn focus_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_search_inputs(window, cx);
+        let was_open = self.sidebar_open;
+        self.set_sidebar_open(true, cx);
+        if !was_open && let Some(cb) = self.callbacks.on_toggle_sidebar.clone() {
+            cb(true, window, cx);
+        }
+        if let Some(input) = self.file_search_input.clone() {
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                if !state.value().is_empty() {
+                    state.select_all(window, cx);
+                }
+            });
+        }
+        self.left_search_attention.trigger(Instant::now());
+        self.ensure_animation_loop(cx);
+        cx.notify();
+    }
+
+    /// Open the right sidebar, optionally expand Replace controls (`Ctrl+Shift+F`), focus the
+    /// `"Search in file…"` input, select existing query text, and trigger the visual attention pulse.
+    pub fn focus_document_search(
+        &mut self,
+        open_replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_search_inputs(window, cx);
+        self.doc_replace_open = open_replace;
+        self.doc_replace_status = None;
         self.reference_tab = ReferencePanelTab::Outline;
         self.set_reference_panel_open(true, cx);
         if let Some(input) = self.doc_search_input.clone() {
-            input.update(cx, |state, cx| state.focus(window, cx));
+            input.update(cx, |state, cx| {
+                state.focus(window, cx);
+                if !state.value().is_empty() {
+                    state.select_all(window, cx);
+                }
+            });
         }
+        self.right_search_attention.trigger(Instant::now());
+        self.ensure_animation_loop(cx);
         cx.notify();
     }
 
@@ -1459,6 +2185,7 @@ impl CollectivesShellView {
             self.sync_right_peek_animation(cx);
         }
         self.notice = store.notice.clone();
+        self.settings_open = store.active_modal == ModalKind::Settings;
 
         for (node_id, expanded) in &store.expanded_nodes {
             if *expanded {
@@ -1593,6 +2320,8 @@ impl CollectivesShellView {
             || self.peek_sidebar_anim.is_animating()
             || self.reference_panel_anim.is_animating()
             || self.peek_reference_anim.is_animating()
+            || self.left_search_attention.is_animating()
+            || self.right_search_attention.is_animating()
     }
 
     fn ensure_animation_loop(&mut self, cx: &mut Context<Self>) {
@@ -1611,7 +2340,9 @@ impl CollectivesShellView {
                         let b = this.peek_sidebar_anim.advance(now);
                         let c = this.reference_panel_anim.advance(now);
                         let d = this.peek_reference_anim.advance(now);
-                        let active = a || b || c || d;
+                        let e = this.left_search_attention.advance(now);
+                        let f = this.right_search_attention.advance(now);
+                        let active = a || b || c || d || e || f;
                         if !active {
                             this.animation_task = None;
                         }
@@ -1668,8 +2399,11 @@ impl CollectivesShellView {
         cx.notify();
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
+    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.sidebar_open == open {
+            return;
+        }
+        self.sidebar_open = open;
         self.hover_reveal
             .sync_collapsed(!self.sidebar_open, self.hover_reveal.hover_enabled);
         let now = Instant::now();
@@ -1681,6 +2415,10 @@ impl CollectivesShellView {
             self.ensure_animation_loop(cx);
         }
         cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.set_sidebar_open(!self.sidebar_open, cx);
     }
 
     pub fn toggle_reference_panel(&mut self, cx: &mut Context<Self>) {
@@ -2755,6 +3493,8 @@ impl CollectivesShellView {
             is_formatting: self.is_formatting,
             is_markdown,
             reference_panel_open: self.reference_panel_open,
+            settings_open: self.settings_open,
+            quick_notes_open: self.quick_notes_open,
             active_path: self.open_file_path.as_deref(),
             active_save_status: self.active_save_status,
             active_read_only: self.active_read_only,
@@ -3047,6 +3787,7 @@ impl CollectivesShellView {
             inline_edit_input: self.inline_edit_input.as_ref(),
             file_search_input: self.file_search_input.as_ref(),
             file_search_query: &self.file_search_query,
+            file_search_attention: self.left_search_attention.intensity,
             tree_focus_handle: self.tree_focus_handle.as_ref(),
             tree_rows,
             tree_scroll_handle: &self.tree_scroll_handle,
@@ -3292,10 +4033,83 @@ impl CollectivesShellView {
             &self.backlinks,
             self.backlinks_loading,
             self.backlinks_error.as_deref(),
-            self.doc_search_input.as_ref(),
-            &self.doc_search_query,
-            &self.doc_search_matches,
-            self.doc_search_active_index,
+            ReferencePanelSearchProps {
+                doc_search_input: self.doc_search_input.as_ref(),
+                doc_search_query: &self.doc_search_query,
+                doc_search_matches: &self.doc_search_matches,
+                doc_search_active_index: self.doc_search_active_index,
+                doc_search_attention: self.right_search_attention.intensity,
+                doc_replace_open: self.doc_replace_open,
+                doc_replace_input: self.doc_replace_input.as_ref(),
+                doc_replace_query: &self.doc_replace_query,
+                doc_replace_status: self.doc_replace_status.as_deref(),
+                can_replace: self.open_file_path.is_some(),
+                is_read_only: self.active_read_only,
+                on_toggle_replace: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.doc_replace_open = !this.doc_replace_open;
+                            this.doc_replace_status = None;
+                            if this.doc_replace_open {
+                                this.ensure_search_inputs(win, cx);
+                                if let Some(input) = this.doc_replace_input.clone() {
+                                    input.update(cx, |s, cx| s.focus(win, cx));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+                on_clear_doc_search: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.clear_doc_search(win, cx));
+                    })
+                },
+                on_clear_doc_replace: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.clear_doc_replace(win, cx));
+                    })
+                },
+                on_prev_search_match: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.step_doc_search_match(-1, win, cx));
+                    })
+                },
+                on_next_search_match: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.step_doc_search_match(1, win, cx));
+                    })
+                },
+                on_replace_current: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.replace_current_doc_match(win, cx));
+                    })
+                },
+                on_replace_all: {
+                    let v = view.clone();
+                    Rc::new(move |_ev, win, cx| {
+                        let _ = v.update(cx, |this, cx| this.replace_all_doc_matches(win, cx));
+                    })
+                },
+                on_jump_search_match: {
+                    let v = view.clone();
+                    Rc::new(move |idx, item: DocumentSearchMatch, win, cx| {
+                        let _ = v.update(cx, |this, cx| {
+                            this.doc_search_active_index = idx;
+                            if let Some(cb) = this.callbacks.on_jump_search_match.clone() {
+                                cb(item.line, item.column_utf16, win, cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                },
+            },
             overlay,
             palette,
             {
@@ -3316,24 +4130,6 @@ impl CollectivesShellView {
                     if let Some(f) = &cb {
                         f(heading, win, cx);
                     }
-                })
-            },
-            {
-                let v = view.clone();
-                Rc::new(move |_ev, win, cx| {
-                    let _ = v.update(cx, |this, cx| this.clear_doc_search(win, cx));
-                })
-            },
-            {
-                let v = view.clone();
-                Rc::new(move |idx, item: DocumentSearchMatch, win, cx| {
-                    let _ = v.update(cx, |this, cx| {
-                        this.doc_search_active_index = idx;
-                        if let Some(cb) = this.callbacks.on_jump_search_match.clone() {
-                            cb(item.line, item.column_utf16, win, cx);
-                        }
-                        cx.notify();
-                    });
                 })
             },
             {
@@ -3398,9 +4194,7 @@ impl CollectivesShellView {
             }
         }))
         .on_action(cx.listener(|this, _: &QuickOpen, win, cx| {
-            if let Some(cb) = &this.callbacks.on_quick_open {
-                cb(win, cx);
-            }
+            this.focus_file_search(win, cx);
         }))
         .on_action(cx.listener(|this, _: &ContentSearch, win, cx| {
             if let Some(cb) = &this.callbacks.on_content_search {
@@ -3408,7 +4202,10 @@ impl CollectivesShellView {
             }
         }))
         .on_action(cx.listener(|this, _: &FindInDocument, win, cx| {
-            this.focus_document_search(win, cx);
+            this.focus_document_search(false, win, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ReplaceInDocument, win, cx| {
+            this.focus_document_search(true, win, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenSettings, win, cx| {
             if let Some(cb) = &this.callbacks.on_open_settings {
@@ -3675,7 +4472,8 @@ impl Render for CollectivesShellView {
             .bg(rgb(palette.bg_primary))
             .overflow_hidden()
             .flex()
-            .flex_col();
+            .flex_col()
+            .on_scroll(|_, _, cx| cx.stop_propagation());
 
         if let Some(banner) = &self.active_folder_ref_banner {
             let v = view.clone();
@@ -3737,6 +4535,7 @@ impl Render for CollectivesShellView {
                         .flex_shrink_0()
                         .overflow_hidden()
                         .opacity(p)
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(sb),
                 );
             }
@@ -3758,12 +4557,14 @@ impl Render for CollectivesShellView {
                 workspace_row = workspace_row.child(
                     div()
                         .id("reference-panel-overlay-animated")
+                        .occlude()
                         .absolute()
                         .top(px(gap))
                         .right(px(slide_right))
                         .bottom(px(gap))
                         .opacity(p)
                         .shadow_lg()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(ref_panel),
                 );
             } else {
@@ -3776,6 +4577,7 @@ impl Render for CollectivesShellView {
                         .flex_shrink_0()
                         .overflow_hidden()
                         .opacity(p)
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(ref_panel),
                 );
             }
@@ -3823,12 +4625,20 @@ impl Render for CollectivesShellView {
                 workspace_row = workspace_row.child(
                     div()
                         .id("reference-hover-overlay")
+                        .occlude()
                         .absolute()
                         .right(px(slide_right))
                         .top(px(gap))
                         .bottom(px(gap))
                         .opacity(p)
                         .shadow_lg()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, ev, _win, cx| {
+                                this.handle_pointer_up(ev, cx);
+                            }),
+                        )
                         .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                             if this.reference_panel_open {
                                 return;
@@ -3916,12 +4726,20 @@ impl Render for CollectivesShellView {
                 workspace_row = workspace_row.child(
                     div()
                         .id("sidebar-hover-overlay")
+                        .occlude()
                         .absolute()
                         .left(px(slide_left))
                         .top(px(gap))
                         .bottom(px(gap))
                         .opacity(p)
                         .shadow_lg()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, ev, _win, cx| {
+                                this.handle_pointer_up(ev, cx);
+                            }),
+                        )
                         .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                             if this.sidebar_open {
                                 return;
@@ -4238,5 +5056,75 @@ Subtitle
         hr.last_pointer_y = 320.0;
         assert!(!hr.complete_hide(hide_gen, vh, 292.0, 52.0, 788.0));
         assert!(hr.peeking);
+    }
+
+    #[test]
+    fn replace_document_match_handles_single_case_insensitive_unicode_and_crlf() {
+        let doc = "Kiểm tra Alpha\r\nSecond ALPHA line\r\nThird alpha";
+        // Replace second match (index 1)
+        let (updated, cursor) = replace_document_match(doc, "alpha", "Beta", 1).unwrap();
+        assert_eq!(updated, "Kiểm tra Alpha\r\nSecond Beta line\r\nThird alpha");
+        assert_eq!(&updated[cursor - 4..cursor], "Beta");
+
+        // Unicode case-insensitive match
+        let (vn_updated, _) = replace_document_match(doc, "kiểm", "Duyệt", 0).unwrap();
+        assert!(vn_updated.starts_with("Duyệt tra Alpha"));
+
+        // Clamps out-of-range match_index to last match
+        let (last_updated, _) = replace_document_match(doc, "alpha", "Omega", 99).unwrap();
+        assert!(last_updated.ends_with("Third Omega"));
+
+        // Empty or whitespace-only query guard
+        assert!(replace_document_match(doc, "", "X", 0).is_none());
+        assert!(replace_document_match(doc, "   ", "X", 0).is_none());
+        // Missing match guard
+        assert!(replace_document_match(doc, "nonexistent", "X", 0).is_none());
+    }
+
+    #[test]
+    fn replace_all_document_matches_replaces_every_occurrence_safely() {
+        let doc = "Foo foo FOO\nKiểm tra kiểm\nfoo";
+        // Replacement contains the search term — must not loop infinitely
+        let (updated, count) = replace_all_document_matches(doc, "foo", "foobar").unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(updated, "foobar foobar foobar\nKiểm tra kiểm\nfoobar");
+
+        // Unicode case-insensitive replace all
+        let (vn, vn_count) = replace_all_document_matches(doc, "kiểm", "xem").unwrap();
+        assert_eq!(vn_count, 2);
+        assert!(vn.contains("xem tra xem"));
+
+        // Delete matches with empty replacement
+        let (stripped, strip_count) = replace_all_document_matches(doc, "foo", "").unwrap();
+        assert_eq!(strip_count, 4);
+        assert_eq!(stripped, "  \nKiểm tra kiểm\n");
+
+        // Empty query & no-match guards
+        assert!(replace_all_document_matches(doc, "", "X").is_none());
+        assert!(replace_all_document_matches(doc, "   ", "X").is_none());
+        assert!(replace_all_document_matches(doc, "missing", "X").is_none());
+    }
+
+    #[test]
+    fn search_attention_pulse_transitions_smoothly_and_settles_at_zero() {
+        let mut pulse = SearchAttentionPulse::default();
+        assert!(!pulse.is_animating());
+        assert_eq!(pulse.intensity, 0.0);
+
+        let start = Instant::now();
+        pulse.trigger(start);
+        assert!(pulse.is_animating());
+        assert_eq!(pulse.intensity, 1.0);
+
+        // Mid-pulse remains active with positive intensity
+        assert!(pulse.advance(start + Duration::from_millis(200)));
+        assert!(pulse.intensity > 0.0 && pulse.intensity <= 1.0);
+        assert!(pulse.advance(start + Duration::from_millis(500)));
+        assert!(pulse.intensity > 0.5 && pulse.intensity <= 1.0);
+
+        // Settles cleanly after full duration
+        assert!(!pulse.advance(start + SEARCH_ATTENTION_DURATION + Duration::from_millis(10)));
+        assert!(!pulse.is_animating());
+        assert_eq!(pulse.intensity, 0.0);
     }
 }
