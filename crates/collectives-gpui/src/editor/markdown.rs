@@ -1405,4 +1405,18 @@ mod tests {
         assert_eq!(wikilinks.len(), 1);
         assert_eq!(wikilinks[0].token.note_name, "TargetNote");
     }
+
+    #[test]
+    fn separates_adjacent_media_embed_line_from_surrounding_paragraph_lines() {
+        let doc = "### Issue 3\n**Mô tả:** Khi xem chart:\n![[Pasted image 20261226003948.png]]\n**Giải quyết:** Nếu có chú thích rồi thì bỏ tên.";
+        let blocks = parse_markdown_blocks(doc);
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(
+            blocks[0].kind,
+            MarkdownBlockKind::Heading { level: 3, .. }
+        ));
+        assert_eq!(blocks[1].kind, MarkdownBlockKind::Paragraph);
+        assert!(matches!(blocks[2].kind, MarkdownBlockKind::MediaEmbed(_)));
+        assert_eq!(blocks[3].kind, MarkdownBlockKind::Paragraph);
+    }
 }

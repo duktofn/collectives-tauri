@@ -237,19 +237,38 @@ pub fn preprocess_markdown_for_text_view(
         out
     };
 
-    // Strip trailing ` ^blockId` outside code blocks so rendered view hides block IDs cleanly.
-    let mut cleaned = String::with_capacity(with_links.len());
+    // Strip trailing ` ^blockId` outside code blocks and preserve single newlines inside prose
+    // paragraphs / blockquotes as CommonMark hard line breaks (`  \n`, Obsidian-style soft breaks)
+    // so `TextView::markdown` renders distinct lines without collapsing them into spaces.
+    let raw_lines: Vec<(&str, &str)> = with_links
+        .split_inclusive('\n')
+        .map(|raw_line| {
+            if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+                (stripped, "\r\n")
+            } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+                (stripped, "\n")
+            } else {
+                (raw_line, "")
+            }
+        })
+        .collect();
+
+    let frontmatter_end_idx = if raw_lines.len() >= 2 && raw_lines[0].0.trim() == "---" {
+        (1..raw_lines.len()).find(|&idx| matches!(raw_lines[idx].0.trim(), "---" | "..."))
+    } else {
+        None
+    };
+
+    let mut cleaned = String::with_capacity(with_links.len() + raw_lines.len() * 2);
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 3usize;
-    for raw_line in with_links.split_inclusive('\n') {
-        let (line, nl) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
-            (stripped, "\r\n")
-        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
-            (stripped, "\n")
-        } else {
-            (raw_line, "")
-        };
+    for (idx, &(line, nl)) in raw_lines.iter().enumerate() {
+        if frontmatter_end_idx.is_some_and(|end| idx <= end) {
+            cleaned.push_str(line);
+            cleaned.push_str(nl);
+            continue;
+        }
         let trimmed = line.trim_start();
         if !in_fence && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
             let fc = trimmed.chars().next().unwrap_or('`');
@@ -274,15 +293,96 @@ pub fn preprocess_markdown_for_text_view(
             continue;
         }
 
-        if let Some(m) = BLOCK_ID_END_RE.find(line) {
-            cleaned.push_str(&line[..m.start()]);
+        let stripped_line = if let Some(m) = BLOCK_ID_END_RE.find(line) {
+            &line[..m.start()]
         } else {
-            cleaned.push_str(line);
+            line
+        };
+        cleaned.push_str(stripped_line);
+        if !nl.is_empty()
+            && let Some(&(next_line, _)) = raw_lines.get(idx + 1)
+            && should_preserve_single_newline_as_hard_break(stripped_line, next_line)
+        {
+            cleaned.push_str("  ");
         }
         cleaned.push_str(nl);
     }
     with_links.clear();
     cleaned
+}
+
+fn is_structural_markdown_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('<')
+    {
+        return true;
+    }
+    let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.len() >= 3 && matches!(non_ws[0], '-' | '=' | '*' | '_') {
+        let first = non_ws[0];
+        if non_ws.iter().all(|&c| c == first) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_list_marker_start(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("-\t")
+        || trimmed.starts_with("*\t")
+        || trimmed.starts_with("+\t")
+    {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ")
+            || rest.starts_with(") ")
+            || rest.starts_with(".\t")
+            || rest.starts_with(")\t")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_blockquote_markers(line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    let mut rest = line.trim_start();
+    while let Some(after) = rest.strip_prefix('>') {
+        depth += 1;
+        rest = after.trim_start();
+    }
+    (depth, rest)
+}
+
+fn should_preserve_single_newline_as_hard_break(line: &str, next_line: &str) -> bool {
+    if line.ends_with("  ") || line.ends_with('\\') {
+        return false;
+    }
+    let (cur_bq, cur_inner) = strip_blockquote_markers(line);
+    let (next_bq, next_inner) = strip_blockquote_markers(next_line);
+    if cur_bq != next_bq {
+        return false;
+    }
+    if is_structural_markdown_line(cur_inner) || is_structural_markdown_line(next_inner) {
+        return false;
+    }
+    if is_list_marker_start(next_inner) {
+        return false;
+    }
+    true
 }
 
 /// Detect an open `[[query` autocomplete trigger before `cursor`.
@@ -572,5 +672,18 @@ mod tests {
         assert!(link.starts_with("[[Notes#^"));
         assert!(link.ends_with("]]"));
         assert!(edit.new_text.starts_with("Plain line ^"));
+    }
+
+    #[test]
+    fn preserves_single_newlines_as_hard_breaks_without_breaking_code_tables_or_headings() {
+        let md = "### Issue 1\n**Mô tả:** Dòng một\n**Giải quyết:** Dòng hai\n\n> Trích dẫn 1\n> Trích dẫn 2\n\n```rs\nlet a = 1;\nlet b = 2;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nTitle\n=====\n\n- item 1\n- item 2";
+        let out = preprocess_markdown_for_text_view(md, |_| WikiLinkStatus::Resolved);
+        assert!(out.contains("**Mô tả:** Dòng một  \n**Giải quyết:** Dòng hai"));
+        assert!(out.contains("> Trích dẫn 1  \n> Trích dẫn 2"));
+        assert!(out.contains("### Issue 1\n**Mô tả:**"));
+        assert!(out.contains("```rs\nlet a = 1;\nlet b = 2;\n```"));
+        assert!(out.contains("| A | B |\n|---|---|\n| 1 | 2 |"));
+        assert!(out.contains("Title\n====="));
+        assert!(out.contains("- item 1\n- item 2"));
     }
 }
