@@ -63,6 +63,7 @@
 - Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
 
 ### Bug fixes
+- Fix PDF viewer scrolling across multi-page documents and eliminate stalled/infinite page loading by using a single-parse prioritized background worker with scroll-triggered lazy page rendering and graceful per-page error recovery.
 - Preserve single newlines (`\n`) inside rendered Markdown paragraphs and blockquotes as visible line breaks (Obsidian-style soft breaks) without affecting code blocks, tables, headings, or lists.
 - Require `Shift + Scroll` (or horizontal trackpad gestures) to scroll wide Markdown tables and charts horizontally so plain vertical wheel scrolling always scrolls the note smoothly.
 - Isolate File Tree and Outline/Backlinks scroll wheel events so scrolling either sidebar never scrolls the open note underneath.

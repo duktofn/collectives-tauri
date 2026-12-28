@@ -202,6 +202,7 @@
 | TASK-178 | [Add Obsidian-style media paste, collection registration, and in-app image/GIF/audio/video playback](tasks/archive/TASK-178.md) | Done | 2026-12-28 |
 | TASK-179 | [Add native PDF rendering and text selection/copy for PDF and HTML views](tasks/archive/TASK-179.md) | Done | 2026-12-28 |
 | TASK-180 | [Preserve single-newline line breaks in rendered Markdown paragraphs and embeds](tasks/archive/TASK-180.md) | Done | 2026-12-28 |
+| TASK-181 | [Fix PDF infinite loading and broken scrolling in PdfView](tasks/archive/TASK-181.md) | Done | 2026-12-28 |
 
 ## Active
 
@@ -401,6 +402,8 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-181: `94dde6c` (2026-12-28), fixed broken PDF scrolling (constrained viewport with `absolute().inset_0()` inside `overflow_hidden()` flex parents and moved `context_menu` to outer host), added `PdfScrollObserver` + `on_scroll` live page scheduling, replaced redundant per-page full-PDF parsing with an 8 MiB-stack single-parse background worker sharing `hayro::Pdf`, `RenderCache`, and lazily parsed `pdf_oxide::PdfDocument` with visible-bitmap priority, and wrapped parser/renderer calls in `catch_unwind` + `failed_pages` Retry UI; Windows `rustc 1.99.0` 171/171 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-181.md`.
 
 - TASK-180: `ba67448` (2026-12-28), preserved single newlines (`\n`) between consecutive prose and blockquote lines as CommonMark hard breaks (`  \n`) in `preprocess_markdown_for_text_view` while keeping frontmatter, fenced code, headings, setext underlines, tables, HTML tags, HRs, and list boundaries intact, plus verified standalone `![[...]]` embed block separation; Windows `rustc 1.99.0` 169/169 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-180.md`.
 
