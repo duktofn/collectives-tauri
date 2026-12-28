@@ -69,6 +69,8 @@ pub struct CustomFont {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
+    pub settings_auto_apply: Option<bool>,
+    #[serde(default)]
     pub sidebar_hover_reveal: Option<bool>,
     #[serde(default)]
     pub sidebar_hover_reveal_left: Option<bool>,
@@ -130,6 +132,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            settings_auto_apply: None,
             sidebar_hover_reveal: None,
             sidebar_hover_reveal_left: None,
             sidebar_hover_reveal_right: None,
@@ -168,6 +171,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Returns whether Settings changes are applied and saved immediately (`false` by default).
+    pub fn effective_settings_auto_apply(&self) -> bool {
+        self.settings_auto_apply.unwrap_or(false)
+    }
+
+    /// Sets whether Settings changes are applied and saved immediately.
+    pub fn set_settings_auto_apply(&mut self, enabled: bool) {
+        self.settings_auto_apply = Some(enabled);
+    }
+
     /// Returns `(left_enabled, right_enabled)` for dynamic hover-reveal sidebars.
     pub fn effective_sidebar_hover_reveal(&self) -> (bool, bool) {
         if !self.sidebar_hover_reveal.unwrap_or(true) {
@@ -595,5 +608,48 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(settings.effective_sidebar_hover_reveal(), (false, false));
+    }
+
+    #[test]
+    fn settings_auto_apply_defaults_false_and_round_trips_json_and_dto() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("settings.json");
+
+        // Default is Manual Apply (false).
+        let mut settings = Settings::default();
+        assert_eq!(settings.settings_auto_apply, None);
+        assert!(!settings.effective_settings_auto_apply());
+
+        // Legacy settings.json without settingsAutoApply defaults to false.
+        fs::write(&file_path, r#"{"theme":"dark","fontScale":1.0}"#).unwrap();
+        let legacy = load_settings_from_path(&file_path);
+        assert_eq!(legacy.settings_auto_apply, None);
+        assert!(!legacy.effective_settings_auto_apply());
+
+        // Enable instant save and verify DTO + JSON wire + disk round-trip.
+        settings.set_settings_auto_apply(true);
+        assert_eq!(settings.settings_auto_apply, Some(true));
+        assert!(settings.effective_settings_auto_apply());
+
+        let dto: crate::ipc::dto::SettingsDto = settings.clone().into();
+        let wire = serde_json::to_value(dto).unwrap();
+        assert_eq!(wire["settingsAutoApply"], true);
+        let restored: Settings = serde_json::from_value::<crate::ipc::dto::SettingsDto>(wire)
+            .unwrap()
+            .into();
+        assert_eq!(restored, settings);
+
+        save_settings_to_path(&file_path, &restored).unwrap();
+        let loaded = load_settings_from_path(&file_path);
+        assert_eq!(loaded, settings);
+        assert!(loaded.effective_settings_auto_apply());
+
+        // Switch back to Manual Apply and verify persistence.
+        settings.set_settings_auto_apply(false);
+        assert!(!settings.effective_settings_auto_apply());
+        save_settings_to_path(&file_path, &settings).unwrap();
+        let loaded_manual = load_settings_from_path(&file_path);
+        assert_eq!(loaded_manual.settings_auto_apply, Some(false));
+        assert!(!loaded_manual.effective_settings_auto_apply());
     }
 }

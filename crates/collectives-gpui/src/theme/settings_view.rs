@@ -1047,7 +1047,7 @@ pub struct SettingsView {
     note_width_input: Entity<InputState>,
     tab_width_slider: Entity<SliderState>,
     tab_width_input: Entity<InputState>,
-    syncing_width_controls: bool,
+    syncing_controls: bool,
     accent_input: Entity<InputState>,
     theme_name_input: Entity<InputState>,
     font_family_input: Entity<InputState>,
@@ -1214,32 +1214,47 @@ impl SettingsView {
         });
 
         let mut subs = Vec::new();
-        subs.push(
-            cx.subscribe(&theme_select, |this, _, event: &SelectEvent<_>, cx| {
+        subs.push(cx.subscribe_in(
+            &theme_select,
+            window,
+            |this, _, event: &SelectEvent<_>, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 let SelectEvent::Confirm(Some(id)) = event else {
                     return;
                 };
-                this.select_theme_id(id, cx);
-            }),
-        );
-        subs.push(
-            cx.subscribe(&body_font_select, |this, _, event: &SelectEvent<_>, cx| {
+                this.select_theme_id(id, window, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &body_font_select,
+            window,
+            |this, _, event: &SelectEvent<_>, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 let SelectEvent::Confirm(Some(val)) = event else {
                     return;
                 };
                 this.draft.font_body = (!val.is_empty()).then(|| val.clone());
-                cx.notify();
-            }),
-        );
-        subs.push(
-            cx.subscribe(&mono_font_select, |this, _, event: &SelectEvent<_>, cx| {
+                this.maybe_auto_apply(false, window, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &mono_font_select,
+            window,
+            |this, _, event: &SelectEvent<_>, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 let SelectEvent::Confirm(Some(val)) = event else {
                     return;
                 };
                 this.draft.font_mono = (!val.is_empty()).then(|| val.clone());
-                cx.notify();
-            }),
-        );
+                this.maybe_auto_apply(false, window, cx);
+            },
+        ));
         subs.push(cx.subscribe_in(
             &line_height_input,
             window,
@@ -1257,24 +1272,31 @@ impl SettingsView {
                     dir,
                 );
                 this.draft.line_height = Some(next);
-                input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
-                cx.notify();
+                this.with_syncing_controls(|_| {
+                    input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                });
+                this.maybe_auto_apply(false, window, cx);
             },
         ));
-        subs.push(
-            cx.subscribe(&line_height_input, |this, input, event: &InputEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &line_height_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
                     let raw = input.read(cx).value().to_string();
                     if raw.trim().is_empty() {
                         this.draft.line_height = None;
-                        cx.notify();
+                        this.maybe_auto_apply(false, window, cx);
                     } else if let Some(v) = parse_size_input(&raw) {
                         this.draft.line_height = Some(v);
-                        cx.notify();
+                        this.maybe_auto_apply(false, window, cx);
                     }
                 }
-            }),
-        );
+            },
+        ));
         subs.push(cx.subscribe_in(
             &font_scale_input,
             window,
@@ -1292,48 +1314,69 @@ impl SettingsView {
                     dir,
                 );
                 this.draft.font_scale = next;
-                input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
-                cx.notify();
+                this.with_syncing_controls(|_| {
+                    input.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                });
+                this.maybe_auto_apply(false, window, cx);
             },
         ));
-        subs.push(
-            cx.subscribe(&font_scale_input, |this, input, event: &InputEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &font_scale_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
                     let raw = input.read(cx).value().to_string();
                     if raw.trim().is_empty() {
                         this.draft.font_scale = DEFAULT_FONT_SCALE;
-                        cx.notify();
+                        this.maybe_auto_apply(false, window, cx);
                     } else if let Some(v) = parse_size_input(&raw) {
                         this.draft.font_scale = v;
-                        cx.notify();
+                        this.maybe_auto_apply(false, window, cx);
                     }
                 }
-            }),
-        );
+            },
+        ));
         subs.push(cx.subscribe_in(
             &note_width_slider,
             window,
             |this, _, event: &SliderEvent, window, cx| {
-                if this.syncing_width_controls {
+                if this.syncing_controls {
                     return;
                 }
-                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                let v = slider_scalar(val)
-                    .clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)
-                    .round();
-                this.draft.note_width = Some(v);
-                this.syncing_width_controls = true;
-                this.note_width_input
-                    .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
-                this.syncing_width_controls = false;
-                cx.notify();
+                match event {
+                    SliderEvent::Change(val) => {
+                        let v = slider_scalar(val)
+                            .clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)
+                            .round();
+                        this.draft.note_width = Some(v);
+                        this.with_syncing_controls(|this| {
+                            this.note_width_input
+                                .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                        });
+                        cx.notify();
+                    }
+                    SliderEvent::Release(val) => {
+                        let v = slider_scalar(val)
+                            .clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)
+                            .round();
+                        this.draft.note_width = Some(v);
+                        this.with_syncing_controls(|this| {
+                            this.note_width_input
+                                .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                        });
+                        this.maybe_auto_apply(false, window, cx);
+                    }
+                }
             },
         ));
         subs.push(cx.subscribe_in(
             &note_width_input,
             window,
             |this, input, event: &InputEvent, window, cx| {
-                if this.syncing_width_controls {
+                if this.syncing_controls {
                     return;
                 }
                 match event {
@@ -1344,11 +1387,11 @@ impl SettingsView {
                         {
                             let rounded = v.round();
                             this.draft.note_width = Some(rounded);
-                            this.syncing_width_controls = true;
-                            this.note_width_slider
-                                .update(cx, |s, cx| s.set_value(rounded, window, cx));
-                            this.syncing_width_controls = false;
-                            cx.notify();
+                            this.with_syncing_controls(|this| {
+                                this.note_width_slider
+                                    .update(cx, |s, cx| s.set_value(rounded, window, cx));
+                            });
+                            this.maybe_auto_apply(false, window, cx);
                         }
                     }
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
@@ -1357,12 +1400,12 @@ impl SettingsView {
                             .map(|v| v.clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH).round())
                             .unwrap_or_else(|| clamp_note_width(this.draft.note_width).round());
                         this.draft.note_width = Some(next);
-                        this.syncing_width_controls = true;
-                        this.note_width_slider
-                            .update(cx, |s, cx| s.set_value(next, window, cx));
-                        input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
-                        this.syncing_width_controls = false;
-                        cx.notify();
+                        this.with_syncing_controls(|this| {
+                            this.note_width_slider
+                                .update(cx, |s, cx| s.set_value(next, window, cx));
+                            input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
+                        });
+                        this.maybe_auto_apply(false, window, cx);
                     }
                     InputEvent::Focus => {}
                 }
@@ -1372,26 +1415,40 @@ impl SettingsView {
             &tab_width_slider,
             window,
             |this, _, event: &SliderEvent, window, cx| {
-                if this.syncing_width_controls {
+                if this.syncing_controls {
                     return;
                 }
-                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                let v = slider_scalar(val)
-                    .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
-                    .round();
-                this.draft.tab_width = Some(v);
-                this.syncing_width_controls = true;
-                this.tab_width_input
-                    .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
-                this.syncing_width_controls = false;
-                cx.notify();
+                match event {
+                    SliderEvent::Change(val) => {
+                        let v = slider_scalar(val)
+                            .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+                            .round();
+                        this.draft.tab_width = Some(v);
+                        this.with_syncing_controls(|this| {
+                            this.tab_width_input
+                                .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                        });
+                        cx.notify();
+                    }
+                    SliderEvent::Release(val) => {
+                        let v = slider_scalar(val)
+                            .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+                            .round();
+                        this.draft.tab_width = Some(v);
+                        this.with_syncing_controls(|this| {
+                            this.tab_width_input
+                                .update(cx, |s, cx| s.set_value(format!("{v:.0}"), window, cx));
+                        });
+                        this.maybe_auto_apply(false, window, cx);
+                    }
+                }
             },
         ));
         subs.push(cx.subscribe_in(
             &tab_width_input,
             window,
             |this, input, event: &InputEvent, window, cx| {
-                if this.syncing_width_controls {
+                if this.syncing_controls {
                     return;
                 }
                 match event {
@@ -1402,11 +1459,11 @@ impl SettingsView {
                         {
                             let rounded = v.round();
                             this.draft.tab_width = Some(rounded);
-                            this.syncing_width_controls = true;
-                            this.tab_width_slider
-                                .update(cx, |s, cx| s.set_value(rounded, window, cx));
-                            this.syncing_width_controls = false;
-                            cx.notify();
+                            this.with_syncing_controls(|this| {
+                                this.tab_width_slider
+                                    .update(cx, |s, cx| s.set_value(rounded, window, cx));
+                            });
+                            this.maybe_auto_apply(false, window, cx);
                         }
                     }
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
@@ -1415,58 +1472,107 @@ impl SettingsView {
                             .map(|v| v.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH).round())
                             .unwrap_or_else(|| clamp_tab_width(this.draft.tab_width).round());
                         this.draft.tab_width = Some(next);
-                        this.syncing_width_controls = true;
-                        this.tab_width_slider
-                            .update(cx, |s, cx| s.set_value(next, window, cx));
-                        input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
-                        this.syncing_width_controls = false;
-                        cx.notify();
+                        this.with_syncing_controls(|this| {
+                            this.tab_width_slider
+                                .update(cx, |s, cx| s.set_value(next, window, cx));
+                            input.update(cx, |s, cx| s.set_value(format!("{next:.0}"), window, cx));
+                        });
+                        this.maybe_auto_apply(false, window, cx);
                     }
                     InputEvent::Focus => {}
                 }
             },
         ));
-        subs.push(
-            cx.subscribe(&accent_input, |this, input, event: &InputEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &accent_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
                     let raw = input.read(cx).value().trim().to_string();
                     this.draft.color_accent = (!raw.is_empty()).then_some(raw);
-                    cx.notify();
+                    this.maybe_auto_apply(false, window, cx);
                 }
-            }),
-        );
-        subs.push(
-            cx.subscribe(&h1_input, |this, input, event: &InputEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &h1_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
-                    this.draft.size_h1 = parse_size_input(&input.read(cx).value());
-                    cx.notify();
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.size_h1 = None;
+                        this.maybe_auto_apply(false, window, cx);
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.size_h1 = Some(v);
+                        this.maybe_auto_apply(false, window, cx);
+                    }
                 }
-            }),
-        );
-        subs.push(
-            cx.subscribe(&h2_input, |this, input, event: &InputEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &h2_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
-                    this.draft.size_h2 = parse_size_input(&input.read(cx).value());
-                    cx.notify();
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.size_h2 = None;
+                        this.maybe_auto_apply(false, window, cx);
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.size_h2 = Some(v);
+                        this.maybe_auto_apply(false, window, cx);
+                    }
                 }
-            }),
-        );
-        subs.push(
-            cx.subscribe(&h3_input, |this, input, event: &InputEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &h3_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
-                    this.draft.size_h3 = parse_size_input(&input.read(cx).value());
-                    cx.notify();
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.size_h3 = None;
+                        this.maybe_auto_apply(false, window, cx);
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.size_h3 = Some(v);
+                        this.maybe_auto_apply(false, window, cx);
+                    }
                 }
-            }),
-        );
-        subs.push(
-            cx.subscribe(&h4_input, |this, input, event: &InputEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &h4_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_controls {
+                    return;
+                }
                 if matches!(event, InputEvent::Change) {
-                    this.draft.size_h4 = parse_size_input(&input.read(cx).value());
-                    cx.notify();
+                    let raw = input.read(cx).value().to_string();
+                    if raw.trim().is_empty() {
+                        this.draft.size_h4 = None;
+                        this.maybe_auto_apply(false, window, cx);
+                    } else if let Some(v) = parse_size_input(&raw) {
+                        this.draft.size_h4 = Some(v);
+                        this.maybe_auto_apply(false, window, cx);
+                    }
                 }
-            }),
-        );
+            },
+        ));
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -1500,7 +1606,7 @@ impl SettingsView {
             note_width_input,
             tab_width_slider,
             tab_width_input,
-            syncing_width_controls: false,
+            syncing_controls: false,
             accent_input,
             theme_name_input,
             font_family_input,
@@ -1515,7 +1621,7 @@ impl SettingsView {
     }
 
     pub fn is_dirty(&self) -> bool {
-        stable_settings_key(&self.draft) != stable_settings_key(&self.baseline)
+        is_settings_dirty(&self.baseline, &self.draft)
     }
 
     pub fn validation_error(&self) -> Option<String> {
@@ -1526,8 +1632,19 @@ impl SettingsView {
         self.is_applying || self.is_long_op_pending
     }
 
+    pub fn is_auto_apply(&self) -> bool {
+        self.draft.effective_settings_auto_apply()
+    }
+
     pub fn can_apply(&self) -> bool {
-        !self.is_locked() && self.is_dirty() && self.validation_error().is_none()
+        can_apply_settings(&self.baseline, &self.draft, self.is_locked())
+    }
+
+    fn with_syncing_controls(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = self.syncing_controls;
+        self.syncing_controls = true;
+        f(self);
+        self.syncing_controls = prev;
     }
 
     fn custom_themes(&self) -> Vec<CustomTheme> {
@@ -1540,7 +1657,7 @@ impl SettingsView {
             .collect()
     }
 
-    fn select_theme_id(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn select_theme_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mode) = id.strip_prefix("default:") {
             if matches!(mode, "dark" | "light" | "system") {
                 self.draft = use_default_theme(&self.draft, mode);
@@ -1552,8 +1669,13 @@ impl SettingsView {
         } else if let Some(custom) = self.custom_themes().into_iter().find(|t| t.id == id) {
             self.draft = apply_palette(&self.draft, &custom.palette, id);
         }
+        let accent = self.draft.color_accent.clone().unwrap_or_default();
+        self.with_syncing_controls(|this| {
+            this.accent_input
+                .update(cx, |s, cx| s.set_value(accent, window, cx));
+        });
         self.theme_message = None;
-        cx.notify();
+        self.maybe_auto_apply(false, window, cx);
     }
 
     fn active_theme_label(&self) -> String {
@@ -1576,9 +1698,11 @@ impl SettingsView {
             .as_deref()
             .and_then(|id| items.iter().position(|t| t.id == id))
             .map(|row| gpui_kit::component::IndexPath::default().row(row));
-        self.theme_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(items), window, cx);
-            s.set_selected_index(selected_ix, window, cx);
+        self.with_syncing_controls(|this| {
+            this.theme_select.update(cx, |s, cx| {
+                s.set_items(SearchableVec::new(items), window, cx);
+                s.set_selected_index(selected_ix, window, cx);
+            });
         });
     }
 
@@ -1596,14 +1720,6 @@ impl SettingsView {
             .filter(|s| !s.is_empty())
             .and_then(|cur| body_opts.iter().position(|o| o.value == cur))
             .unwrap_or(0);
-        self.body_font_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(body_opts), window, cx);
-            s.set_selected_index(
-                Some(gpui_kit::component::IndexPath::default().row(body_ix)),
-                window,
-                cx,
-            );
-        });
         let mono_opts = build_font_options(
             DEFAULT_MONO_FONTS,
             &self.draft,
@@ -1617,13 +1733,23 @@ impl SettingsView {
             .filter(|s| !s.is_empty())
             .and_then(|cur| mono_opts.iter().position(|o| o.value == cur))
             .unwrap_or(0);
-        self.mono_font_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(mono_opts), window, cx);
-            s.set_selected_index(
-                Some(gpui_kit::component::IndexPath::default().row(mono_ix)),
-                window,
-                cx,
-            );
+        self.with_syncing_controls(|this| {
+            this.body_font_select.update(cx, |s, cx| {
+                s.set_items(SearchableVec::new(body_opts), window, cx);
+                s.set_selected_index(
+                    Some(gpui_kit::component::IndexPath::default().row(body_ix)),
+                    window,
+                    cx,
+                );
+            });
+            this.mono_font_select.update(cx, |s, cx| {
+                s.set_items(SearchableVec::new(mono_opts), window, cx);
+                s.set_selected_index(
+                    Some(gpui_kit::component::IndexPath::default().row(mono_ix)),
+                    window,
+                    cx,
+                );
+            });
         });
     }
 
@@ -1659,30 +1785,30 @@ impl SettingsView {
             .size_h4
             .map(|v| format!("{v}"))
             .unwrap_or_default();
-        self.syncing_width_controls = true;
-        self.note_width_slider
-            .update(cx, |s, cx| s.set_value(nw, window, cx));
-        self.note_width_input
-            .update(cx, |s, cx| s.set_value(format!("{nw:.0}"), window, cx));
-        self.tab_width_slider
-            .update(cx, |s, cx| s.set_value(tw, window, cx));
-        self.tab_width_input
-            .update(cx, |s, cx| s.set_value(format!("{tw:.0}"), window, cx));
-        self.syncing_width_controls = false;
-        self.line_height_input
-            .update(cx, |s, cx| s.set_value(format!("{lh}"), window, cx));
-        self.font_scale_input
-            .update(cx, |s, cx| s.set_value(format!("{fs}"), window, cx));
-        self.accent_input
-            .update(cx, |s, cx| s.set_value(accent, window, cx));
-        self.h1_input
-            .update(cx, |s, cx| s.set_value(h1, window, cx));
-        self.h2_input
-            .update(cx, |s, cx| s.set_value(h2, window, cx));
-        self.h3_input
-            .update(cx, |s, cx| s.set_value(h3, window, cx));
-        self.h4_input
-            .update(cx, |s, cx| s.set_value(h4, window, cx));
+        self.with_syncing_controls(|this| {
+            this.note_width_slider
+                .update(cx, |s, cx| s.set_value(nw, window, cx));
+            this.note_width_input
+                .update(cx, |s, cx| s.set_value(format!("{nw:.0}"), window, cx));
+            this.tab_width_slider
+                .update(cx, |s, cx| s.set_value(tw, window, cx));
+            this.tab_width_input
+                .update(cx, |s, cx| s.set_value(format!("{tw:.0}"), window, cx));
+            this.line_height_input
+                .update(cx, |s, cx| s.set_value(format!("{lh}"), window, cx));
+            this.font_scale_input
+                .update(cx, |s, cx| s.set_value(format!("{fs}"), window, cx));
+            this.accent_input
+                .update(cx, |s, cx| s.set_value(accent, window, cx));
+            this.h1_input
+                .update(cx, |s, cx| s.set_value(h1, window, cx));
+            this.h2_input
+                .update(cx, |s, cx| s.set_value(h2, window, cx));
+            this.h3_input
+                .update(cx, |s, cx| s.set_value(h3, window, cx));
+            this.h4_input
+                .update(cx, |s, cx| s.set_value(h4, window, cx));
+        });
     }
 
     fn save_custom_theme(
@@ -1724,41 +1850,47 @@ impl SettingsView {
             "Theme added.".into()
         });
         self.theme_modal = None;
-        cx.notify();
+        self.maybe_auto_apply(false, window, cx);
     }
 
-    fn handle_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_draft(
+        &mut self,
+        sync_controls: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.can_apply() {
-            return;
+            return false;
         }
         self.is_applying = true;
         self.apply_error = None;
         if let Some(cb) = self.callbacks.on_pending_change.clone() {
             window.defer(cx, move |w, cx| cb(true, w, cx));
         }
-        let next = self.draft.clone();
-        let mut did_apply = false;
-        if let Some(cb) = self.callbacks.on_apply.clone() {
-            match cb(
-                next.clone(),
-                self.pending_font_sources.clone(),
-                self.pending_theme_fonts.clone(),
-            ) {
-                Ok(saved) => {
-                    self.baseline = saved.clone();
-                    self.draft = saved;
-                    self.pending_font_sources.clear();
-                    self.pending_theme_fonts.clear();
-                    self.sync_controls_from_draft(window, cx);
-                    did_apply = true;
+        let had_pending_fonts =
+            !self.pending_font_sources.is_empty() || !self.pending_theme_fonts.is_empty();
+        let pending_font_sources = self.pending_font_sources.clone();
+        let pending_theme_fonts = self.pending_theme_fonts.clone();
+        let on_apply = self.callbacks.on_apply.clone();
+        let did_apply = commit_settings_draft(
+            &mut self.baseline,
+            &mut self.draft,
+            &mut self.apply_error,
+            false,
+            move |next| {
+                if let Some(cb) = on_apply {
+                    cb(next, pending_font_sources, pending_theme_fonts)
+                } else {
+                    Ok(next)
                 }
-                Err(err) => {
-                    self.apply_error = Some(format!("Could not apply settings: {err}"));
-                }
+            },
+        );
+        if did_apply {
+            self.pending_font_sources.clear();
+            self.pending_theme_fonts.clear();
+            if sync_controls || had_pending_fonts {
+                self.sync_controls_from_draft(window, cx);
             }
-        } else {
-            self.baseline = next;
-            did_apply = true;
         }
         self.is_applying = false;
         if let Some(cb) = self.callbacks.on_pending_change.clone() {
@@ -1768,7 +1900,140 @@ impl SettingsView {
             window.defer(cx, move |w, cx| cb(w, cx));
         }
         cx.notify();
+        did_apply
     }
+
+    fn handle_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_draft(true, window, cx);
+    }
+
+    fn maybe_auto_apply(
+        &mut self,
+        sync_controls: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_auto_apply() {
+            if !self.apply_draft(sync_controls, window, cx) {
+                cx.notify();
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn set_save_mode(&mut self, auto_apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked()
+            || !should_commit_save_mode_change(&self.baseline, &self.draft, auto_apply)
+        {
+            return;
+        }
+        self.draft.set_settings_auto_apply(auto_apply);
+        if !self.apply_draft(true, window, cx) {
+            cx.notify();
+        }
+    }
+
+    fn handle_reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked() {
+            return;
+        }
+        let was_auto_apply = self.is_auto_apply();
+        self.draft = reset_settings_preserving_library(&self.draft);
+        self.sync_controls_from_draft(window, cx);
+        if was_auto_apply {
+            if !self.apply_draft(true, window, cx) {
+                cx.notify();
+            }
+        } else {
+            cx.notify();
+        }
+    }
+}
+
+pub(crate) fn apply_button_label(is_applying: bool) -> &'static str {
+    if is_applying { "Applying…" } else { "Apply" }
+}
+
+pub(crate) fn is_settings_dirty(baseline: &Settings, draft: &Settings) -> bool {
+    stable_settings_key(draft) != stable_settings_key(baseline)
+}
+
+pub(crate) fn can_apply_settings(baseline: &Settings, draft: &Settings, locked: bool) -> bool {
+    !locked && is_settings_dirty(baseline, draft) && validate_settings(draft).is_ok()
+}
+
+pub(crate) fn commit_settings_draft<F>(
+    baseline: &mut Settings,
+    draft: &mut Settings,
+    apply_error: &mut Option<String>,
+    locked: bool,
+    persist: F,
+) -> bool
+where
+    F: FnOnce(Settings) -> Result<Settings, String>,
+{
+    if !can_apply_settings(baseline, draft, locked) {
+        return false;
+    }
+    *apply_error = None;
+    match persist(draft.clone()) {
+        Ok(saved) => {
+            *baseline = saved.clone();
+            *draft = saved;
+            true
+        }
+        Err(err) => {
+            *apply_error = Some(format!("Could not apply settings: {err}"));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn maybe_auto_apply_draft<F>(
+    baseline: &mut Settings,
+    draft: &mut Settings,
+    apply_error: &mut Option<String>,
+    locked: bool,
+    persist: F,
+) -> bool
+where
+    F: FnOnce(Settings) -> Result<Settings, String>,
+{
+    if draft.effective_settings_auto_apply() {
+        commit_settings_draft(baseline, draft, apply_error, locked, persist)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn should_commit_save_mode_change(
+    baseline: &Settings,
+    draft: &Settings,
+    auto_apply: bool,
+) -> bool {
+    let was_auto_apply = draft.effective_settings_auto_apply();
+    was_auto_apply || auto_apply || baseline.effective_settings_auto_apply()
+}
+
+#[cfg(test)]
+pub(crate) fn transition_settings_save_mode<F>(
+    baseline: &mut Settings,
+    draft: &mut Settings,
+    apply_error: &mut Option<String>,
+    locked: bool,
+    auto_apply: bool,
+    persist: F,
+) -> bool
+where
+    F: FnOnce(Settings) -> Result<Settings, String>,
+{
+    if locked || !should_commit_save_mode_change(baseline, draft, auto_apply) {
+        return false;
+    }
+    draft.set_settings_auto_apply(auto_apply);
+    commit_settings_draft(baseline, draft, apply_error, locked, persist)
 }
 
 fn slider_scalar(val: &SliderValue) -> f32 {
@@ -1878,7 +2143,13 @@ fn build_font_options(
 
 impl SettingsView {
     #[inline(never)]
-    fn render_nav_rail(&self, locked: bool, is_dirty: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_nav_rail(
+        &self,
+        locked: bool,
+        is_dirty: bool,
+        auto_apply: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let active_is_theme = self.active_tab == SettingsTab::Appearance
             && self.appearance_section == AppearanceSection::Theme;
@@ -2066,6 +2337,8 @@ impl SettingsView {
                                     })
                                     .child(if is_dirty {
                                         "Unsaved changes"
+                                    } else if auto_apply {
+                                        "Auto-save on"
                                     } else {
                                         "All changes saved"
                                     }),
@@ -2384,11 +2657,11 @@ impl SettingsView {
                                                 .xsmall()
                                                 .label("Reset preset")
                                                 .disabled(locked)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     if let Some(id) =
                                                         this.draft.active_theme_id.clone()
                                                     {
-                                                        this.select_theme_id(&id, cx);
+                                                        this.select_theme_id(&id, window, cx);
                                                     }
                                                 })),
                                         )
@@ -2458,10 +2731,12 @@ impl SettingsView {
                                                 .when(!active, |b| {
                                                     b.text_color(theme.muted_foreground)
                                                 })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.draft.theme = mode.to_string();
-                                                    cx.notify();
-                                                }))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.draft.theme = mode.to_string();
+                                                        this.maybe_auto_apply(false, window, cx);
+                                                    },
+                                                ))
                                         }),
                                     ),
                             ),
@@ -2493,9 +2768,12 @@ impl SettingsView {
                                             .disabled(locked || self.draft.color_accent.is_none())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.draft.color_accent = None;
-                                                this.accent_input
-                                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                                cx.notify();
+                                                this.with_syncing_controls(|this| {
+                                                    this.accent_input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                });
+                                                this.maybe_auto_apply(false, window, cx);
                                             })),
                                     ),
                             )
@@ -2523,10 +2801,16 @@ impl SettingsView {
                                                 move |this, _, window, cx| {
                                                     this.draft.color_accent =
                                                         Some(hex_owned.clone());
-                                                    this.accent_input.update(cx, |s, cx| {
-                                                        s.set_value(hex_owned.clone(), window, cx)
+                                                    this.with_syncing_controls(|this| {
+                                                        this.accent_input.update(cx, |s, cx| {
+                                                            s.set_value(
+                                                                hex_owned.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
                                                     });
-                                                    cx.notify();
+                                                    this.maybe_auto_apply(false, window, cx);
                                                 },
                                             ));
                                         }
@@ -2966,20 +3250,43 @@ impl SettingsView {
                                                                             this.sync_controls_from_draft(
                                                                                 window, cx,
                                                                             );
-                                                                            this.theme_message = Some(
-                                                                                "Theme imported into draft. Click Apply to save."
-                                                                                    .into(),
-                                                                            );
+                                                                            this.is_long_op_pending =
+                                                                                false;
+                                                                            if this.is_auto_apply()
+                                                                            {
+                                                                                this.apply_draft(
+                                                                                    true, window,
+                                                                                    cx,
+                                                                                );
+                                                                                if this
+                                                                                    .apply_error
+                                                                                    .is_none()
+                                                                                {
+                                                                                    this.theme_message = Some(
+                                                                                        "Theme imported and saved."
+                                                                                            .into(),
+                                                                                    );
+                                                                                }
+                                                                            } else {
+                                                                                this.theme_message = Some(
+                                                                                    "Theme imported into draft. Click Apply to save."
+                                                                                        .into(),
+                                                                                );
+                                                                            }
                                                                         }
-                                                                        Ok(None) => {}
+                                                                        Ok(None) => {
+                                                                            this.is_long_op_pending =
+                                                                                false;
+                                                                        }
                                                                         Err(err) => {
+                                                                            this.is_long_op_pending =
+                                                                                false;
                                                                             this.theme_message =
                                                                                 Some(format!(
                                                                                     "Import failed: {err}"
                                                                                 ));
                                                                         }
                                                                     }
-                                                                    this.is_long_op_pending = false;
                                                                     cx.notify();
                                                                 }
                                                             },
@@ -3528,7 +3835,8 @@ impl SettingsView {
                                                     this.font_family_input.update(cx, |s, cx| {
                                                         s.set_value("", window, cx)
                                                     });
-                                                    cx.notify();
+                                                    this.refresh_font_selects(window, cx);
+                                                    this.maybe_auto_apply(true, window, cx);
                                                 })),
                                         ),
                                 ),
@@ -3589,12 +3897,13 @@ impl SettingsView {
                                             .small()
                                             .icon(Icon::new(IconName::Trash))
                                             .disabled(locked)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.pending_font_sources.remove(&fname);
                                                 if let Some(list) = &mut this.draft.custom_fonts {
                                                     list.retain(|item| item.file_name != fname);
                                                 }
-                                                cx.notify();
+                                                this.refresh_font_selects(window, cx);
+                                                this.maybe_auto_apply(true, window, cx);
                                             })),
                                     )
                             })),
@@ -3611,6 +3920,7 @@ impl SettingsView {
         let hover_reveal = hover_reveal_left || hover_reveal_right;
         let hl_code = self.draft.highlight_code_occurrences.unwrap_or(true);
         let hl_md = self.draft.highlight_markdown_occurrences.unwrap_or(true);
+        let auto_apply = self.is_auto_apply();
 
         div()
             .flex()
@@ -3686,9 +3996,9 @@ impl SettingsView {
                                             .when(!centered, |b| {
                                                 b.text_color(theme.muted_foreground)
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.draft.note_layout = Some("centered".into());
-                                                cx.notify();
+                                                this.maybe_auto_apply(false, window, cx);
                                             })),
                                     )
                                     .child(
@@ -3707,9 +4017,9 @@ impl SettingsView {
                                             .when(centered, |b| {
                                                 b.text_color(theme.muted_foreground)
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.draft.note_layout = Some("wide".into());
-                                                cx.notify();
+                                                this.maybe_auto_apply(false, window, cx);
                                             })),
                                     ),
                             ),
@@ -3882,10 +4192,10 @@ impl SettingsView {
                             .child(
                                 Switch::new("sidebar-hover-reveal")
                                     .checked(hover_reveal)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
                                         if !this.is_locked() {
                                             this.draft.set_sidebar_hover_reveal(*checked);
-                                            cx.notify();
+                                            this.maybe_auto_apply(false, window, cx);
                                         }
                                     })),
                             ),
@@ -3930,13 +4240,15 @@ impl SettingsView {
                                             Switch::new("sidebar-hover-reveal-left")
                                                 .checked(hover_reveal_left)
                                                 .on_change(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
+                                                    |this, checked: &bool, window, cx| {
                                                         if !this.is_locked() {
                                                             this.draft
                                                                 .set_sidebar_hover_reveal_side(
                                                                     true, *checked,
                                                                 );
-                                                            cx.notify();
+                                                            this.maybe_auto_apply(
+                                                                false, window, cx,
+                                                            );
                                                         }
                                                     },
                                                 )),
@@ -3972,13 +4284,15 @@ impl SettingsView {
                                             Switch::new("sidebar-hover-reveal-right")
                                                 .checked(hover_reveal_right)
                                                 .on_change(cx.listener(
-                                                    |this, checked: &bool, _, cx| {
+                                                    |this, checked: &bool, window, cx| {
                                                         if !this.is_locked() {
                                                             this.draft
                                                                 .set_sidebar_hover_reveal_side(
                                                                     false, *checked,
                                                                 );
-                                                            cx.notify();
+                                                            this.maybe_auto_apply(
+                                                                false, window, cx,
+                                                            );
                                                         }
                                                     },
                                                 )),
@@ -4031,10 +4345,10 @@ impl SettingsView {
                                     ),
                             )
                             .child(Switch::new("hl-code").checked(hl_code).on_change(
-                                cx.listener(|this, checked: &bool, _, cx| {
+                                cx.listener(|this, checked: &bool, window, cx| {
                                     if !this.is_locked() {
                                         this.draft.highlight_code_occurrences = Some(*checked);
-                                        cx.notify();
+                                        this.maybe_auto_apply(false, window, cx);
                                     }
                                 }),
                             )),
@@ -4067,13 +4381,107 @@ impl SettingsView {
                                     ),
                             )
                             .child(Switch::new("hl-md").checked(hl_md).on_change(
-                                cx.listener(|this, checked: &bool, _, cx| {
+                                cx.listener(|this, checked: &bool, window, cx| {
                                     if !this.is_locked() {
                                         this.draft.highlight_markdown_occurrences = Some(*checked);
-                                        cx.notify();
+                                        this.maybe_auto_apply(false, window, cx);
                                     }
                                 }),
                             )),
+                    ),
+            )
+            // 4. Settings Saving Card
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Settings Saving"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child("Settings save mode"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Save changes immediately as you edit, or review and click Apply."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        Button::new("settings-save-mode-manual")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Manual Apply")
+                                            .disabled(locked)
+                                            .when(!auto_apply, |b| {
+                                                b.bg(theme.secondary)
+                                                    .text_color(theme.foreground)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                            })
+                                            .when(auto_apply, |b| {
+                                                b.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_save_mode(false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-save-mode-instant")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Save immediately")
+                                            .disabled(locked)
+                                            .when(auto_apply, |b| {
+                                                b.bg(theme.secondary)
+                                                    .text_color(theme.foreground)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                            })
+                                            .when(!auto_apply, |b| {
+                                                b.text_color(theme.muted_foreground)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_save_mode(true, window, cx);
+                                            })),
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
@@ -4090,6 +4498,7 @@ impl Render for SettingsView {
         let can_apply = self.can_apply();
         let validation_err = self.validation_error();
         let is_dirty = self.is_dirty();
+        let auto_apply = self.is_auto_apply();
 
         let (page_title, page_subtitle) = match (self.active_tab, self.appearance_section) {
             (SettingsTab::Appearance, AppearanceSection::Theme) => (
@@ -4102,7 +4511,7 @@ impl Render for SettingsView {
             ),
             (SettingsTab::Behavior, _) => (
                 "Behavior & Layout",
-                "Configure reading width, tab sizing, sidebars, and editor highlights.",
+                "Configure reading width, tab sizing, sidebars, highlights, and saving.",
             ),
             (SettingsTab::Templates, _) => (
                 "Templates",
@@ -4110,7 +4519,7 @@ impl Render for SettingsView {
             ),
         };
 
-        let nav_rail = self.render_nav_rail(locked, is_dirty, cx);
+        let nav_rail = self.render_nav_rail(locked, is_dirty, auto_apply, cx);
         let active_body: AnyElement = match self.active_tab {
             SettingsTab::Appearance => match self.appearance_section {
                 AppearanceSection::Theme => self.render_theme_panel(
@@ -4273,18 +4682,87 @@ impl Render for SettingsView {
                                                 .text_color(theme.muted_foreground)
                                                 .disabled(locked)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.draft = reset_settings_preserving_library(
-                                                        &this.draft,
-                                                    );
-                                                    this.sync_controls_from_draft(window, cx);
-                                                    cx.notify();
+                                                    this.handle_reset_defaults(window, cx);
                                                 }))
                                                 .into_any_element()
                                         } else {
                                             div().into_any_element()
                                         },
                                     ))
-                                    .child(
+                                    .child(if auto_apply {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(div().size(px(6.0)).rounded_full().bg(
+                                                        if is_dirty {
+                                                            theme.primary
+                                                        } else {
+                                                            theme.success
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(if self.is_applying {
+                                                                "Saving…"
+                                                            } else if is_dirty {
+                                                                "Unsaved changes"
+                                                            } else {
+                                                                "Auto-save on"
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(self.apply_error.is_some() && can_apply, |row| {
+                                                row.child(
+                                                    Button::new("settings-retry-save")
+                                                        .primary()
+                                                        .small()
+                                                        .label("Retry")
+                                                        .disabled(locked)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.handle_apply(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("settings-cancel")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Close")
+                                                    .disabled(locked)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            if !this.is_locked()
+                                                                && let Some(cb) =
+                                                                    this.callbacks.on_close.clone()
+                                                            {
+                                                                window.defer(
+                                                                    cx,
+                                                                    move |window, cx| {
+                                                                        cb(window, cx)
+                                                                    },
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .flex()
                                             .items_center()
@@ -4315,20 +4793,16 @@ impl Render for SettingsView {
                                                 Button::new("settings-apply")
                                                     .primary()
                                                     .small()
-                                                    .icon(IconName::Check)
-                                                    .label(if self.is_applying {
-                                                        "Applying…"
-                                                    } else {
-                                                        "Apply changes"
-                                                    })
+                                                    .label(apply_button_label(self.is_applying))
                                                     .disabled(!can_apply)
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
                                                             this.handle_apply(window, cx);
                                                         },
                                                     )),
-                                            ),
-                                    ),
+                                            )
+                                            .into_any_element()
+                                    }),
                             ),
                     ),
             )
@@ -4422,5 +4896,153 @@ mod tests {
         assert_eq!(parse_px_input(" 180px "), Some(180.0));
         assert_eq!(parse_px_input("200PX"), Some(200.0));
         assert_eq!(parse_px_input("px"), None);
+    }
+
+    #[test]
+    fn apply_button_uses_concise_apply_label() {
+        assert_eq!(apply_button_label(false), "Apply");
+        assert_eq!(apply_button_label(true), "Applying…");
+    }
+
+    #[test]
+    fn manual_mode_stages_edits_until_explicit_apply() {
+        let mut baseline = Settings::default();
+        let mut draft = baseline.clone();
+        let mut error = None;
+        let mut saves = 0usize;
+
+        assert!(!draft.effective_settings_auto_apply());
+
+        // Edit in Manual Apply mode does not auto-save.
+        draft.theme = "light".into();
+        let applied = maybe_auto_apply_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+            saves += 1;
+            Ok(s)
+        });
+        assert!(!applied);
+        assert_eq!(saves, 0);
+        assert!(is_settings_dirty(&baseline, &draft));
+        assert!(can_apply_settings(&baseline, &draft, false));
+
+        // Clicking already-active Manual Apply does not apply unrelated staged edits.
+        let mode_applied = transition_settings_save_mode(
+            &mut baseline,
+            &mut draft,
+            &mut error,
+            false,
+            false,
+            |s| {
+                saves += 1;
+                Ok(s)
+            },
+        );
+        assert!(!mode_applied);
+        assert_eq!(saves, 0);
+        assert_eq!(baseline.theme, "dark");
+
+        // Explicit Apply commits the staged draft and clears dirty state.
+        let committed = commit_settings_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+            saves += 1;
+            Ok(s)
+        });
+        assert!(committed);
+        assert_eq!(saves, 1);
+        assert_eq!(baseline.theme, "light");
+        assert!(!is_settings_dirty(&baseline, &draft));
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn instant_save_mode_commits_mode_switches_and_edits_immediately() {
+        let mut baseline = Settings::default();
+        let mut draft = baseline.clone();
+        let mut error = None;
+        let mut saves = 0usize;
+
+        // Pending draft edit before enabling instant save.
+        draft.note_layout = Some("wide".into());
+        assert!(is_settings_dirty(&baseline, &draft));
+
+        // Switching Manual -> Instant immediately saves both pending edits and the new mode.
+        let switched_on = transition_settings_save_mode(
+            &mut baseline,
+            &mut draft,
+            &mut error,
+            false,
+            true,
+            |s| {
+                saves += 1;
+                Ok(s)
+            },
+        );
+        assert!(switched_on);
+        assert_eq!(saves, 1);
+        assert!(baseline.effective_settings_auto_apply());
+        assert_eq!(baseline.note_layout.as_deref(), Some("wide"));
+        assert!(!is_settings_dirty(&baseline, &draft));
+
+        // Subsequent edits save immediately and keep dirty synced with saved.
+        draft.highlight_code_occurrences = Some(false);
+        let auto_saved =
+            maybe_auto_apply_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+                saves += 1;
+                Ok(s)
+            });
+        assert!(auto_saved);
+        assert_eq!(saves, 2);
+        assert_eq!(baseline.highlight_code_occurrences, Some(false));
+        assert!(!is_settings_dirty(&baseline, &draft));
+
+        // Invalid draft values do not trigger persistence until corrected.
+        draft.color_accent = Some("not-a-color".into());
+        let invalid_saved =
+            maybe_auto_apply_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+                saves += 1;
+                Ok(s)
+            });
+        assert!(!invalid_saved);
+        assert_eq!(saves, 2);
+        assert!(is_settings_dirty(&baseline, &draft));
+
+        // Fixing the invalid value immediately persists it.
+        draft.color_accent = Some("#6366f1".into());
+        let fixed_saved =
+            maybe_auto_apply_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+                saves += 1;
+                Ok(s)
+            });
+        assert!(fixed_saved);
+        assert_eq!(saves, 3);
+        assert_eq!(baseline.color_accent.as_deref(), Some("#6366f1"));
+        assert!(!is_settings_dirty(&baseline, &draft));
+
+        // Switching Instant -> Manual immediately persists the mode switch so user does not need to click Apply.
+        let switched_off = transition_settings_save_mode(
+            &mut baseline,
+            &mut draft,
+            &mut error,
+            false,
+            false,
+            |s| {
+                saves += 1;
+                Ok(s)
+            },
+        );
+        assert!(switched_off);
+        assert_eq!(saves, 4);
+        assert!(!baseline.effective_settings_auto_apply());
+        assert_eq!(baseline.settings_auto_apply, Some(false));
+        assert!(!is_settings_dirty(&baseline, &draft));
+
+        // Further edits now stay staged until explicit Apply.
+        draft.theme = "light".into();
+        let after_manual =
+            maybe_auto_apply_draft(&mut baseline, &mut draft, &mut error, false, |s| {
+                saves += 1;
+                Ok(s)
+            });
+        assert!(!after_manual);
+        assert_eq!(saves, 4);
+        assert!(is_settings_dirty(&baseline, &draft));
     }
 }

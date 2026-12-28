@@ -612,6 +612,8 @@ impl From<ThemeColorsDto> for crate::settings::ThemeColors {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
     #[serde(default)]
+    pub settings_auto_apply: Option<bool>,
+    #[serde(default)]
     pub sidebar_hover_reveal: Option<bool>,
     #[serde(default)]
     pub sidebar_hover_reveal_left: Option<bool>,
@@ -661,6 +663,7 @@ pub struct SettingsDto {
 impl From<Settings> for SettingsDto {
     fn from(value: Settings) -> Self {
         Self {
+            settings_auto_apply: value.settings_auto_apply,
             sidebar_hover_reveal: value.sidebar_hover_reveal,
             sidebar_hover_reveal_left: value.sidebar_hover_reveal_left,
             sidebar_hover_reveal_right: value.sidebar_hover_reveal_right,
@@ -702,6 +705,7 @@ impl From<Settings> for SettingsDto {
 impl From<SettingsDto> for Settings {
     fn from(value: SettingsDto) -> Self {
         Self {
+            settings_auto_apply: value.settings_auto_apply,
             sidebar_hover_reveal: value.sidebar_hover_reveal,
             sidebar_hover_reveal_left: value.sidebar_hover_reveal_left,
             sidebar_hover_reveal_right: value.sidebar_hover_reveal_right,
