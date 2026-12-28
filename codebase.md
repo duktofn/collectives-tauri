@@ -1,6 +1,6 @@
 # Codebase Context
-Last Updated: 2026-12-21
-Last Reviewed Commit: c1bbd85
+Last Updated: 2026-12-28
+Last Reviewed Commit: ba67448
 
 # Project Overview
 Collectives is a local-first Markdown, code, and HTML knowledge-management desktop application for Windows and Linux. Collections organize local file entries, lazy external folder references (`FolderRef`), and virtual groups (`Group`). On branch `GPUI`, the entire desktop frontend is native GPU-accelerated Rust (`crates/collectives-gpui`) communicating in-process with the Tauri-decoupled Rust backend (`src-tauri` / `tauri_app_lib`) without WebView dependencies (`DEC-026`).
@@ -8,7 +8,7 @@ Collectives is a local-first Markdown, code, and HTML knowledge-management deskt
 # Tech Stack
 - App version: `0.4.0` (`Cargo.toml`, `package.json`).
 - Rust workspace (`Cargo.toml`, `rust-toolchain.toml` pinned to `1.99.0`, `[profile.dev.package.libz-ng-sys] opt-level = 1` per `DEC-009`):
-  - `crates/collectives-gpui`: `gpui-kit` `0.10.0` (`gpui-pre` `0.3.12`, `gpui-component` `0.10.0`, `gpui-base` `0.10.0`, `gpui-kit-assets` `0.10.0`, `syntect`; DirectX 11 + DirectWrite on Windows, Wayland + X11 on Linux), `rfd` `0.15`, `open` `5`, `pulldown-cmark` `0.12`, `serde_yaml` `0.9`, `blake3` `1.5`, `regex` `1`.
+  - `crates/collectives-gpui`: `gpui-kit` `0.10.0` (`gpui-pre` `0.3.12`, `gpui-component` `0.10.0`, `gpui-base` `0.10.0`, `gpui-kit-assets` `0.10.0`, `syntect`; DirectX 11 + DirectWrite on Windows, Wayland + X11 on Linux), `rfd` `0.15`, `open` `5`, `pulldown-cmark` `0.12`, `serde_yaml` `0.9`, `blake3` `1.5`, `regex` `1`, `html5ever` `0.27`, `markup5ever_rcdom` `0.3`, `image` `0.25`, `rodio` `0.23`, `hayro` `0.10.0`, `pdf_oxide` `0.3.82`, and `windows` `0.62` (Windows-only Media Foundation / clipboard / Win32 APIs).
   - `src-tauri` (`tauri_app_lib`): pure-Rust default build (`rusqlite` `0.32` bundled SQLite WAL, `notify` `6`, `blake3` `1.5`, `zip` `2.1`, `file-id` `0.2`, `serde` `1`, `tokio` `1`, `uuid` `1`). Legacy Tauri v2 (`tauri`, `tauri-plugin-*`, `tauri-build`, `src/ipc/`) is gated behind optional feature `tauri-runtime` (`default = []`).
 - Auxiliary scripts (`package.json`, zero npm dependencies): Node `node:*` scripts for Git pre-push verification (`scripts/git/pre-push.mjs` running `cargo fmt` + `cargo clippy`) and release packaging (`scripts/build-release.mjs`).
 
@@ -19,9 +19,9 @@ Collectives is a local-first Markdown, code, and HTML knowledge-management deskt
   - `src/main.rs`, `src/lib.rs`, `src/app.rs`: entry point and end-to-end coordinator (`CollectivesApp`, `CollectivesController`).
   - `src/assets.rs`, `src/platform.rs`, `src/actions.rs`, `src/types.rs`: `CollectivesAssets`, atomic JSON `UiStateStore`, `NativeDialogs` (`rfd`), `open_external`, global/editor GPUI `actions!`, and shared UI DTOs.
   - `src/state/`: `BackendRuntime`, `AppStore`, `StartupScheduler`, `OperationLeaseRegistry`, `CollectionsState`, `DocumentSession`, `NavigationState`, `QuickNotesWorkspace`.
-  - `src/editor/`: `EditorView` (`TextView::markdown`, `TextView::html`, `InteractiveTableWidget`, `ChartBlockView`, `Editor`/`EditorState`, `collectives_highlighter_factory`, `slash_menu`, `wikilink`, `commands`).
-  - `src/shell/` & `src/sidebar/`: `CollectivesShellView`, `WindowFrame` (`TabStripState`), `HoverRevealState`, `WorkspaceHome`, `icons` (Seti 12px + 33 Lucide `UiIcon`s), `SidebarView`, virtualized `FileTree` (`uniform_list`), upward `CollectionPicker`.
-  - `src/theme/`, `src/dialogs/`, `src/quick_notes/`: `ThemeEngine` (21 built-in themes + WCAG contrast + custom fonts/JSON), `SettingsView`, `TemplateManagerView`, `ModalLayerView` + 8 dialogs + `Announcer`, and singleton `QuickNotesCompanionView`.
+  - `src/editor/`: `EditorView` (`TextView::markdown`, custom HTML5/CSS `html_preview` with interactive text selection, `pdf_view` using `hayro` + `pdf_oxide` selectable text, `media`/`media_paste`/`media_playback` for Obsidian-style paste & in-app image/GIF/audio/video playback, `hscroll` Shift+Scroll gating & edge-fade overlays, `InteractiveTableWidget`, `ChartBlockView`, `Editor`/`EditorState`, `collectives_highlighter_factory`, `slash_menu`, `wikilink`, `commands`).
+  - `src/shell/` & `src/sidebar/`: `CollectivesShellView`, `WindowFrame` (`TabStripState` with horizontal edge fades and active toggle buttons), `HoverRevealState` (scroll-isolated left & right sidebars, in-file Search & Replace, `SearchAttentionPulse`), `WorkspaceHome`, `icons` (Seti 12px + 33 Lucide `UiIcon`s), `SidebarView`, virtualized `FileTree` (`uniform_list`), upward `CollectionPicker`.
+  - `src/theme/`, `src/dialogs/`, `src/quick_notes/`: `ThemeEngine` (21 built-in themes + WCAG contrast incl. readable selection + custom fonts/JSON), `SettingsView` (`Manual Apply` vs `Save immediately` mode, `TemplateManagerView`), `ModalLayerView` + 8 dialogs + `Announcer`, and singleton `QuickNotesCompanionView` + Windows global `Ctrl+Shift+Q` `hotkey.rs` + bulk delete & empty-note auto-cleanup.
   - `tests/e2e_workflows.rs`: end-to-end cross-subsystem integration test suite.
 - `src-tauri/src/`:
   - `platform_paths.rs` (`AppPaths`: Windows `%APPDATA%\com.collection.note`, Linux `$XDG_DATA_HOME/com.collection.note` or `~/.local/share/com.collection.note`), `event_sink.rs` (`BackendEvent`, `EventSink`, `ChannelEventSink`).

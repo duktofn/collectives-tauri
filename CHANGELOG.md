@@ -10,6 +10,14 @@
 - Rewrite the entire Collectives desktop interface in native GPU-accelerated Rust using GPUI for Windows and Linux, eliminating WebView runtime dependencies while preserving all collections, notes, themes, custom templates, Quick Notes, and SQLite workspaces.
 
 ### Feature changes
+- Add Obsidian-style clipboard paste for images, audio, and video files inside Markdown notes—automatically saving collision-free files locally, inserting `![[...]]` embeds, and registering pasted files into the active Collection—alongside inline Markdown media rendering and standalone in-app viewers/players for `.png`, `.webp`, `.jpeg`, `.jpg`, `.gif` (animated), `.mp3`, `.wav`, and `.mp4`.
+- Add native in-app PDF rendering with multi-page scrolling, page navigation, zoom controls, and selectable/copyable text (`Ctrl+A`, `Ctrl+C`, double-click word select, right-click `Copy`/`Search`), plus interactive text selection and clipboard copy inside rendered standalone HTML previews.
+- Add horizontal edge-fade indicators on overflowing sides of wide Markdown tables, horizontally scrollable charts, and the topbar open-file tab strip.
+- Add in-file Search and Replace in the right sidebar (`Ctrl+Shift+F`), route `Ctrl+P` to focus the left sidebar `"Search Files…"` bar and `Ctrl+F` to focus the right sidebar `"Search in file…"` bar with an animated attention highlight, and update shortcuts (`Ctrl+R` Reload, `Ctrl+\` toggle left sidebar, `Ctrl+Shift+\` toggle right sidebar).
+- Make the topbar Settings and Quick Notes buttons toggle open and closed with active visual states matching the sidebar toggles.
+- Add a persisted Settings save-mode option under Settings → Behavior & Layout to switch between `Manual Apply` and `Save immediately`, rename the apply button to `Apply`, and remove its checkmark icon.
+- Add a Windows system-wide `Ctrl+Shift+Q` global hotkey for Quick Notes, multi-select `Delete selected` and `Delete all` actions in the Quick Notes library, and automatic removal of empty Quick Notes when closing Quick Notes.
+- Surface `Search`, `Cut`, `Copy`, and `Paste` in the editor right-click context menu when text is selected across Write, Read, Source, and Code modes.
 - Render Markdown live while editing in Write mode using native GPUI components—combining real-time rendered paragraphs, lists, headings, task checkboxes, interactive tables, and YAML/JSON charts with active inline Markdown syntax reveal and whitespace-safe draft editing.
 - Support native GPUI Read previews for standalone `.html`/`.htm` files, interactive bar/line/area/pie/doughnut charts with visual and YAML live-preview editing, fit-to-width 1–4 column tables (with horizontal scroll for 5+ columns), and syntax highlighting across 94 file extensions.
 - Give every open-file tab an equal fixed width (default 160 px) and add a persisted `Tab width` slider (100–280 px) under Settings → Behavior so users can customize tab width without tabs shrinking or uneven widths.
@@ -55,6 +63,13 @@
 - Click a code block's language label to copy its contents, with keyboard support and success/failure feedback.
 
 ### Bug fixes
+- Preserve single newlines (`\n`) inside rendered Markdown paragraphs and blockquotes as visible line breaks (Obsidian-style soft breaks) without affecting code blocks, tables, headings, or lists.
+- Require `Shift + Scroll` (or horizontal trackpad gestures) to scroll wide Markdown tables and charts horizontally so plain vertical wheel scrolling always scrolls the note smoothly.
+- Isolate File Tree and Outline/Backlinks scroll wheel events so scrolling either sidebar never scrolls the open note underneath.
+- Hide cluttered overlapping X-axis labels on multi-series charts when a legend is displayed and enable horizontal scrolling for wide charts.
+- Place the Write-mode caret directly at the clicked character on the first click on an inactive Markdown block instead of jumping to the end of the line.
+- Improve text selection highlight contrast across all built-in and custom themes so selected text remains legible in both dark and light modes.
+- Fix Outline click scrolling so it glides directly to the target heading without overshooting or snapping back, and highlights/selects the destination heading text.
 - Fix the collapsed hover-reveal sidebar failing to auto-retract when moving the pointer onto or clicking an open standalone HTML preview (`iframe`).
 - Fix tab switching for non-Markdown files inside external folder references (such as `.html`, `.ts`, and `.json`) so clicking their tab switches cleanly without closing the editor.
 - Fix standalone `.html`/`.htm` files not rendering immediately when opened from another open note; HTML files now open in Read preview with fresh content right away without toggling Source and Read.

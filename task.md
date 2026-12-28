@@ -194,6 +194,14 @@
 | TASK-170 | [Replace preload footer bar with auto-hiding floating island](tasks/archive/TASK-170.md) | Done | 2026-12-25 |
 | TASK-171 | Add left/right sub-options for dynamic hover-reveal sidebars | Paused | 2026-12-26 |
 | TASK-172 | [Write detailed Windows CPU, RAM, GPU, and IO benchmark reports (MD + HTML)](tasks/archive/TASK-172.md) | Done | 2026-12-26 |
+| TASK-173 | [Fix table/chart scroll, crowded chart labels, and horizontal overflow edge fades](tasks/archive/TASK-173.md) | Done | 2026-12-27 |
+| TASK-174 | [Isolate sidebar scroll, toggle Settings/Quick Notes, update shortcuts, and focus sidebar Search/Replace](tasks/archive/TASK-174.md) | Done | 2026-12-28 |
+| TASK-175 | [Fix click-to-caret placement, Outline no-overshoot heading highlight, selection contrast, and editor context menu](tasks/archive/TASK-175.md) | Done | 2026-12-28 |
+| TASK-176 | [Add Settings auto-apply vs manual Apply mode and simplify Apply button](tasks/archive/TASK-176.md) | Done | 2026-12-28 |
+| TASK-177 | [Add Quick Notes global Ctrl+Shift+Q hotkey, bulk delete, and empty-note cleanup on close](tasks/archive/TASK-177.md) | Done | 2026-12-27 |
+| TASK-178 | [Add Obsidian-style media paste, collection registration, and in-app image/GIF/audio/video playback](tasks/archive/TASK-178.md) | Done | 2026-12-28 |
+| TASK-179 | [Add native PDF rendering and text selection/copy for PDF and HTML views](tasks/archive/TASK-179.md) | Done | 2026-12-28 |
+| TASK-180 | [Preserve single-newline line breaks in rendered Markdown paragraphs and embeds](tasks/archive/TASK-180.md) | Done | 2026-12-28 |
 
 ## Active
 
@@ -393,6 +401,22 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-180: `ba67448` (2026-12-28), preserved single newlines (`\n`) between consecutive prose and blockquote lines as CommonMark hard breaks (`  \n`) in `preprocess_markdown_for_text_view` while keeping frontmatter, fenced code, headings, setext underlines, tables, HTML tags, HRs, and list boundaries intact, plus verified standalone `![[...]]` embed block separation; Windows `rustc 1.99.0` 169/169 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-180.md`.
+
+- TASK-179: `8698803` (2026-12-28), added native pure-Rust PDF viewing (`hayro` multi-page RGBA rasterization with page nav & zoom + `pdf_oxide` coordinate-aligned selectable text overlays) and interactive multi-block/table text selection + clipboard copy (`Ctrl+A`, `Ctrl+C`, double-click, right-click `Copy`/`Search`) in both PDF and standalone HTML preview views; Windows `rustc 1.99.0` 62+ backend & 167/167 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-179.md`.
+
+- TASK-178: `5e16dd6` (2026-12-28), added Obsidian-style clipboard image & media-file paste (`CF_DIB`/`CF_DIBV5`/`PNG`/`CF_HDROP`) with automatic Collection registration, inline Markdown rendering for images/animated GIFs/audio/video embeds (`![[...]]` and `![alt](path)`), and standalone in-app viewers/players for `.png`, `.webp`, `.jpeg`, `.jpg`, `.gif`, `.mp3`, `.wav` (`rodio`), and `.mp4` (Windows Media Foundation + audio sync); Windows `rustc 1.99.0` 61+ backend & 161/161 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-178.md`.
+
+- TASK-175: `0e5401a` (2026-12-28), added `VisualMarkdownMap` + `resolve_click_offset_in_block` for exact first-click caret placement in Write mode, WCAG-readable selection highlight resolution across all 21 built-in and custom themes, selection right-click `Search`/`Cut`/`Copy`/`Paste` context menu across Write/Read/Source/Code, and strictly monotonic pixel-measured Outline scrolling with heading title highlight/selection; Windows `rustc 1.99.0` 151/151 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-175.md`.
+
+- TASK-174: `26fbc91` (2026-12-28), isolated File Tree and Outline/Backlinks scroll events from the underlying note via `.occlude()` and `.on_scroll` propagation stops, added toggle behavior & active indicators for topbar Settings and Quick Notes buttons, routed `Ctrl+P` to left sidebar `"Search Files…"` and `Ctrl+F`/`Ctrl+Shift+F` to right sidebar Search / Search-and-Replace in File with an 850ms `SearchAttentionPulse` highlight, and updated shortcuts (`Ctrl+R`, `Ctrl+F`, `Ctrl+Shift+F`, `Ctrl+\`, `Ctrl+Shift+\`); Windows `rustc 1.99.0` 147/147 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-174.md`.
+
+- TASK-176: `244a20e` (2026-12-28), added persisted `settings_auto_apply` (`Settings` / `SettingsDto`) with a `Manual Apply` vs `Save immediately` selector under Settings → Behavior & Layout, renamed `"Apply changes"` to `"Apply"`, and removed `IconName::Check`; Windows `rustc 1.99.0` 165/165 `tauri-app` + 142/142 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-176.md`.
+
+- TASK-173: `9c7c57f` (2026-12-27), gated table & wide-chart horizontal wheel scrolling to `Shift+Scroll` (plus genuine horizontal trackpad gestures) via `hscroll.rs` + `restrict_scroll_to_axis()`, decluttered multi-series chart X-axis labels when legends are shown, enabled horizontal scrolling for wide charts, and added pointer-transparent linear-gradient horizontal edge fades to tables, wide charts, and topbar tabs; Windows `rustc 1.99.0` 139/139 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-173.md`.
+
+- TASK-177: `296b148` (2026-12-27), added Windows system-wide `Ctrl+Shift+Q` global hotkey (`RegisterHotKey` + non-Windows stub) and in-app shortcut for Quick Notes, multi-select `Delete selected` and `Delete all` actions with confirmation in the Quick Notes library, and automatic deletion of empty Quick Notes on close preserving `DEC-021` barriers; Windows `rustc 1.99.0` 149/149 `collectives-gpui` tests on clean worktree + fmt/clippy passed. Archived to `tasks/archive/TASK-177.md`.
 
 - TASK-165: `0e1c8ea` + `48be8d5` (2026-12-25), replaced plain `TextView::html` standalone HTML preview with a cached HTML5 (`html5ever`/`markup5ever_rcdom`) + embedded CSS (`<style>`, inline `style="..."`, CSS variables `var(--...)`, full selector combinators & `:nth-child`/`:not`/`:root`/`:first-child`/`:last-child`, specificity cascade, `linear-gradient`, `box-shadow`, flex & `auto-fit`/`auto-fill` CSS Grid, styled tables, clickable links, interactive `<details>`/`<summary>`, and normalized inline `<svg>` via GPUI `ImageFormat::Svg`) renderer while preserving strict script-free sandboxing; Windows `rustc 1.99.0` 298/298 workspace tests (`137` GPUI + `161` backend) + fmt/clippy + `cargo build -p collectives-gpui` passed. Archived to `tasks/archive/TASK-165.md`.
 
