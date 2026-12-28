@@ -20,6 +20,7 @@ pub enum DocumentFileKind {
     Image,
     Audio,
     Video,
+    Pdf,
 }
 
 impl DocumentFileKind {
@@ -30,6 +31,7 @@ impl DocumentFileKind {
             "image" => Some(Self::Image),
             "audio" => Some(Self::Audio),
             "video" => Some(Self::Video),
+            "pdf" => Some(Self::Pdf),
             _ => None,
         }
     }
@@ -65,6 +67,7 @@ impl DocumentFileKind {
             Some(tauri_app_lib::file_capabilities_generated::FileKind::Image) => Some(Self::Image),
             Some(tauri_app_lib::file_capabilities_generated::FileKind::Audio) => Some(Self::Audio),
             Some(tauri_app_lib::file_capabilities_generated::FileKind::Video) => Some(Self::Video),
+            Some(tauri_app_lib::file_capabilities_generated::FileKind::Pdf) => Some(Self::Pdf),
             None => Some(Self::TextSource),
         }
     }
@@ -81,6 +84,22 @@ pub fn is_media_extension(ext: &str) -> bool {
 /// Returns true when `path` points to a supported in-app image, GIF, audio, or video file.
 pub fn is_media_path(path: &str) -> bool {
     DocumentFileKind::classify_path(path).is_some_and(DocumentFileKind::is_media)
+}
+
+/// Returns true when the path refers to a `.pdf` document.
+pub fn is_pdf_file_path(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+/// Returns true when the active document is a PDF document.
+pub fn is_pdf_document(file_kind: Option<DocumentFileKind>, path: Option<&str>) -> bool {
+    file_kind == Some(DocumentFileKind::Pdf) || is_pdf_file_path(path)
 }
 
 /// Returns true when the path refers to a standalone `.html` or `.htm` document.

@@ -11,19 +11,21 @@
 
 use crate::types::{DocumentFileKind, EditorMode, is_html_preview_mode};
 use gpui_kit::{
-    AbsoluteLength, AlignContent, AlignItems, AlignSelf, AnyElement, App, Background, BoxShadow,
-    CursorStyle, DefiniteLength, Display, Fill, FlexDirection, FlexWrap, FontStyle, FontWeight,
-    GridTemplate, GridTemplateMinSize, HighlightStyle, Hsla, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, JustifyContent, Length, ObjectFit, Overflow,
-    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    StrikethroughStyle, Styled as _, StyledImage as _, StyledText, TextAlign, UnderlineStyle,
-    WhiteSpace, Window, div, hsla, img, linear_color_stop, linear_gradient, px, relative, rgb,
+    AbsoluteLength, AlignContent, AlignItems, AlignSelf, AnyElement, App, Background, Bounds,
+    BoxShadow, CursorStyle, DefiniteLength, Display, Element, ElementId, Fill, FlexDirection,
+    FlexWrap, FontStyle, FontWeight, GlobalElementId, GridTemplate, GridTemplateMinSize,
+    HighlightStyle, Hsla, Image, ImageFormat, InspectorElementId, InteractiveElement as _,
+    IntoElement, JustifyContent, LayoutId, Length, ObjectFit, Overflow, ParentElement as _, Pixels,
+    Point, ScrollHandle, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
+    Styled as _, StyledImage as _, StyledText, TextAlign, TextLayout, UnderlineStyle, WhiteSpace,
+    Window, div, hsla, img, linear_color_stop, linear_gradient, px, relative, rgb,
 };
 use html5ever::tendril::TendrilSink;
 use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use regex::Regex;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -786,8 +788,273 @@ impl HtmlPreviewDocument {
     }
 
     // ========================================================================
-    // GPUI Rendering
+    // GPUI Rendering & Interactive Text Selection (`TASK-179`)
     // ========================================================================
+
+    /// Extract ordered visible text segments across blocks, inline runs, list items,
+    /// `<details>`, and table cells for deterministic selection & clipboard copy.
+    pub fn extract_selectable_segments(
+        &self,
+        details_overrides: &HashMap<usize, bool>,
+    ) -> Vec<HtmlTextSegment> {
+        let mut collector = HtmlSegmentCollector::new(None);
+        if let Some(root_idx) = self.body_idx.or(self.html_idx) {
+            self.collect_segments_children(root_idx, details_overrides, &mut collector);
+        }
+        collector.segments
+    }
+
+    fn collect_segments_children(
+        &self,
+        parent_idx: usize,
+        details_overrides: &HashMap<usize, bool>,
+        collector: &mut HtmlSegmentCollector,
+    ) {
+        let parent = &self.nodes[parent_idx];
+        let children = &parent.children;
+        if children.is_empty() {
+            return;
+        }
+        let is_flex_or_grid = matches!(
+            parent.style.display,
+            CssDisplay::Flex | CssDisplay::InlineFlex | CssDisplay::Grid
+        );
+
+        if !is_flex_or_grid && self.all_children_inline(children) {
+            self.collect_segments_inline_sequence(children, &parent.style, collector);
+            return;
+        }
+
+        let mut inline_buf: Vec<usize> = Vec::new();
+        for &child_idx in children {
+            let child = &self.nodes[child_idx];
+            if is_flex_or_grid {
+                if let DomNodeKind::Text(t) = &child.kind {
+                    if !t.trim().is_empty() {
+                        let txt = transform_text(t.trim(), parent.style.text_transform);
+                        collector.push_segment(txt);
+                    }
+                } else {
+                    self.collect_segments_element(child_idx, details_overrides, collector);
+                }
+                continue;
+            }
+            let is_inline_child = match &child.kind {
+                DomNodeKind::Text(_) => true,
+                DomNodeKind::Element { tag, .. } => {
+                    !child.style.is_block_like() && tag != "svg" && tag != "hr" && tag != "table"
+                }
+            };
+            if is_inline_child {
+                inline_buf.push(child_idx);
+            } else {
+                if !inline_buf.is_empty() {
+                    self.collect_segments_inline_sequence(&inline_buf, &parent.style, collector);
+                    inline_buf.clear();
+                }
+                self.collect_segments_element(child_idx, details_overrides, collector);
+            }
+        }
+        if !inline_buf.is_empty() {
+            self.collect_segments_inline_sequence(&inline_buf, &parent.style, collector);
+        }
+    }
+
+    fn collect_segments_inline_sequence(
+        &self,
+        nodes: &[usize],
+        parent_style: &ComputedCss,
+        collector: &mut HtmlSegmentCollector,
+    ) {
+        let has_box_inline = nodes.iter().any(|&i| self.contains_inline_box_chrome(i));
+        let has_clickable_link = nodes.iter().any(|&i| self.contains_clickable_link(i));
+
+        if !has_box_inline && !has_clickable_link {
+            let mut text = String::new();
+            let mut runs = Vec::new();
+            for &i in nodes {
+                self.collect_styled_text_runs(i, parent_style, &mut text, &mut runs);
+            }
+            if !parent_style.preserve_newlines {
+                let trimmed = collapse_inline_whitespace(&text);
+                if trimmed.is_empty() {
+                    return;
+                }
+                if trimmed.len() == text.len() {
+                    collector.push_segment(text);
+                    return;
+                }
+                let mut clean_text = String::new();
+                let mut clean_runs = Vec::new();
+                for &i in nodes {
+                    self.collect_collapsed_runs(
+                        i,
+                        parent_style,
+                        &mut clean_text,
+                        &mut clean_runs,
+                        true,
+                    );
+                }
+                while clean_text.ends_with(' ') {
+                    clean_text.pop();
+                }
+                if !clean_text.is_empty() {
+                    collector.push_segment(clean_text);
+                }
+            } else if !text.is_empty() {
+                collector.push_segment(text);
+            }
+            return;
+        }
+
+        for &i in nodes {
+            let node = &self.nodes[i];
+            match &node.kind {
+                DomNodeKind::Text(t) => {
+                    let collapsed = if parent_style.preserve_newlines {
+                        t.clone()
+                    } else {
+                        collapse_preserve_edge_space(t)
+                    };
+                    if collapsed.trim().is_empty() {
+                        continue;
+                    }
+                    let transformed = transform_text(&collapsed, parent_style.text_transform);
+                    collector.push_inline_segment(transformed);
+                }
+                DomNodeKind::Element { tag, .. } => {
+                    if node.style.display == CssDisplay::None {
+                        continue;
+                    }
+                    if tag == "br" {
+                        collector.mark_block_break();
+                        continue;
+                    }
+                    let mut text = String::new();
+                    let mut runs = Vec::new();
+                    for &child in &node.children {
+                        self.collect_collapsed_runs(
+                            child,
+                            &node.style,
+                            &mut text,
+                            &mut runs,
+                            false,
+                        );
+                    }
+                    let clean = text.trim().to_string();
+                    if !clean.is_empty() {
+                        collector.push_inline_segment(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_segments_element(
+        &self,
+        idx: usize,
+        details_overrides: &HashMap<usize, bool>,
+        collector: &mut HtmlSegmentCollector,
+    ) {
+        let node = &self.nodes[idx];
+        if node.style.display == CssDisplay::None {
+            return;
+        }
+        let DomNodeKind::Element {
+            tag, details_index, ..
+        } = &node.kind
+        else {
+            return;
+        };
+        if tag == "svg" || tag == "hr" {
+            return;
+        }
+        if tag == "table" || node.style.display == CssDisplay::Table {
+            let mut rows = Vec::new();
+            for &c in &node.children {
+                if let DomNodeKind::Element { tag: rt, .. } = &self.nodes[c].kind {
+                    if rt == "tr" {
+                        rows.push(c);
+                    } else if matches!(rt.as_str(), "thead" | "tbody" | "tfoot") {
+                        for &rc in &self.nodes[c].children {
+                            if matches!(&self.nodes[rc].kind, DomNodeKind::Element { tag: t, .. } if t == "tr")
+                            {
+                                rows.push(rc);
+                            }
+                        }
+                    }
+                }
+            }
+            for row_idx in rows {
+                collector.mark_block_break();
+                let cells: Vec<usize> = self.nodes[row_idx]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        matches!(&self.nodes[c].kind, DomNodeKind::Element { tag: t, .. } if t == "th" || t == "td")
+                    })
+                    .collect();
+                for (ci, cell_idx) in cells.into_iter().enumerate() {
+                    if ci > 0 {
+                        collector.mark_cell_tab();
+                    }
+                    self.collect_segments_children(cell_idx, details_overrides, collector);
+                }
+            }
+            collector.mark_block_break();
+            return;
+        }
+        if tag == "details" {
+            collector.mark_block_break();
+            let d_idx = details_index.unwrap_or(0);
+            let default_open = self.details_defaults.get(d_idx).copied().unwrap_or(false);
+            let is_open = details_overrides
+                .get(&d_idx)
+                .copied()
+                .unwrap_or(default_open);
+            let mut summary_idx = None;
+            let mut body_children = Vec::new();
+            for &c in &node.children {
+                if summary_idx.is_none()
+                    && matches!(&self.nodes[c].kind, DomNodeKind::Element { tag: t, .. } if t == "summary")
+                {
+                    summary_idx = Some(c);
+                } else {
+                    body_children.push(c);
+                }
+            }
+            if let Some(s_idx) = summary_idx {
+                self.collect_segments_children(s_idx, details_overrides, collector);
+            } else {
+                collector.push_segment("Details".to_string());
+            }
+            if is_open {
+                collector.mark_block_break();
+                for c in body_children {
+                    match &self.nodes[c].kind {
+                        DomNodeKind::Text(t) if !t.trim().is_empty() => {
+                            collector.push_segment(t.trim().to_string());
+                        }
+                        DomNodeKind::Element { .. } => {
+                            self.collect_segments_element(c, details_overrides, collector);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            collector.mark_block_break();
+            return;
+        }
+
+        if node.style.is_block_like() {
+            collector.mark_block_break();
+        }
+        self.collect_segments_children(idx, details_overrides, collector);
+        if node.style.is_block_like() {
+            collector.mark_block_break();
+        }
+    }
 
     /// Render the styled HTML document into a native scrollable GPUI element tree.
     pub fn render_to_gpui(
@@ -815,6 +1082,29 @@ impl HtmlPreviewDocument {
         on_toggle_details: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
         scroll_handle: Option<&ScrollHandle>,
     ) -> AnyElement {
+        self.render_to_gpui_with_selection(
+            render_version,
+            viewport_width,
+            details_overrides,
+            on_toggle_details,
+            scroll_handle,
+            None,
+            hsla(0.05, 0.65, 0.55, 0.30),
+        )
+    }
+
+    /// Render the styled HTML document with full interactive text selection highlighting and hit-testing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_gpui_with_selection(
+        &self,
+        render_version: u64,
+        viewport_width: f32,
+        details_overrides: &HashMap<usize, bool>,
+        on_toggle_details: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
+        scroll_handle: Option<&ScrollHandle>,
+        mut selection_state: Option<&mut HtmlSelectionState>,
+        selection_color: Hsla,
+    ) -> AnyElement {
         let body_idx = self.body_idx.or(self.html_idx);
         let body_style = body_idx
             .map(|i| self.nodes[i].style.clone())
@@ -839,6 +1129,7 @@ impl HtmlPreviewDocument {
             .bg(page_bg)
             .text_color(body_style.color)
             .text_size(px(body_style.font_size))
+            .cursor_text()
             .overflow_y_scroll();
         if let Some(handle) = scroll_handle {
             surface = surface.track_scroll(handle);
@@ -854,6 +1145,17 @@ impl HtmlPreviewDocument {
             .flex()
             .flex_col();
 
+        let render_sel_ctx = selection_state.as_deref_mut().map(|state| {
+            state.painted_runs.borrow_mut().clear();
+            HtmlRenderSelectionCtx {
+                ordered_range: state.ordered_range(),
+                painted_runs: state.painted_runs.clone(),
+                suppress_next_click: state.suppress_next_click.clone(),
+                selection_color,
+            }
+        });
+        let mut collector = HtmlSegmentCollector::new(render_sel_ctx);
+
         if let Some(root_idx) = body_idx {
             let children = self.render_children(
                 root_idx,
@@ -861,8 +1163,13 @@ impl HtmlPreviewDocument {
                 details_overrides,
                 &on_toggle_details,
                 render_version,
+                &mut collector,
             );
             inner = inner.children(children);
+        }
+
+        if let Some(state) = selection_state {
+            state.segments = collector.segments;
         }
 
         surface = surface.child(inner);
@@ -876,6 +1183,7 @@ impl HtmlPreviewDocument {
         details_overrides: &HashMap<usize, bool>,
         on_toggle_details: &Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
         render_version: u64,
+        collector: &mut HtmlSegmentCollector,
     ) -> Vec<AnyElement> {
         let parent = &self.nodes[parent_idx];
         let children = &parent.children;
@@ -897,6 +1205,7 @@ impl HtmlPreviewDocument {
                 render_version,
                 parent_idx,
                 avail_w,
+                collector,
             ) {
                 return vec![el];
             }
@@ -915,13 +1224,14 @@ impl HtmlPreviewDocument {
                         continue;
                     }
                     let txt = transform_text(t.trim(), parent.style.text_transform);
-                    out.push(div().child(SharedString::from(txt)).into_any_element());
+                    out.push(collector.build_text_element(txt, Vec::new(), false));
                 } else if let Some(el) = self.render_element(
                     child_idx,
                     avail_w,
                     details_overrides,
                     on_toggle_details,
                     render_version,
+                    collector,
                 ) {
                     out.push(el);
                 }
@@ -945,6 +1255,7 @@ impl HtmlPreviewDocument {
                         render_version,
                         parent_idx * 1000 + out.len(),
                         avail_w,
+                        collector,
                     ) {
                         out.push(el);
                     }
@@ -956,6 +1267,7 @@ impl HtmlPreviewDocument {
                     details_overrides,
                     on_toggle_details,
                     render_version,
+                    collector,
                 ) {
                     out.push(el);
                 }
@@ -969,6 +1281,7 @@ impl HtmlPreviewDocument {
                 render_version,
                 parent_idx * 1000 + out.len(),
                 avail_w,
+                collector,
             )
         {
             out.push(el);
@@ -996,6 +1309,7 @@ impl HtmlPreviewDocument {
         render_version: u64,
         key_seed: usize,
         _avail_w: f32,
+        collector: &mut HtmlSegmentCollector,
     ) -> Option<AnyElement> {
         let has_box_inline = nodes.iter().any(|&i| self.contains_inline_box_chrome(i));
         let has_clickable_link = nodes.iter().any(|&i| self.contains_clickable_link(i));
@@ -1013,11 +1327,8 @@ impl HtmlPreviewDocument {
                 }
                 // Rebuild runs cleanly on collapsed text if whitespace changed
                 if trimmed.len() == text.len() {
-                    let mut st = StyledText::new(SharedString::from(text));
-                    if !runs.is_empty() {
-                        st = st.with_highlights(runs);
-                    }
-                    return Some(wrap_text_align(st.into_any_element(), parent_style));
+                    let el = collector.build_text_element(text, runs, false);
+                    return Some(wrap_text_align(el, parent_style));
                 }
                 let mut clean_text = String::new();
                 let mut clean_runs = Vec::new();
@@ -1042,20 +1353,14 @@ impl HtmlPreviewDocument {
                 if clean_text.is_empty() {
                     return None;
                 }
-                let mut st = StyledText::new(SharedString::from(clean_text));
-                if !clean_runs.is_empty() {
-                    st = st.with_highlights(clean_runs);
-                }
-                return Some(wrap_text_align(st.into_any_element(), parent_style));
+                let el = collector.build_text_element(clean_text, clean_runs, false);
+                return Some(wrap_text_align(el, parent_style));
             } else {
                 if text.is_empty() {
                     return None;
                 }
-                let mut st = StyledText::new(SharedString::from(text));
-                if !runs.is_empty() {
-                    st = st.with_highlights(runs);
-                }
-                return Some(wrap_text_align(st.into_any_element(), parent_style));
+                let el = collector.build_text_element(text, runs, false);
+                return Some(wrap_text_align(el, parent_style));
             }
         }
 
@@ -1080,6 +1385,7 @@ impl HtmlPreviewDocument {
                 render_version,
                 key_seed * 131 + offset,
                 &mut items,
+                collector,
             );
         }
         if items.is_empty() {
@@ -1128,6 +1434,7 @@ impl HtmlPreviewDocument {
         render_version: u64,
         key_seed: usize,
         out: &mut Vec<AnyElement>,
+        collector: &mut HtmlSegmentCollector,
     ) {
         let node = &self.nodes[idx];
         match &node.kind {
@@ -1141,12 +1448,13 @@ impl HtmlPreviewDocument {
                     return;
                 }
                 let transformed = transform_text(&collapsed, parent_style.text_transform);
+                let text_el = collector.build_text_element(transformed, Vec::new(), true);
                 out.push(
                     div()
                         .text_color(parent_style.color)
                         .text_size(px(parent_style.font_size))
                         .font_weight(parent_style.font_weight)
-                        .child(SharedString::from(transformed))
+                        .child(text_el)
                         .into_any_element(),
                 );
             }
@@ -1155,6 +1463,7 @@ impl HtmlPreviewDocument {
                     return;
                 }
                 if tag == "br" {
+                    collector.mark_block_break();
                     out.push(div().w_full().h(px(0.0)).into_any_element());
                     return;
                 }
@@ -1184,12 +1493,19 @@ impl HtmlPreviewDocument {
                 apply_box_style(&mut chip, &node.style, false);
                 apply_text_style(&mut chip, &node.style);
                 if let Some(url) = href {
+                    let suppress = collector.suppress_click_flag();
                     chip = chip.cursor_pointer().on_click(move |_ev, _win, cx| {
+                        if suppress.as_ref().is_some_and(|f| f.get()) {
+                            return;
+                        }
                         cx.stop_propagation();
                         let _ = open::that(&url);
                     });
                 }
-                chip = chip.child(SharedString::from(clean));
+                if !clean.is_empty() {
+                    let text_el = collector.build_text_element(clean, Vec::new(), true);
+                    chip = chip.child(text_el);
+                }
                 out.push(chip.into_any_element());
             }
         }
@@ -1294,6 +1610,7 @@ impl HtmlPreviewDocument {
         details_overrides: &HashMap<usize, bool>,
         on_toggle_details: &Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
         render_version: u64,
+        collector: &mut HtmlSegmentCollector,
     ) -> Option<AnyElement> {
         let node = &self.nodes[idx];
         if node.style.display == CssDisplay::None {
@@ -1346,6 +1663,7 @@ impl HtmlPreviewDocument {
                 details_overrides,
                 on_toggle_details,
                 render_version,
+                collector,
             ));
         }
 
@@ -1365,11 +1683,13 @@ impl HtmlPreviewDocument {
                 details_overrides,
                 on_toggle_details,
                 render_version,
+                collector,
             ));
         }
 
         // 5. Ordered / unordered list items `<li>`
         if tag == "li" {
+            collector.mark_block_break();
             let marker = self.list_marker_for(idx);
             let mut item = div().flex().items_start().gap(px(8.0)).w_full();
             apply_box_style(&mut item, &node.style, false);
@@ -1380,7 +1700,9 @@ impl HtmlPreviewDocument {
                 details_overrides,
                 on_toggle_details,
                 render_version,
+                collector,
             );
+            collector.mark_block_break();
             item = item
                 .child(
                     div()
@@ -1400,6 +1722,9 @@ impl HtmlPreviewDocument {
         }
 
         // 6. Standard container element (`div`, `main`, `header`, `section`, `article`, `h1..h6`, `p`, `blockquote`, `pre`, `footer`, etc.)
+        if node.style.is_block_like() {
+            collector.mark_block_break();
+        }
         let child_avail_w = compute_inner_width(&node.style, avail_w);
         let mut el = div().id(("html-el", (render_version as usize) ^ (idx * 97 + 13)));
 
@@ -1475,7 +1800,11 @@ impl HtmlPreviewDocument {
         if tag == "a"
             && let Some(href) = attrs.get("href").filter(|h| is_safe_link_href(h)).cloned()
         {
+            let suppress = collector.suppress_click_flag();
             el = el.cursor_pointer().on_click(move |_ev, _win, cx| {
+                if suppress.as_ref().is_some_and(|f| f.get()) {
+                    return;
+                }
                 cx.stop_propagation();
                 let _ = open::that(&href);
             });
@@ -1487,7 +1816,11 @@ impl HtmlPreviewDocument {
             details_overrides,
             on_toggle_details,
             render_version,
+            collector,
         );
+        if node.style.is_block_like() {
+            collector.mark_block_break();
+        }
         el = el.children(children);
 
         if center_auto {
@@ -1516,7 +1849,9 @@ impl HtmlPreviewDocument {
         details_overrides: &HashMap<usize, bool>,
         on_toggle_details: &Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
         render_version: u64,
+        collector: &mut HtmlSegmentCollector,
     ) -> AnyElement {
+        collector.mark_block_break();
         let node = &self.nodes[idx];
         let mut container = div().w_full().flex().flex_col();
         apply_box_style(&mut container, &node.style, false);
@@ -1545,9 +1880,10 @@ impl HtmlPreviewDocument {
                 details_overrides,
                 on_toggle_details,
                 render_version,
+                collector,
             )
         } else {
-            vec![div().child("Details").into_any_element()]
+            vec![collector.build_text_element("Details".to_string(), Vec::new(), false)]
         };
 
         let mut summary_row = div()
@@ -1562,7 +1898,11 @@ impl HtmlPreviewDocument {
             .cursor_pointer();
         apply_text_style(&mut summary_row, &summary_style);
         if let Some(cb) = on_toggle_details.clone() {
+            let suppress = collector.suppress_click_flag();
             summary_row = summary_row.on_click(move |_ev, win, cx| {
+                if suppress.as_ref().is_some_and(|f| f.get()) {
+                    return;
+                }
                 cx.stop_propagation();
                 cb(details_index, win, cx);
             });
@@ -1579,12 +1919,16 @@ impl HtmlPreviewDocument {
         container = container.child(summary_row);
 
         if is_open {
+            collector.mark_block_break();
             let mut body_box = div().w_full().flex().flex_col();
             for c in body_children {
                 match &self.nodes[c].kind {
                     DomNodeKind::Text(t) if !t.trim().is_empty() => {
-                        body_box =
-                            body_box.child(div().child(SharedString::from(t.trim().to_string())));
+                        body_box = body_box.child(collector.build_text_element(
+                            t.trim().to_string(),
+                            Vec::new(),
+                            false,
+                        ));
                     }
                     DomNodeKind::Element { .. } => {
                         if let Some(el) = self.render_element(
@@ -1593,6 +1937,7 @@ impl HtmlPreviewDocument {
                             details_overrides,
                             on_toggle_details,
                             render_version,
+                            collector,
                         ) {
                             body_box = body_box.child(el);
                         }
@@ -1602,6 +1947,7 @@ impl HtmlPreviewDocument {
             }
             container = container.child(body_box);
         }
+        collector.mark_block_break();
 
         container.into_any_element()
     }
@@ -1614,6 +1960,7 @@ impl HtmlPreviewDocument {
         details_overrides: &HashMap<usize, bool>,
         on_toggle_details: &Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
         render_version: u64,
+        collector: &mut HtmlSegmentCollector,
     ) -> AnyElement {
         let table_node = &self.nodes[table_idx];
         let mut table_el = div().w_full().flex().flex_col();
@@ -1654,6 +2001,7 @@ impl HtmlPreviewDocument {
         let cell_w = (avail_w / max_cols as f32).max(60.0);
 
         for row_idx in rows {
+            collector.mark_block_break();
             let row_node = &self.nodes[row_idx];
             let mut row_el = div().w_full().flex().items_stretch();
             apply_box_style(&mut row_el, &row_node.style, false);
@@ -1667,7 +2015,10 @@ impl HtmlPreviewDocument {
                 })
                 .collect();
 
-            for cell_idx in cells {
+            for (ci, cell_idx) in cells.into_iter().enumerate() {
+                if ci > 0 {
+                    collector.mark_cell_tab();
+                }
                 let cell_node = &self.nodes[cell_idx];
                 let mut cell_el = div().flex_1().min_w_0().flex().flex_col().justify_center();
                 match cell_node.style.text_align {
@@ -1683,6 +2034,7 @@ impl HtmlPreviewDocument {
                     details_overrides,
                     on_toggle_details,
                     render_version,
+                    collector,
                 );
                 cell_el = cell_el.children(children);
                 row_el = row_el.child(cell_el);
@@ -1690,6 +2042,7 @@ impl HtmlPreviewDocument {
 
             table_el = table_el.child(row_el);
         }
+        collector.mark_block_break();
 
         table_el.into_any_element()
     }
@@ -1728,6 +2081,628 @@ pub fn render_standalone_html_preview(
     }
     let doc = HtmlPreviewDocument::parse(content);
     Some(doc.render_to_gpui(render_version, 960.0, &HashMap::new(), None))
+}
+
+// ============================================================================
+// Interactive HTML Preview Text Selection (`TASK-179`)
+// ============================================================================
+
+/// Ordered position inside an HTML preview document's rendered text segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HtmlTextPos {
+    pub segment: usize,
+    pub byte_offset: usize,
+}
+
+/// One visual text segment emitted during HTML preview rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlTextSegment {
+    pub index: usize,
+    pub text: String,
+    pub separator_before: &'static str,
+}
+
+/// Painted text run recorded during GPUI `prepaint` for exact pointer hit-testing.
+#[derive(Clone)]
+struct HtmlPaintedRun {
+    segment_index: usize,
+    text: SharedString,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+}
+
+/// Interactive text selection state for standalone HTML Read preview.
+#[derive(Clone)]
+pub struct HtmlSelectionState {
+    pub segments: Vec<HtmlTextSegment>,
+    painted_runs: Rc<RefCell<Vec<HtmlPaintedRun>>>,
+    pub anchor: Option<HtmlTextPos>,
+    pub head: Option<HtmlTextPos>,
+    pub is_dragging: bool,
+    drag_start: Option<Point<Pixels>>,
+    suppress_next_click: Rc<Cell<bool>>,
+}
+
+impl Default for HtmlSelectionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HtmlSelectionState {
+    pub fn new() -> Self {
+        Self {
+            segments: Vec::new(),
+            painted_runs: Rc::new(RefCell::new(Vec::new())),
+            anchor: None,
+            head: None,
+            is_dragging: false,
+            drag_start: None,
+            suppress_next_click: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Clear selection, painted runs, and segments (used when opening a new document).
+    pub fn reset(&mut self) {
+        self.segments.clear();
+        self.painted_runs.borrow_mut().clear();
+        self.anchor = None;
+        self.head = None;
+        self.is_dragging = false;
+        self.drag_start = None;
+        self.suppress_next_click.set(false);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.is_dragging = false;
+        self.drag_start = None;
+    }
+
+    pub fn ordered_range(&self) -> Option<(HtmlTextPos, HtmlTextPos)> {
+        let (a, h) = (self.anchor?, self.head?);
+        if a == h {
+            None
+        } else if a < h {
+            Some((a, h))
+        } else {
+            Some((h, a))
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.ordered_range().is_some()
+    }
+
+    pub fn set_selection(&mut self, anchor: HtmlTextPos, head: HtmlTextPos) {
+        self.anchor = Some(anchor);
+        self.head = Some(head);
+    }
+
+    pub fn select_all(&mut self) {
+        let Some(last) = self.segments.last() else {
+            self.clear_selection();
+            return;
+        };
+        self.anchor = Some(HtmlTextPos {
+            segment: 0,
+            byte_offset: 0,
+        });
+        self.head = Some(HtmlTextPos {
+            segment: last.index,
+            byte_offset: last.text.len(),
+        });
+        self.is_dragging = false;
+    }
+
+    /// Extract the selected text with clean block newlines, table tabs, and inline spacing.
+    pub fn selected_text(&self) -> String {
+        let Some((start, end)) = self.ordered_range() else {
+            return String::new();
+        };
+        extract_html_selection_text(&self.segments, start, end)
+    }
+
+    pub fn begin_drag(&mut self, pos: Point<Pixels>, click_count: usize) {
+        self.suppress_next_click.set(false);
+        self.drag_start = Some(pos);
+        let Some(hit) = self.hit_test(pos) else {
+            self.clear_selection();
+            return;
+        };
+        if click_count >= 3 {
+            if let Some(seg) = self.segments.get(hit.segment) {
+                self.anchor = Some(HtmlTextPos {
+                    segment: hit.segment,
+                    byte_offset: 0,
+                });
+                self.head = Some(HtmlTextPos {
+                    segment: hit.segment,
+                    byte_offset: seg.text.len(),
+                });
+                self.is_dragging = false;
+                self.suppress_next_click.set(true);
+            }
+            return;
+        }
+        if click_count == 2 {
+            if let Some(seg) = self.segments.get(hit.segment)
+                && let Some(range) = html_word_range(&seg.text, hit.byte_offset)
+            {
+                self.anchor = Some(HtmlTextPos {
+                    segment: hit.segment,
+                    byte_offset: range.start,
+                });
+                self.head = Some(HtmlTextPos {
+                    segment: hit.segment,
+                    byte_offset: range.end,
+                });
+                self.is_dragging = false;
+                self.suppress_next_click.set(true);
+            }
+            return;
+        }
+        self.anchor = Some(hit);
+        self.head = Some(hit);
+        self.is_dragging = true;
+    }
+
+    pub fn update_drag(&mut self, pos: Point<Pixels>) -> bool {
+        if !self.is_dragging {
+            return false;
+        }
+        if let Some(start_pt) = self.drag_start {
+            let dx: f32 = (pos.x - start_pt.x).into();
+            let dy: f32 = (pos.y - start_pt.y).into();
+            if dx * dx + dy * dy >= 16.0 {
+                self.suppress_next_click.set(true);
+            }
+        }
+        let Some(hit) = self.hit_test(pos) else {
+            return false;
+        };
+        if self.head != Some(hit) {
+            self.head = Some(hit);
+            return true;
+        }
+        false
+    }
+
+    pub fn end_drag(&mut self) {
+        self.is_dragging = false;
+        self.drag_start = None;
+    }
+
+    fn hit_test(&self, point: Point<Pixels>) -> Option<HtmlTextPos> {
+        let runs = self.painted_runs.borrow();
+        if runs.is_empty() {
+            return None;
+        }
+        let run = runs
+            .iter()
+            .find(|r| r.bounds.contains(&point))
+            .or_else(|| {
+                runs.iter().min_by(|a, b| {
+                    let a_out = point.y < a.bounds.top() || point.y >= a.bounds.bottom();
+                    let b_out = point.y < b.bounds.top() || point.y >= b.bounds.bottom();
+                    a_out.cmp(&b_out).then_with(|| {
+                        let ad = html_dist_sq(point, a.bounds);
+                        let bd = html_dist_sq(point, b.bounds);
+                        ad.total_cmp(&bd)
+                    })
+                })
+            })?;
+        let idx = run
+            .layout
+            .index_for_position(point)
+            .unwrap_or_else(|ix| ix)
+            .min(run.text.len());
+        let clamped = html_floor_char_boundary(&run.text, idx);
+        Some(HtmlTextPos {
+            segment: run.segment_index,
+            byte_offset: clamped,
+        })
+    }
+}
+
+fn html_dist_sq(pt: Point<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let dx: f32 = (b.left() - pt.x).max(pt.x - b.right()).max(px(0.0)).into();
+    let dy: f32 = (b.top() - pt.y).max(pt.y - b.bottom()).max(px(0.0)).into();
+    dx * dx + dy * dy
+}
+
+fn html_floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn html_ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Word boundary helper for double-click selection inside rendered HTML.
+pub fn html_word_range(text: &str, offset: usize) -> Option<Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut pos = html_floor_char_boundary(text, offset);
+    if pos == text.len() {
+        pos = text.char_indices().last()?.0;
+    }
+    let ch = text[pos..].chars().next()?;
+    let classify = |c: char| -> u8 {
+        if c == '_' || c.is_alphanumeric() {
+            1
+        } else if c.is_whitespace() {
+            2
+        } else {
+            0
+        }
+    };
+    let kind = classify(ch);
+    let mut start = pos;
+    if kind != 0 {
+        for (i, c) in text[..pos].char_indices().rev() {
+            if classify(c) == kind {
+                start = i;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut end = pos + ch.len_utf8();
+    if kind != 0 {
+        for (rel, c) in text[end..].char_indices() {
+            if classify(c) == kind {
+                end = pos + ch.len_utf8() + rel + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    Some(start..end)
+}
+
+/// Extract clean copy text from an ordered range across `HtmlTextSegment`s.
+pub fn extract_html_selection_text(
+    segments: &[HtmlTextSegment],
+    start: HtmlTextPos,
+    end: HtmlTextPos,
+) -> String {
+    if segments.is_empty() || start >= end {
+        return String::new();
+    }
+    let mut out = String::new();
+    let last_idx = end.segment.min(segments.len() - 1);
+    for (seg_idx, seg) in segments
+        .iter()
+        .enumerate()
+        .take(last_idx + 1)
+        .skip(start.segment)
+    {
+        let s = if seg_idx == start.segment {
+            html_floor_char_boundary(&seg.text, start.byte_offset)
+        } else {
+            0
+        };
+        let e = if seg_idx == end.segment {
+            html_ceil_char_boundary(&seg.text, end.byte_offset)
+        } else {
+            seg.text.len()
+        };
+        if s >= e {
+            continue;
+        }
+        let slice = &seg.text[s..e];
+        if !out.is_empty() {
+            if !seg.separator_before.is_empty() {
+                out.push_str(seg.separator_before);
+            } else if !out.ends_with(char::is_whitespace) && !slice.starts_with(char::is_whitespace)
+            {
+                out.push(' ');
+            }
+        }
+        out.push_str(slice);
+    }
+    out
+}
+
+/// Sweep-merge base CSS inline `HighlightStyle` runs with an optional selection highlight layer
+/// so syntax/inline colors and font weights are preserved underneath the selection background.
+fn merge_html_highlights(
+    len: usize,
+    mut layers: Vec<(Range<usize>, HighlightStyle)>,
+    selection: Option<(Range<usize>, Hsla)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if let Some((sel_range, sel_bg)) = selection
+        && sel_range.start < sel_range.end
+    {
+        layers.push((
+            sel_range,
+            HighlightStyle {
+                background_color: Some(sel_bg),
+                ..Default::default()
+            },
+        ));
+    }
+    if layers.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    let mut events = Vec::with_capacity(layers.len() * 2 + 2);
+    for (ix, (range, _)) in layers.iter().enumerate() {
+        let s = range.start.min(len);
+        let e = range.end.min(len);
+        if s < e {
+            events.push((s, ix, true));
+            events.push((e, ix, false));
+        }
+    }
+    events.sort_unstable();
+    let mut active: [BTreeSet<usize>; 7] = Default::default();
+    let mut output = Vec::with_capacity(events.len() + 1);
+    let mut pos = 0usize;
+    let mut ev_ix = 0usize;
+    while pos < len {
+        while ev_ix < events.len() && events[ev_ix].0 == pos {
+            let (_, ix, entering) = events[ev_ix];
+            let st = &layers[ix].1;
+            let flags = [
+                st.color.is_some(),
+                st.background_color.is_some(),
+                st.font_weight.is_some(),
+                st.font_style.is_some(),
+                st.underline.is_some(),
+                st.strikethrough.is_some(),
+                st.fade_out.is_some(),
+            ];
+            for (field, is_set) in flags.into_iter().enumerate() {
+                if is_set {
+                    if entering {
+                        active[field].insert(ix);
+                    } else {
+                        active[field].remove(&ix);
+                    }
+                }
+            }
+            ev_ix += 1;
+        }
+        let next = events.get(ev_ix).map_or(len, |e| e.0);
+        if pos < next {
+            let mut merged = HighlightStyle::default();
+            if let Some(&ix) = active[0].last() {
+                merged.color = layers[ix].1.color;
+            }
+            if let Some(&ix) = active[1].last() {
+                merged.background_color = layers[ix].1.background_color;
+            }
+            if let Some(&ix) = active[2].last() {
+                merged.font_weight = layers[ix].1.font_weight;
+            }
+            if let Some(&ix) = active[3].last() {
+                merged.font_style = layers[ix].1.font_style;
+            }
+            if let Some(&ix) = active[4].last() {
+                merged.underline = layers[ix].1.underline;
+            }
+            if let Some(&ix) = active[5].last() {
+                merged.strikethrough = layers[ix].1.strikethrough;
+            }
+            if let Some(&ix) = active[6].last() {
+                merged.fade_out = layers[ix].1.fade_out;
+            }
+            if merged != HighlightStyle::default() {
+                output.push((pos..next, merged));
+            }
+        }
+        pos = next;
+    }
+    output
+}
+
+struct HtmlRenderSelectionCtx {
+    ordered_range: Option<(HtmlTextPos, HtmlTextPos)>,
+    painted_runs: Rc<RefCell<Vec<HtmlPaintedRun>>>,
+    suppress_next_click: Rc<Cell<bool>>,
+    selection_color: Hsla,
+}
+
+impl HtmlRenderSelectionCtx {
+    fn segment_range(&self, seg_idx: usize, text_len: usize) -> Option<Range<usize>> {
+        let (start, end) = self.ordered_range?;
+        if seg_idx < start.segment || seg_idx > end.segment || text_len == 0 {
+            return None;
+        }
+        let s = if seg_idx == start.segment {
+            start.byte_offset.min(text_len)
+        } else {
+            0
+        };
+        let e = if seg_idx == end.segment {
+            end.byte_offset.min(text_len)
+        } else {
+            text_len
+        };
+        (s < e).then_some(s..e)
+    }
+}
+
+struct HtmlSegmentCollector {
+    segments: Vec<HtmlTextSegment>,
+    pending_sep: &'static str,
+    render_ctx: Option<HtmlRenderSelectionCtx>,
+}
+
+impl HtmlSegmentCollector {
+    fn new(render_ctx: Option<HtmlRenderSelectionCtx>) -> Self {
+        Self {
+            segments: Vec::new(),
+            pending_sep: "",
+            render_ctx,
+        }
+    }
+
+    fn suppress_click_flag(&self) -> Option<Rc<Cell<bool>>> {
+        self.render_ctx
+            .as_ref()
+            .map(|ctx| ctx.suppress_next_click.clone())
+    }
+
+    fn mark_block_break(&mut self) {
+        if !self.segments.is_empty() {
+            self.pending_sep = "\n";
+        }
+    }
+
+    fn mark_cell_tab(&mut self) {
+        if !self.segments.is_empty() {
+            self.pending_sep = "\t";
+        }
+    }
+
+    fn push_segment(&mut self, text: String) -> usize {
+        let index = self.segments.len();
+        let sep = if index == 0 { "" } else { self.pending_sep };
+        self.pending_sep = "\n";
+        self.segments.push(HtmlTextSegment {
+            index,
+            text,
+            separator_before: sep,
+        });
+        index
+    }
+
+    fn push_inline_segment(&mut self, text: String) -> usize {
+        let index = self.segments.len();
+        let sep = if index == 0 { "" } else { self.pending_sep };
+        self.pending_sep = "";
+        self.segments.push(HtmlTextSegment {
+            index,
+            text,
+            separator_before: sep,
+        });
+        index
+    }
+
+    fn build_text_element(
+        &mut self,
+        text: String,
+        runs: Vec<(Range<usize>, HighlightStyle)>,
+        is_inline_sibling: bool,
+    ) -> AnyElement {
+        let seg_idx = if is_inline_sibling {
+            self.push_inline_segment(text.clone())
+        } else {
+            self.push_segment(text.clone())
+        };
+        let shared = SharedString::from(text);
+        if let Some(ctx) = &self.render_ctx {
+            let sel = ctx
+                .segment_range(seg_idx, shared.len())
+                .map(|r| (r, ctx.selection_color));
+            let merged = merge_html_highlights(shared.len(), runs, sel);
+            let mut st = StyledText::new(shared.clone());
+            if !merged.is_empty() {
+                st = st.with_highlights(merged);
+            }
+            SelectableHtmlText {
+                segment_index: seg_idx,
+                text: shared,
+                styled_text: st,
+                painted_runs: ctx.painted_runs.clone(),
+            }
+            .into_any_element()
+        } else {
+            let mut st = StyledText::new(shared);
+            if !runs.is_empty() {
+                st = st.with_highlights(runs);
+            }
+            st.into_any_element()
+        }
+    }
+}
+
+/// Custom GPUI text element that renders `StyledText` and registers its shaped `TextLayout`
+/// and exact screen `Bounds<Pixels>` for interactive click/drag HTML text selection.
+struct SelectableHtmlText {
+    segment_index: usize,
+    text: SharedString,
+    styled_text: StyledText,
+    painted_runs: Rc<RefCell<Vec<HtmlPaintedRun>>>,
+}
+
+impl IntoElement for SelectableHtmlText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SelectableHtmlText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::NamedInteger(
+            "html-sel-text".into(),
+            self.segment_index as u64,
+        ))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        self.styled_text.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.styled_text
+            .prepaint(id, inspector, bounds, &mut (), window, cx);
+        self.painted_runs.borrow_mut().push(HtmlPaintedRun {
+            segment_index: self.segment_index,
+            text: self.text.clone(),
+            layout: self.styled_text.layout().clone(),
+            bounds,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.styled_text
+            .paint(id, inspector, bounds, &mut (), &mut (), window, cx);
+    }
 }
 
 // ============================================================================
@@ -4141,5 +5116,97 @@ mod tests {
             resolve_grid_cols(two_col.style.grid_cols, 920.0, Some(16.0), 2),
             2
         );
+    }
+
+    #[test]
+    fn html_selection_segments_multi_block_table_cells_and_copy_formatting() {
+        let html = r#"<!doctype html>
+        <html>
+          <body>
+            <h1>Mission Report</h1>
+            <p>Status is <strong>nominal</strong> for <a href="https://example.com">Helios-7</a>.</p>
+            <ul>
+              <li>Alpha stage</li>
+              <li>Beta stage</li>
+            </ul>
+            <table>
+              <tr><th>Metric</th><th>Value</th></tr>
+              <tr><td>Power</td><td>94%</td></tr>
+            </table>
+            <pre><code>let ok = true;</code></pre>
+            <script>alert('never selectable')</script>
+          </body>
+        </html>"#;
+
+        let doc = HtmlPreviewDocument::parse(html);
+        let segments = doc.extract_selectable_segments(&HashMap::new());
+        assert!(
+            segments.len() >= 8,
+            "expected segments across heading, paragraph, list, table, code; got {segments:?}"
+        );
+
+        let mut sel = HtmlSelectionState::new();
+        sel.segments = segments.clone();
+        sel.select_all();
+        let all_text = sel.selected_text();
+
+        assert!(all_text.contains("Mission Report"));
+        assert!(all_text.contains("Status is nominal"));
+        assert!(all_text.contains("Helios-7"));
+        assert!(all_text.contains("Alpha stage\nBeta stage"));
+        assert!(all_text.contains("Metric\tValue"));
+        assert!(all_text.contains("Power\t94%"));
+        assert!(all_text.contains("let ok = true;"));
+        assert!(!all_text.contains("never selectable"));
+
+        // Sub-range spanning partial heading into table cell
+        let heading_idx = segments
+            .iter()
+            .position(|s| s.text == "Mission Report")
+            .unwrap();
+        let power_idx = segments.iter().position(|s| s.text == "Power").unwrap();
+        let partial = extract_html_selection_text(
+            &segments,
+            HtmlTextPos {
+                segment: heading_idx,
+                byte_offset: 8, // "Report"
+            },
+            HtmlTextPos {
+                segment: power_idx,
+                byte_offset: 5, // "Power"
+            },
+        );
+        assert!(partial.starts_with("Report\n"));
+        assert!(partial.ends_with("Power"));
+
+        // Double-click word range helper
+        let wr = html_word_range("Status is nominal", 12).expect("word range");
+        assert_eq!(&"Status is nominal"[wr], "nominal");
+    }
+
+    #[test]
+    fn html_selection_highlight_merge_preserves_inline_styles() {
+        let red: Hsla = rgb(0xff0000).into();
+        let sel_bg: Hsla = hsla(0.6, 0.7, 0.5, 0.35);
+        let base = vec![(
+            0..10,
+            HighlightStyle {
+                color: Some(red),
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        )];
+        let merged = merge_html_highlights(12, base, Some((4..12, sel_bg)));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].0, 0..4);
+        assert_eq!(merged[0].1.color, Some(red));
+        assert_eq!(merged[0].1.background_color, None);
+        assert_eq!(merged[1].0, 4..10);
+        assert_eq!(merged[1].1.color, Some(red));
+        assert_eq!(merged[1].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(merged[1].1.background_color, Some(sel_bg));
+        assert_eq!(merged[2].0, 10..12);
+        assert_eq!(merged[2].1.color, None);
+        assert_eq!(merged[2].1.background_color, Some(sel_bg));
     }
 }

@@ -32,7 +32,7 @@ use crate::editor::highlight::{
     collectives_highlighter_factory, resolve_language_for_path, syntect_language_token,
     uses_custom_highlighter,
 };
-use crate::editor::html_preview::HtmlPreviewDocument;
+use crate::editor::html_preview::{HtmlPreviewDocument, HtmlSelectionState};
 use crate::editor::markdown::{
     MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks,
     build_live_markdown_decorations_with_theme, build_markdown_text_view_cached,
@@ -44,6 +44,7 @@ use crate::editor::media_paste::{
     MediaEmbedKind, MediaEmbedSpec, extract_clipboard_media, extract_inline_media_embeds,
     resolve_media_embed_path, save_pasted_media,
 };
+use crate::editor::pdf_view::{PdfView, PdfViewEvent};
 use crate::editor::slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,
     apply_builtin_slash_command, apply_custom_template_insertion, detect_slash_query,
@@ -65,6 +66,7 @@ use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, Editor, EditorState, InputEvent, Paste as InputPaste,
     SelectAll as InputSelectAll, Textarea, TextareaState,
 };
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -154,6 +156,12 @@ pub fn available_modes_for(
             label: "View",
         }];
     }
+    if file_kind == DocumentFileKind::Pdf {
+        return vec![ModeButtonSpec {
+            mode: EditorMode::View,
+            label: "Read",
+        }];
+    }
     if file_kind == DocumentFileKind::TextSource {
         if is_html_file_path(path) {
             if read_only {
@@ -213,9 +221,10 @@ pub fn initial_mode_for_document(
         return EditorMode::View;
     }
     match file_kind {
-        DocumentFileKind::Image | DocumentFileKind::Audio | DocumentFileKind::Video => {
-            EditorMode::View
-        }
+        DocumentFileKind::Image
+        | DocumentFileKind::Audio
+        | DocumentFileKind::Video
+        | DocumentFileKind::Pdf => EditorMode::View,
         DocumentFileKind::TextSource => {
             if is_html_file_path(path) {
                 EditorMode::View
@@ -238,6 +247,7 @@ pub fn is_render_refresh_visible(
     }
     (file_kind == Some(DocumentFileKind::Markdown) && mode != EditorMode::EditSource)
         || is_html_preview_mode(file_kind, path, mode)
+        || file_kind == Some(DocumentFileKind::Pdf)
 }
 
 #[derive(Debug, Clone)]
@@ -1000,6 +1010,10 @@ pub struct EditorView {
     // Cached parsed HTML5 + embedded CSS document & interactive `<details>` open state
     html_preview_cache: Option<(u64, u64, HtmlPreviewDocument)>,
     html_details_open: HashMap<usize, bool>,
+    html_selection: HtmlSelectionState,
+    // Dedicated native PDF viewer (`TASK-179`)
+    pdf_view: Entity<PdfView>,
+    _pdf_view_subscription: Subscription,
     copy_reset_task: Option<Task<()>>,
 }
 
@@ -1100,6 +1114,23 @@ impl EditorView {
             },
         );
 
+        let pdf_view = cx.new(|cx| PdfView::new(window, cx));
+        let pdf_sub = cx.subscribe(
+            &pdf_view,
+            |_this, _pv, event: &PdfViewEvent, cx| match event {
+                PdfViewEvent::SearchInNotesRequested { query } => {
+                    cx.emit(EditorViewEvent::SearchInNotesRequested {
+                        query: query.clone(),
+                    });
+                }
+                PdfViewEvent::Notice { message } => {
+                    cx.emit(EditorViewEvent::Notice {
+                        message: message.clone(),
+                    });
+                }
+            },
+        );
+
         Self {
             focus_handle,
             block_list_state,
@@ -1149,6 +1180,9 @@ impl EditorView {
             copied_code_key: None,
             html_preview_cache: None,
             html_details_open: HashMap::new(),
+            html_selection: HtmlSelectionState::new(),
+            pdf_view,
+            _pdf_view_subscription: pdf_sub,
             copy_reset_task: None,
         }
     }
@@ -1195,6 +1229,7 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
+        self.html_selection.reset();
         self.html_scroll_handle = ScrollHandle::new();
 
         if file_kind.is_media() {
@@ -1216,9 +1251,18 @@ impl EditorView {
         self.block_list_state = list_state;
         self.block_list_measures_all = measures_all;
 
+        if file_kind == DocumentFileKind::Pdf {
+            if let Some(pdf_path) = self.file_path.clone() {
+                self.pdf_view
+                    .update(cx, |pv, cx| pv.open_path(pdf_path, cx));
+            }
+            cx.notify();
+            return;
+        }
+
         let lang = match file_kind {
             DocumentFileKind::Markdown => "markdown",
-            DocumentFileKind::TextSource => self
+            DocumentFileKind::TextSource | DocumentFileKind::Pdf => self
                 .file_path
                 .as_deref()
                 .map(resolve_language_for_path)
@@ -1319,6 +1363,7 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
+        self.html_selection.reset();
         self.rebuild_derived_state();
 
         self.sync_block_list_state(true, Some(prev_scroll));
@@ -1489,6 +1534,10 @@ impl EditorView {
         self.widget_subscriptions.clear();
         self.html_preview_cache = None;
         self.html_details_open.clear();
+        self.html_selection.reset();
+        if self.file_kind == DocumentFileKind::Pdf {
+            self.pdf_view.update(cx, |pv, cx| pv.reload_from_disk(cx));
+        }
         self.sync_block_list_state(true, Some(prev_scroll));
         cx.notify();
     }
@@ -3726,6 +3775,35 @@ impl EditorView {
             return;
         }
 
+        // Interactive HTML Read preview selection shortcuts (`Ctrl+C`, `Ctrl+A`, `Escape`)
+        if is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode) {
+            let key = event.keystroke.key.as_str();
+            let mods = &event.keystroke.modifiers;
+            let primary = mods.control || mods.platform;
+            if primary && !mods.alt {
+                if key == "c" {
+                    let selected = self.html_selection.selected_text();
+                    if !selected.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if key == "a" {
+                    self.html_selection.select_all();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if key == "escape" && self.html_selection.has_selection() {
+                self.html_selection.clear_selection();
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if self.read_only || self.mode == EditorMode::View {
             return;
         }
@@ -4044,17 +4122,35 @@ impl EditorView {
             }),
         )
         .on_action(cx.listener(|this, _: &InputCopy, window, cx| {
-            if let Some(text) = this.selected_text_for_action(window, cx)
+            let text =
+                if is_html_preview_mode(Some(this.file_kind), this.file_path.as_deref(), this.mode)
+                    && this.html_selection.has_selection()
+                {
+                    Some(this.html_selection.selected_text())
+                } else {
+                    this.selected_text_for_action(window, cx)
+                };
+            if let Some(text) = text
                 && !text.is_empty()
             {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         }))
         .on_action(cx.listener(|this, _: &ContentSearch, window, cx| {
-            let query = this
-                .selected_text_for_action(window, cx)
-                .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default();
+            let query =
+                if is_html_preview_mode(Some(this.file_kind), this.file_path.as_deref(), this.mode)
+                    && this.html_selection.has_selection()
+                {
+                    this.html_selection
+                        .selected_text()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    this.selected_text_for_action(window, cx)
+                        .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default()
+                };
             cx.emit(EditorViewEvent::SearchInNotesRequested { query });
         }))
         .on_action(cx.listener(|_this, _: &SaveDocument, _window, cx| {
@@ -4094,10 +4190,13 @@ impl Render for EditorView {
                 .into_any_element();
         }
 
+        let is_pdf = self.file_kind == DocumentFileKind::Pdf;
         let is_html_preview =
             is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode);
 
-        let main_surface: AnyElement = if is_html_preview {
+        let main_surface: AnyElement = if is_pdf {
+            self.pdf_view.clone().into_any_element()
+        } else if is_html_preview {
             let source_hash = {
                 use std::hash::{Hash as _, Hasher as _};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4111,6 +4210,7 @@ impl Render for EditorView {
             if needs_parse {
                 let parsed = HtmlPreviewDocument::parse(&self.source);
                 self.html_preview_cache = Some((self.render_version, source_hash, parsed));
+                self.html_selection.clear_selection();
             }
             let vp_w: f32 = window.viewport_size().width.into();
             let weak_self = cx.entity().downgrade();
@@ -4130,17 +4230,109 @@ impl Render for EditorView {
                             .copied()
                             .unwrap_or(default_open);
                         this.html_details_open.insert(details_idx, !current);
+                        this.html_selection.clear_selection();
                         cx.notify();
                     });
                 });
+            let selection_color = cx.theme().selection;
             let (_, _, doc) = self.html_preview_cache.as_ref().unwrap();
-            doc.render_to_gpui_with_scroll(
+            let preview_el = doc.render_to_gpui_with_selection(
                 self.render_version,
                 vp_w.max(360.0),
                 &self.html_details_open,
                 Some(on_toggle_details),
                 Some(&self.html_scroll_handle),
-            )
+                Some(&mut self.html_selection),
+                selection_color,
+            );
+            let weak_menu = cx.entity().downgrade();
+            div()
+                .id(("html-preview-interaction", self.render_version as usize))
+                .size_full()
+                .min_h_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        this.html_selection.begin_drag(ev.position, ev.click_count);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _window, cx| {
+                        if !this.html_selection.is_dragging {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.html_selection.end_drag();
+                            return;
+                        }
+                        if this.html_selection.update_drag(ev.position) {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &gpui_kit::MouseUpEvent, _window, _cx| {
+                        this.html_selection.end_drag();
+                    }),
+                )
+                .child(preview_el)
+                .context_menu(move |menu, _win, cx| {
+                    let (has_sel, selected_text) = weak_menu
+                        .read_with(cx, |this, _| {
+                            (
+                                this.html_selection.has_selection(),
+                                this.html_selection.selected_text(),
+                            )
+                        })
+                        .unwrap_or((false, String::new()));
+
+                    let weak_copy = weak_menu.clone();
+                    let weak_search = weak_menu.clone();
+                    let weak_all = weak_menu.clone();
+                    let query = selected_text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    menu.item(PopupMenuItem::new("Copy").disabled(!has_sel).on_click(
+                        move |_ev, _win, cx| {
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                let text = this.html_selection.selected_text();
+                                if !text.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            });
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("Search")
+                            .disabled(query.is_empty())
+                            .on_click(move |_ev, win, cx| {
+                                let q = query.clone();
+                                let weak = weak_search.clone();
+                                win.defer(cx, move |_win, cx| {
+                                    let _ = weak.update(cx, |_this, cx| {
+                                        cx.emit(EditorViewEvent::SearchInNotesRequested {
+                                            query: q,
+                                        });
+                                    });
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Select All").on_click(move |_ev, _win, cx| {
+                            let _ = weak_all.update(cx, |this, cx| {
+                                this.html_selection.select_all();
+                                cx.notify();
+                            });
+                        }),
+                    )
+                })
+                .into_any_element()
         } else if self.file_kind == DocumentFileKind::Markdown {
             match self.mode {
                 EditorMode::EditRender => self.render_write_live_surface(cx),
@@ -4151,7 +4343,9 @@ impl Render for EditorView {
             self.render_source_surface(cx)
         };
 
-        let scrollbar_el: Option<AnyElement> = if is_html_preview {
+        let scrollbar_el: Option<AnyElement> = if is_pdf {
+            None
+        } else if is_html_preview {
             Some(
                 div()
                     .absolute()
@@ -4192,7 +4386,7 @@ impl Render for EditorView {
 
         root.child(main_surface)
             .children(scrollbar_el)
-            .child(self.render_mode_switcher(cx))
+            .when(!is_pdf, |el| el.child(self.render_mode_switcher(cx)))
             .children(self.render_slash_popup(cx))
             .children(self.render_wikilink_preview_popover(cx))
             .into_any_element()
@@ -4238,6 +4432,21 @@ mod tests {
             ro_html.iter().map(|m| m.label).collect::<Vec<_>>(),
             vec!["Read"]
         );
+
+        let pdf_modes = available_modes_for(DocumentFileKind::Pdf, Some("spec.pdf"), false);
+        assert_eq!(
+            pdf_modes.iter().map(|m| m.label).collect::<Vec<_>>(),
+            vec!["Read"]
+        );
+        assert_eq!(
+            initial_mode_for_document(
+                DocumentFileKind::Pdf,
+                Some("spec.pdf"),
+                false,
+                EditorMode::EditRender
+            ),
+            EditorMode::View
+        );
     }
 
     #[test]
@@ -4271,6 +4480,11 @@ mod tests {
             Some(DocumentFileKind::TextSource),
             Some("main.rs"),
             EditorMode::EditSource
+        ));
+        assert!(is_render_refresh_visible(
+            Some(DocumentFileKind::Pdf),
+            Some("manual.pdf"),
+            EditorMode::View
         ));
     }
 

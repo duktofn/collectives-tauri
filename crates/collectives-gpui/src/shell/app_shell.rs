@@ -4418,7 +4418,8 @@ impl Render for CollectivesShellView {
                     self.open_file_kind,
                     self.open_file_path.as_deref(),
                     self.editor_mode,
-                ));
+                )
+                || self.open_file_kind == Some(DocumentFileKind::Pdf));
         let can_format = self.open_file_kind == Some(DocumentFileKind::TextSource)
             && !self.active_read_only
             && !is_html_preview_mode(

@@ -17,6 +17,7 @@ pub mod markdown;
 pub mod media;
 pub mod media_paste;
 pub mod media_playback;
+pub mod pdf_view;
 pub mod slash_menu;
 pub mod table;
 pub mod view;
@@ -48,7 +49,9 @@ pub use hscroll::{
     horizontal_fade_overlay,
 };
 pub use html_preview::{
-    HtmlPreviewDocument, parse_css_color, render_standalone_html_preview, sanitize_html_for_sandbox,
+    HtmlPreviewDocument, HtmlSelectionState, HtmlTextPos, HtmlTextSegment,
+    extract_html_selection_text, html_word_range, parse_css_color, render_standalone_html_preview,
+    sanitize_html_for_sandbox,
 };
 pub use markdown::{
     InlineFormattingSpan, InlineSpanKind, MarkdownBlock, MarkdownBlockKind, MarkdownTextViewHooks,
@@ -67,6 +70,11 @@ pub use media_playback::{
     AudioMetadata, AudioPlayerEngine, DecodedImageAsset, ImageZoomMode, PlaybackSnapshot,
     VideoFrameSnapshot, VideoPlayerEngine, decode_image_file, format_media_duration,
     probe_audio_metadata,
+};
+pub use pdf_view::{
+    PdfErrorKind, PdfPageTextLayer, PdfParsedMetadata, PdfRect, PdfSelection, PdfTextPos, PdfView,
+    PdfViewEvent, extract_pdf_page_text_layer, parse_pdf_metadata, rasterize_pdf_page_rgba,
+    rgba_to_render_image,
 };
 pub use slash_menu::{
     BuiltinSlashCommand, CustomTemplateEntry, SlashMenuItem, SlashMenuItemKind, SlashQuery,

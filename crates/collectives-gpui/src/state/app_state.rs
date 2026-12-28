@@ -944,6 +944,7 @@ impl AppStore {
                     DocumentFileKind::Image => "image".into(),
                     DocumentFileKind::Audio => "audio".into(),
                     DocumentFileKind::Video => "video".into(),
+                    DocumentFileKind::Pdf => "pdf".into(),
                 }),
                 had_utf8_bom: None,
                 line_ending: None,

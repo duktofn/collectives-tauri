@@ -129,6 +129,9 @@ pub fn can_insert_template_at(
     if read_only || range.start > range.end || range.end > text.len() {
         return false;
     }
+    if file_kind == DocumentFileKind::Pdf {
+        return false;
+    }
     if file_kind == DocumentFileKind::TextSource {
         return true;
     }

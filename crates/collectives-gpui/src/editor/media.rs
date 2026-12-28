@@ -188,7 +188,7 @@ impl MediaViewerView {
                 };
                 self.start_video_poll_task(cx);
             }
-            DocumentFileKind::Markdown | DocumentFileKind::TextSource => {
+            DocumentFileKind::Markdown | DocumentFileKind::TextSource | DocumentFileKind::Pdf => {
                 self.state = StandaloneMediaState::Empty;
             }
         }

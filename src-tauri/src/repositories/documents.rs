@@ -1,6 +1,7 @@
 use crate::safety_error::SafetyError;
 
 const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 fn unsupported_error(reason: &str, message: &str) -> SafetyError {
     SafetyError::new("unsupported_file", message).with_details(serde_json::json!({
@@ -142,6 +143,7 @@ fn decode_media_snapshot(
         crate::file_capabilities_generated::FileKind::Image => "image",
         crate::file_capabilities_generated::FileKind::Audio => "audio",
         crate::file_capabilities_generated::FileKind::Video => "video",
+        crate::file_capabilities_generated::FileKind::Pdf => "pdf",
         crate::file_capabilities_generated::FileKind::Markdown => "markdown",
         crate::file_capabilities_generated::FileKind::TextSource => "text-source",
     };
@@ -155,6 +157,79 @@ fn decode_media_snapshot(
     })
 }
 
+fn read_pdf_snapshot(path: &std::path::Path) -> Result<FileSnapshot, SafetyError> {
+    use std::io::Read;
+
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SafetyError::new("stale_read", format!("Failed to read file: {error}")).with_details(
+                serde_json::json!({
+                    "classification": "retryable",
+                    "reason": "absent_or_create_rename"
+                }),
+            )
+        } else {
+            unsupported_error(
+                "unreadable",
+                &format!("File metadata could not be read: {error}"),
+            )
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(unsupported_error(
+            "not_regular_file",
+            "Only regular files can be opened",
+        ));
+    }
+    if metadata.len() > MAX_PDF_BYTES {
+        return Err(unsupported_error(
+            "size",
+            "PDF file exceeds the 100 MiB limit",
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SafetyError::new("stale_read", format!("Failed to read file: {error}")).with_details(
+                serde_json::json!({
+                    "classification": "retryable",
+                    "reason": "absent_or_create_rename"
+                }),
+            )
+        } else {
+            unsupported_error("unreadable", &format!("File could not be read: {error}"))
+        }
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = file.take(MAX_PDF_BYTES + 1);
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|error| {
+            unsupported_error("unreadable", &format!("File could not be read: {error}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > MAX_PDF_BYTES {
+            return Err(unsupported_error(
+                "size",
+                "PDF file exceeds the 100 MiB limit",
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let token = hasher.finalize().to_hex().to_string();
+    Ok(FileSnapshot {
+        content: String::new(),
+        version_token: token,
+        file_kind: Some("pdf".into()),
+        had_utf8_bom: Some(false),
+        line_ending: Some("none".into()),
+        byte_size: Some(total_bytes),
+    })
+}
+
 fn decode_document_bytes(
     path: &std::path::Path,
     bytes: &[u8],
@@ -162,6 +237,17 @@ fn decode_document_bytes(
     let kind = file_kind(path)?;
     if kind.is_media() {
         return decode_media_snapshot(path, kind);
+    }
+    if kind == crate::file_capabilities_generated::FileKind::Pdf {
+        let token = blake3::hash(bytes).to_hex().to_string();
+        return Ok(FileSnapshot {
+            content: String::new(),
+            version_token: token,
+            file_kind: Some("pdf".into()),
+            had_utf8_bom: Some(false),
+            line_ending: Some("none".into()),
+            byte_size: Some(bytes.len() as u64),
+        });
     }
     if bytes.contains(&0) {
         return Err(unsupported_error("nul", "File contains NUL bytes"));
@@ -186,6 +272,7 @@ fn decode_document_bytes(
             crate::file_capabilities_generated::FileKind::Image => "image".into(),
             crate::file_capabilities_generated::FileKind::Audio => "audio".into(),
             crate::file_capabilities_generated::FileKind::Video => "video".into(),
+            crate::file_capabilities_generated::FileKind::Pdf => "pdf".into(),
         }),
         had_utf8_bom: Some(had_bom),
         line_ending: Some(line_ending(content_bytes).into()),
@@ -197,6 +284,9 @@ fn decode_document(path: &std::path::Path) -> Result<FileSnapshot, SafetyError> 
     let kind = file_kind(path)?;
     if kind.is_media() {
         return decode_media_snapshot(path, kind);
+    }
+    if kind == crate::file_capabilities_generated::FileKind::Pdf {
+        return read_pdf_snapshot(path);
     }
     decode_document_bytes(path, &read_document_bytes(path)?)
 }
@@ -499,6 +589,13 @@ fn write_file_with_cleanup(
     precondition: WritePrecondition,
     cleanup: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<DocumentWriteReceipt, SafetyError> {
+    if file_kind(std::path::Path::new(&path))? == crate::file_capabilities_generated::FileKind::Pdf
+    {
+        return Err(unsupported_error(
+            "read_only_binary",
+            "PDF files are read-only and cannot be overwritten as text",
+        ));
+    }
     let expected_token = match precondition {
         WritePrecondition::CreateNew => return create_file(path, content),
         WritePrecondition::Version { token } => token,
@@ -648,10 +745,17 @@ pub fn create_file(path: String, content: String) -> Result<DocumentWriteReceipt
     use std::path::Path;
 
     let destination = Path::new(&path);
-    if file_kind(destination)?.is_media() {
+    let kind = file_kind(destination)?;
+    if kind.is_media() {
         return Err(unsupported_error(
             "binary",
             "Media files cannot be created as text documents",
+        ));
+    }
+    if kind == crate::file_capabilities_generated::FileKind::Pdf {
+        return Err(unsupported_error(
+            "read_only_binary",
+            "PDF files cannot be created as plain text documents",
         ));
     }
     let parent = destination
@@ -1480,5 +1584,37 @@ mod media_document_tests {
             assert_eq!(write_err.code, "unsupported_file");
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod pdf_document_tests {
+    use super::*;
+
+    #[test]
+    fn read_file_handles_binary_pdf_without_utf8_decoding_and_blocks_text_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let pdf_path = root.path().join("sample.pdf");
+        // Include binary NUL & non-UTF8 bytes typical of compressed PDF streams.
+        let raw_bytes: &[u8] = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n\x00binary-stream\n%%EOF\n";
+        std::fs::write(&pdf_path, raw_bytes).unwrap();
+
+        let path_str = pdf_path.to_string_lossy().into_owned();
+        let snapshot = read_file(path_str.clone()).expect("PDF read_file must succeed");
+        assert_eq!(snapshot.file_kind.as_deref(), Some("pdf"));
+        assert!(snapshot.content.is_empty());
+        assert_eq!(snapshot.byte_size, Some(raw_bytes.len() as u64));
+        assert!(!snapshot.version_token.is_empty());
+
+        let write_err = write_file(
+            path_str,
+            "not allowed".into(),
+            WritePrecondition::Version {
+                token: snapshot.version_token,
+            },
+        )
+        .expect_err("overwriting PDF via text write_file must be refused");
+        assert_eq!(write_err.code, "unsupported_file");
+        assert_eq!(std::fs::read(&pdf_path).unwrap(), raw_bytes);
     }
 }

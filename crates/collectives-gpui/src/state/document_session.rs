@@ -194,11 +194,16 @@ impl DocumentSession {
         is_html_preview_mode(self.file_kind, self.open_file_path.as_deref(), self.mode)
     }
 
+    pub fn is_pdf(&self) -> bool {
+        self.file_kind == Some(DocumentFileKind::Pdf)
+    }
+
     pub fn is_render_mode(&self) -> bool {
         self.open_file_path.is_some()
             && ((self.file_kind == Some(DocumentFileKind::Markdown)
                 && self.mode != EditorMode::EditSource)
-                || self.is_html_preview())
+                || self.is_html_preview()
+                || self.is_pdf())
     }
 
     pub fn save_status(&self) -> SaveStatusKind {
@@ -266,9 +271,12 @@ impl DocumentSession {
             return EditorMode::View;
         }
         match file_kind {
-            Some(DocumentFileKind::Image | DocumentFileKind::Audio | DocumentFileKind::Video) => {
-                EditorMode::View
-            }
+            Some(
+                DocumentFileKind::Image
+                | DocumentFileKind::Audio
+                | DocumentFileKind::Video
+                | DocumentFileKind::Pdf,
+            ) => EditorMode::View,
             Some(DocumentFileKind::TextSource) => {
                 if is_html_file_path(Some(path)) {
                     EditorMode::View
@@ -280,9 +288,11 @@ impl DocumentSession {
         }
     }
 
-    /// Enforce mode transition rules for Markdown, standalone HTML, text-source, media, and read-only files.
+    /// Enforce mode transition rules for Markdown, standalone HTML, PDF, media, text-source, and read-only files.
     pub fn set_mode(&mut self, mode: EditorMode) -> bool {
-        if self.file_kind.is_some_and(DocumentFileKind::is_media) {
+        if self.file_kind.is_some_and(DocumentFileKind::is_media)
+            || self.file_kind == Some(DocumentFileKind::Pdf)
+        {
             if mode != EditorMode::View {
                 return false;
             }
@@ -430,14 +440,15 @@ impl DocumentSession {
             .as_deref()
             .and_then(DocumentFileKind::from_wire)
             .or_else(|| DocumentFileKind::classify_path(path));
-        let next_mode = self.initial_mode_for(path, next_file_kind, read_only);
+        let effective_read_only = read_only || next_file_kind == Some(DocumentFileKind::Pdf);
+        let next_mode = self.initial_mode_for(path, next_file_kind, effective_read_only);
 
         self.open_file_path = Some(path.to_string());
         self.open_entry_id = entry_id;
         self.open_file_content = snapshot.content.clone();
         self.current_content = snapshot.content;
         self.is_dirty = false;
-        self.is_read_only = read_only;
+        self.is_read_only = effective_read_only;
         self.mode = next_mode;
         self.is_saving = false;
         self.version_token = snapshot.version_token;
@@ -1099,7 +1110,9 @@ impl DocumentSession {
         self.current_content = draft.content.clone();
         self.is_dirty = draft.content != disk_content;
         self.is_read_only = false;
-        self.mode = if next_file_kind == Some(DocumentFileKind::TextSource) {
+        self.mode = if next_file_kind == Some(DocumentFileKind::Pdf) {
+            EditorMode::View
+        } else if next_file_kind == Some(DocumentFileKind::TextSource) {
             if is_html_file_path(Some(&draft.path)) {
                 EditorMode::View
             } else {
@@ -1444,5 +1457,35 @@ mod tests {
         );
         session.dismiss_save_notice();
         assert_eq!(session.save_status(), SaveStatusKind::Saved);
+    }
+
+    #[test]
+    fn opening_pdf_sets_read_only_view_mode_without_utf8_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            BackendRuntime::initialize(AppPaths::from_root(dir.path().join("app"))).unwrap();
+        let pdf_path = dir.path().join("guide.pdf");
+        let raw_bytes: &[u8] = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n\x00stream\n%%EOF\n";
+        std::fs::write(&pdf_path, raw_bytes).unwrap();
+
+        let mut session = DocumentSession::new();
+        let opened = session
+            .open_file(
+                &runtime.services,
+                &runtime.ui_state_store,
+                &pdf_path.to_string_lossy(),
+                Some("pdf-entry-1".into()),
+                false,
+            )
+            .expect("opening PDF in DocumentSession must succeed");
+        assert!(opened);
+        assert_eq!(session.file_kind, Some(DocumentFileKind::Pdf));
+        assert!(session.is_pdf());
+        assert!(session.is_read_only);
+        assert_eq!(session.mode, EditorMode::View);
+        assert!(session.current_content.is_empty());
+        assert!(!session.set_mode(EditorMode::EditSource));
+        assert!(!session.set_mode(EditorMode::EditRender));
+        assert!(session.set_mode(EditorMode::View));
     }
 }

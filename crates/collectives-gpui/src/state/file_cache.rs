@@ -220,6 +220,7 @@ impl CollectionFileCache {
                     DocumentFileKind::Image => "image".into(),
                     DocumentFileKind::Audio => "audio".into(),
                     DocumentFileKind::Video => "video".into(),
+                    DocumentFileKind::Pdf => "pdf".into(),
                 });
             }
             entry.byte_size = byte_size;
@@ -530,6 +531,9 @@ fn default_worker_count() -> usize {
 }
 
 fn snapshot_byte_size(snapshot: &FileSnapshot) -> u64 {
+    if snapshot.file_kind.as_deref() == Some("pdf") {
+        return snapshot.content.len() as u64;
+    }
     snapshot
         .byte_size
         .unwrap_or(snapshot.content.len() as u64)

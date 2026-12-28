@@ -8,21 +8,26 @@ pub enum FileKind {
     Image,
     Audio,
     Video,
+    Pdf,
 }
 
 impl FileKind {
     pub const fn is_media(self) -> bool {
         matches!(self, Self::Image | Self::Audio | Self::Video)
     }
+
+    pub const fn is_binary(self) -> bool {
+        matches!(self, Self::Image | Self::Audio | Self::Video | Self::Pdf)
+    }
 }
 
 pub const FILE_CAPABILITIES_VERSION: &str = "file-capabilities.v1";
 pub const MEDIA_EXTENSIONS: &[&str] = &["png", "webp", "jpeg", "jpg", "gif", "mp4", "mp3", "wav"];
 pub const FILE_PICKER_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "txt", "cs", "json", "jsonc", "toml", "yaml", "yml", "xml", "html", "htm",
-    "js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "css", "scss", "sass", "less", "uss",
-    "rs", "py", "java", "kt", "kts", "swift", "dart", "c", "h", "cpp", "cc", "cxx", "hpp", "hh",
-    "go", "rb", "php", "lua", "r", "scala", "hs", "ex", "exs", "zig", "gd", "hlsl", "hlsli",
+    "md", "markdown", "txt", "pdf", "cs", "json", "jsonc", "toml", "yaml", "yml", "xml", "html",
+    "htm", "js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "css", "scss", "sass", "less",
+    "uss", "rs", "py", "java", "kt", "kts", "swift", "dart", "c", "h", "cpp", "cc", "cxx", "hpp",
+    "hh", "go", "rb", "php", "lua", "r", "scala", "hs", "ex", "exs", "zig", "gd", "hlsl", "hlsli",
     "glsl", "vert", "frag", "comp", "wgsl", "shader", "cginc", "svelte", "vue", "astro", "graphql",
     "gql", "tf", "tfvars", "hcl", "nix", "prisma", "sol", "sh", "bash", "zsh", "fish", "ps1",
     "psm1", "psd1", "bat", "cmd", "sql", "diff", "patch", "proto", "cmake", "mk", "csproj", "xaml",
@@ -34,6 +39,7 @@ pub fn classify_extension(extension: &str) -> Option<FileKind> {
     match extension.to_ascii_lowercase().as_str() {
         "md" => Some(FileKind::Markdown),
         "markdown" => Some(FileKind::Markdown),
+        "pdf" => Some(FileKind::Pdf),
         "txt" => Some(FileKind::TextSource),
         "cs" => Some(FileKind::TextSource),
         "json" => Some(FileKind::TextSource),
