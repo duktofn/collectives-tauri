@@ -54,6 +54,7 @@ use crate::types::{
     DocumentFileKind, EditorMode, OutlineHeading, ThemeTokens, WikiLinkFragment, is_html_file_path,
     is_html_preview_mode,
 };
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy as InputCopy, Cut as InputCut, Editor, EditorState, InputEvent, Paste as InputPaste,
@@ -63,16 +64,19 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, div, list, prelude::FluentBuilder as _, px, relative, transparent_black,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity,
+    EventEmitter, FocusHandle, Focusable, Font, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextRun, Window, div, list,
+    point, prelude::FluentBuilder as _, px, relative, transparent_black,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -319,6 +323,584 @@ pub fn interpolate_list_scroll(
     (ix, frac_px)
 }
 
+/// Compute the exact clamped pixel Y scroll destination for an Outline jump so the
+/// animation never overshoots past the document bottom (`max_scroll_y`) and snaps back.
+pub fn compute_clamped_scroll_target_y(
+    raw_item_top_y: f32,
+    max_scroll_y: f32,
+    top_margin_px: f32,
+) -> f32 {
+    let desired = (raw_item_top_y - top_margin_px).max(0.0);
+    desired.clamp(0.0, max_scroll_y.max(0.0))
+}
+
+/// Monotonically interpolate a pixel-space scroll Y coordinate from `start_y` to `target_y`
+/// with cubic ease-out and strict clamping to `[min(start_y, target_y), max(start_y, target_y)]`
+/// so smooth scrolling NEVER overshoots or snaps back.
+pub fn interpolate_scroll_y(start_y: f32, target_y: f32, t: f32) -> f32 {
+    let eased = smooth_scroll_ease_out(t);
+    if eased >= 1.0 {
+        return target_y;
+    }
+    let y = start_y + (target_y - start_y) * eased;
+    let lo = start_y.min(target_y);
+    let hi = start_y.max(target_y);
+    y.clamp(lo, hi)
+}
+
+/// Compute the UTF-8 byte range of the visible heading title inside a raw heading block
+/// (excluding leading `# ` ATX hashes and optional closing ` ##` hashes).
+pub fn heading_title_range_in_block(raw_block: &str) -> Range<usize> {
+    if raw_block.is_empty() {
+        return 0..0;
+    }
+    let first_line_end = raw_block
+        .find('\n')
+        .map(|nl| {
+            if nl > 0 && raw_block.as_bytes()[nl - 1] == b'\r' {
+                nl - 1
+            } else {
+                nl
+            }
+        })
+        .unwrap_or(raw_block.len());
+    let line = &raw_block[..first_line_end];
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let hash_start = i;
+    while i < bytes.len() && bytes[i] == b'#' && (i - hash_start) < 6 {
+        i += 1;
+    }
+    if i > hash_start && (i == bytes.len() || bytes[i] == b' ' || bytes[i] == b'\t') {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        // Strip optional ATX closing hash sequence (` ##`) preceded by whitespace
+        let mut end = line.len();
+        let trimmed_end = line[..end].trim_end_matches([' ', '\t']).len();
+        let without_hashes = line[..trimmed_end].trim_end_matches('#').len();
+        if without_hashes < trimmed_end
+            && (without_hashes == i
+                || matches!(
+                    line.as_bytes().get(without_hashes.saturating_sub(1)),
+                    Some(b' ' | b'\t')
+                ))
+        {
+            end = line[..without_hashes].trim_end_matches([' ', '\t']).len();
+        } else {
+            end = trimmed_end;
+        }
+        let start = i.min(end);
+        return clamp_char_boundary(raw_block, start)..clamp_char_boundary(raw_block, end);
+    }
+
+    // Setext heading or plain line fallback: select the trimmed first line
+    let lead = line.len() - line.trim_start().len();
+    let tail = line.trim_end().len();
+    let start = lead.min(tail);
+    clamp_char_boundary(raw_block, start)..clamp_char_boundary(raw_block, tail)
+}
+
+/// Mapping between the visible rendered text of an inactive Markdown block and exact
+/// UTF-8 char-boundary byte offsets in the block's raw Markdown source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualMarkdownMap {
+    pub visible_text: String,
+    /// Sorted `(visible_byte_offset, raw_source_byte_offset)` pairs for every char boundary,
+    /// ending with `(visible_text.len(), end_raw_offset)`.
+    pub char_map: Vec<(usize, usize)>,
+}
+
+impl VisualMarkdownMap {
+    /// Map a UTF-8 byte offset inside `self.visible_text` to the corresponding char-boundary
+    /// byte offset inside the raw Markdown block source.
+    pub fn raw_offset_for_visible(&self, visible_offset: usize) -> usize {
+        if self.char_map.is_empty() {
+            return 0;
+        }
+        match self
+            .char_map
+            .binary_search_by_key(&visible_offset, |&(vis, _)| vis)
+        {
+            Ok(idx) => self.char_map[idx].1,
+            Err(0) => self.char_map[0].1,
+            Err(idx) if idx >= self.char_map.len() => self.char_map.last().unwrap().1,
+            Err(idx) => self.char_map[idx - 1].1,
+        }
+    }
+}
+
+fn find_inline_closing(s: &str, delim: &str, require_word_boundary: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let dlen = delim.len();
+    let mut pos = 0usize;
+    while pos + dlen <= bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos += 2;
+            continue;
+        }
+        if s[pos..].starts_with(delim) && pos > 0 {
+            if require_word_boundary {
+                let after_ok = s[pos + dlen..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                if !after_ok {
+                    pos += dlen;
+                    continue;
+                }
+            }
+            return Some(pos);
+        }
+        let ch = s[pos..].chars().next()?;
+        pos += ch.len_utf8();
+    }
+    None
+}
+
+fn append_literal_mapped(
+    slice: &str,
+    base_offset: usize,
+    visible: &mut String,
+    map: &mut Vec<(usize, usize)>,
+) {
+    for (rel, ch) in slice.char_indices() {
+        map.push((visible.len(), base_offset + rel));
+        visible.push(ch);
+    }
+}
+
+fn append_inline_visible(
+    raw: &str,
+    base_offset: usize,
+    visible: &mut String,
+    map: &mut Vec<(usize, usize)>,
+) {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let b = bytes[i];
+
+        // Backslash escape for ASCII punctuation (`\*`, `\[`, etc.)
+        if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            let ch = bytes[i + 1] as char;
+            map.push((visible.len(), base_offset + i + 1));
+            visible.push(ch);
+            i += 2;
+            continue;
+        }
+
+        // Inline code span (`` `code` `` or ```` ``code`` ````)
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            let after_open = i + ticks;
+            let delim = &raw[i..after_open];
+            if let Some(close_rel) = raw[after_open..].find(delim)
+                && close_rel > 0
+            {
+                let inner = &raw[after_open..after_open + close_rel];
+                append_literal_mapped(inner, base_offset + after_open, visible, map);
+                i = after_open + close_rel + ticks;
+                continue;
+            }
+        }
+
+        // WikiLink `[[Target|Alias]]` or `[[Target]]`
+        if rest.starts_with("[[")
+            && let Some(close_rel) = raw[i + 2..].find("]]")
+        {
+            let inner = &raw[i + 2..i + 2 + close_rel];
+            if !inner.is_empty() && !inner.contains('\n') {
+                if let Some(pipe_rel) = inner.find('|') {
+                    let alias = &inner[pipe_rel + 1..];
+                    append_literal_mapped(alias, base_offset + i + 2 + pipe_rel + 1, visible, map);
+                } else {
+                    append_literal_mapped(inner, base_offset + i + 2, visible, map);
+                }
+                i += 2 + close_rel + 2;
+                continue;
+            }
+        }
+
+        // Markdown image `![alt](url)` or link `[label](url)`
+        if (b == b'!' && rest.starts_with("![")) || b == b'[' {
+            let open_bracket = if b == b'!' { i + 1 } else { i };
+            if let Some(close_bracket_rel) = raw[open_bracket + 1..].find("](") {
+                let close_bracket = open_bracket + 1 + close_bracket_rel;
+                if let Some(close_paren_rel) = raw[close_bracket + 2..].find(')') {
+                    let label = &raw[open_bracket + 1..close_bracket];
+                    append_inline_visible(label, base_offset + open_bracket + 1, visible, map);
+                    i = close_bracket + 2 + close_paren_rel + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Emphasis / strong / strikethrough (`***`, `___`, `**`, `__`, `~~`, `*`, `_`)
+        let mut matched_delim = false;
+        for &(delim, word_bound) in &[
+            ("***", false),
+            ("___", true),
+            ("**", false),
+            ("__", true),
+            ("~~", false),
+            ("*", false),
+            ("_", true),
+        ] {
+            if rest.starts_with(delim) {
+                let prev_ok = !word_bound
+                    || raw[..i]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric());
+                if prev_ok
+                    && let Some(close_rel) =
+                        find_inline_closing(&raw[i + delim.len()..], delim, word_bound)
+                {
+                    let inner_start = i + delim.len();
+                    let inner = &raw[inner_start..inner_start + close_rel];
+                    append_inline_visible(inner, base_offset + inner_start, visible, map);
+                    i = inner_start + close_rel + delim.len();
+                    matched_delim = true;
+                    break;
+                }
+            }
+        }
+        if matched_delim {
+            continue;
+        }
+
+        // Ordinary UTF-8 character
+        let ch = rest.chars().next().unwrap();
+        map.push((visible.len(), base_offset + i));
+        visible.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Strip leading list marker (`- `, `* `, `+ `, `1. `, `1) `) and optional task checkbox
+/// (`[ ] ` / `[x] `) from a list item line, returning the byte offset where item text begins.
+fn list_item_text_start_in_line(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') {
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+    } else {
+        let digit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > digit_start && i < bytes.len() && matches!(bytes[i], b'.' | b')') {
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+        } else {
+            return digit_start;
+        }
+    }
+
+    // Optional GFM task list checkbox `[ ] ` / `[x] ` / `[X] `
+    if i + 3 <= bytes.len()
+        && bytes[i] == b'['
+        && matches!(bytes[i + 1], b' ' | b'x' | b'X')
+        && bytes[i + 2] == b']'
+        && (i + 3 == bytes.len() || matches!(bytes[i + 3], b' ' | b'\t'))
+    {
+        i += 3;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Strip leading blockquote markers (`> `, `> > `) from a line, returning the byte offset
+/// where the quoted content begins.
+fn blockquote_text_start_in_line(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    loop {
+        let mut j = i;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'>' {
+            j += 1;
+            if j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            i = j;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Build a bidirectional visual-to-raw-source character map for an inactive rendered Markdown block.
+pub fn build_visual_markdown_map(raw_block: &str, kind: &MarkdownBlockKind) -> VisualMarkdownMap {
+    let mut visible = String::with_capacity(raw_block.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(raw_block.len() + 1);
+
+    match kind {
+        MarkdownBlockKind::Heading { .. } => {
+            let title_range = heading_title_range_in_block(raw_block);
+            append_inline_visible(
+                &raw_block[title_range.clone()],
+                title_range.start,
+                &mut visible,
+                &mut map,
+            );
+            map.push((visible.len(), title_range.end));
+            VisualMarkdownMap {
+                visible_text: visible,
+                char_map: map,
+            }
+        }
+        MarkdownBlockKind::ListItem { indent_spaces } => {
+            let lines = crate::editor::commands::all_line_bounds(raw_block);
+            let mut end_raw = raw_block.len();
+            for (line_ix, &(ls, le)) in lines.iter().enumerate() {
+                if line_ix > 0 {
+                    map.push((visible.len(), ls.saturating_sub(1)));
+                    visible.push('\n');
+                }
+                let line = &raw_block[ls..le];
+                let rel_start = if line_ix == 0 {
+                    list_item_text_start_in_line(line)
+                } else {
+                    line.bytes()
+                        .take(indent_spaces + 2)
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count()
+                };
+                append_inline_visible(&line[rel_start..], ls + rel_start, &mut visible, &mut map);
+                end_raw = le;
+            }
+            map.push((visible.len(), end_raw));
+            VisualMarkdownMap {
+                visible_text: visible,
+                char_map: map,
+            }
+        }
+        MarkdownBlockKind::Blockquote { .. } => {
+            let lines = crate::editor::commands::all_line_bounds(raw_block);
+            let mut end_raw = raw_block.len();
+            for (line_ix, &(ls, le)) in lines.iter().enumerate() {
+                if line_ix > 0 {
+                    map.push((visible.len(), ls.saturating_sub(1)));
+                    visible.push('\n');
+                }
+                let line = &raw_block[ls..le];
+                let rel_start = blockquote_text_start_in_line(line);
+                append_inline_visible(&line[rel_start..], ls + rel_start, &mut visible, &mut map);
+                end_raw = le;
+            }
+            map.push((visible.len(), end_raw));
+            VisualMarkdownMap {
+                visible_text: visible,
+                char_map: map,
+            }
+        }
+        MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => {
+            let lines = crate::editor::commands::all_line_bounds(raw_block);
+            let is_closed = match kind {
+                MarkdownBlockKind::FencedCode { closed, .. } => *closed,
+                MarkdownBlockKind::Frontmatter => lines.len() >= 2,
+                _ => false,
+            };
+            let body_lines = if lines.len() >= 2 && is_closed {
+                &lines[1..lines.len() - 1]
+            } else if lines.len() >= 2 {
+                &lines[1..]
+            } else {
+                &lines[..]
+            };
+            let mut end_raw = body_lines
+                .first()
+                .map(|&(ls, _)| ls)
+                .unwrap_or(raw_block.len());
+            for (line_ix, &(ls, le)) in body_lines.iter().enumerate() {
+                if line_ix > 0 {
+                    map.push((visible.len(), ls.saturating_sub(1)));
+                    visible.push('\n');
+                }
+                append_literal_mapped(&raw_block[ls..le], ls, &mut visible, &mut map);
+                end_raw = le;
+            }
+            map.push((visible.len(), end_raw));
+            VisualMarkdownMap {
+                visible_text: visible,
+                char_map: map,
+            }
+        }
+        _ => {
+            let lines = crate::editor::commands::all_line_bounds(raw_block);
+            let mut end_raw = raw_block.len();
+            for (line_ix, &(ls, le)) in lines.iter().enumerate() {
+                if line_ix > 0 {
+                    map.push((visible.len(), ls.saturating_sub(1)));
+                    visible.push('\n');
+                }
+                append_inline_visible(&raw_block[ls..le], ls, &mut visible, &mut map);
+                end_raw = le;
+            }
+            map.push((visible.len(), end_raw));
+            VisualMarkdownMap {
+                visible_text: visible,
+                char_map: map,
+            }
+        }
+    }
+}
+
+/// Kind of entry in the editor right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorContextMenuItemKind {
+    Search,
+    Cut,
+    Copy,
+    Paste,
+    SaveTemplate,
+    SelectAll,
+    Separator,
+    HeadingSubmenu,
+    Table,
+    ChartSubmenu,
+}
+
+/// Pure, testable specification of an editor right-click context menu entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorContextMenuItemSpec {
+    pub label: &'static str,
+    pub disabled: bool,
+    pub kind: EditorContextMenuItemKind,
+}
+
+/// Build the structured right-click context menu items for the editor.
+///
+/// When `has_selection` is true, surfaces **Search**, **Cut**, **Copy**, **Paste**
+/// directly at the top of the menu in that exact order, disabling mutating actions
+/// (`Cut`, `Paste`) in read-only / Read mode while keeping `Search` and `Copy` enabled.
+pub fn build_context_menu_spec(
+    has_selection: bool,
+    editable: bool,
+    is_md_editable: bool,
+) -> Vec<EditorContextMenuItemSpec> {
+    let mut items = Vec::new();
+    if has_selection {
+        items.push(EditorContextMenuItemSpec {
+            label: "Search",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Search,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Cut",
+            disabled: !editable,
+            kind: EditorContextMenuItemKind::Cut,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Copy",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Copy,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Paste",
+            disabled: !editable,
+            kind: EditorContextMenuItemKind::Paste,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Separator,
+        });
+        if editable {
+            items.push(EditorContextMenuItemSpec {
+                label: "Save selection as new template",
+                disabled: false,
+                kind: EditorContextMenuItemKind::SaveTemplate,
+            });
+        }
+        items.push(EditorContextMenuItemSpec {
+            label: "Select All",
+            disabled: false,
+            kind: EditorContextMenuItemKind::SelectAll,
+        });
+    } else {
+        items.push(EditorContextMenuItemSpec {
+            label: "Search in notes",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Search,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Save selection as new template",
+            disabled: true,
+            kind: EditorContextMenuItemKind::SaveTemplate,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Copy",
+            disabled: true,
+            kind: EditorContextMenuItemKind::Copy,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Cut",
+            disabled: true,
+            kind: EditorContextMenuItemKind::Cut,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Paste",
+            disabled: !editable,
+            kind: EditorContextMenuItemKind::Paste,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Separator,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Select All",
+            disabled: false,
+            kind: EditorContextMenuItemKind::SelectAll,
+        });
+    }
+
+    if editable {
+        items.push(EditorContextMenuItemSpec {
+            label: "",
+            disabled: false,
+            kind: EditorContextMenuItemKind::Separator,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Heading",
+            disabled: !is_md_editable,
+            kind: EditorContextMenuItemKind::HeadingSubmenu,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Table",
+            disabled: !is_md_editable,
+            kind: EditorContextMenuItemKind::Table,
+        });
+        items.push(EditorContextMenuItemSpec {
+            label: "Chart",
+            disabled: !is_md_editable,
+            kind: EditorContextMenuItemKind::ChartSubmenu,
+        });
+    }
+
+    items
+}
+
 /// Primary GPUI Editor view hosting real-time Markdown Write (`EditRender`),
 /// Markdown Read (`View`), Source/Code (`EditSource`), and standalone HTML Preview (`View`).
 pub struct EditorView {
@@ -350,6 +932,14 @@ pub struct EditorView {
     active_block_index: Option<usize>,
     active_block_last_cursor: usize,
     suppress_editor_sync: bool,
+    /// Last prepainted screen bounds of each inactive rendered Markdown `TextView` block
+    /// (used to hit-test the very first click into an exact character byte offset in Write mode).
+    rendered_block_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Target block highlighted by an Outline jump (kept highlighted in Read mode and while gliding).
+    highlighted_outline_block: Option<usize>,
+    /// Cached `TextSelection` text captured right when the right-click context menu opens on
+    /// rendered `TextView` blocks (Read mode or inactive Write blocks).
+    last_rendered_selection: Option<String>,
 
     // Cached interactive block widgets (keyed by block start byte)
     table_widgets: HashMap<usize, Entity<InteractiveTableWidget>>,
@@ -504,6 +1094,9 @@ impl EditorView {
             active_block_index: None,
             active_block_last_cursor: 0,
             suppress_editor_sync: false,
+            rendered_block_bounds: Rc::new(RefCell::new(HashMap::new())),
+            highlighted_outline_block: None,
+            last_rendered_selection: None,
             table_widgets: HashMap::new(),
             chart_widgets: HashMap::new(),
             block_markdown_cache: HashMap::new(),
@@ -551,6 +1144,9 @@ impl EditorView {
         self.selection = 0..0;
         self.active_block_index = None;
         self.active_block_deco_fingerprint = None;
+        self.rendered_block_bounds.borrow_mut().clear();
+        self.highlighted_outline_block = None;
+        self.last_rendered_selection = None;
         self.scroll_anim_task = None;
         self.slash_query = None;
         self.slash_items.clear();
@@ -656,6 +1252,9 @@ impl EditorView {
         self.render_version = self.render_version.wrapping_add(1);
         self.active_block_index = None;
         self.active_block_deco_fingerprint = None;
+        self.rendered_block_bounds.borrow_mut().clear();
+        self.highlighted_outline_block = None;
+        self.last_rendered_selection = None;
         self.scroll_anim_task = None;
         self.slash_query = None;
         self.slash_items.clear();
@@ -761,6 +1360,9 @@ impl EditorView {
         }
         self.commit_and_deactivate_active_block(window, cx);
         self.scroll_anim_task = None;
+        self.rendered_block_bounds.borrow_mut().clear();
+        self.highlighted_outline_block = None;
+        self.last_rendered_selection = None;
         self.mode = next;
         if self.file_kind == DocumentFileKind::Markdown && !self.read_only {
             self.last_markdown_mode = next;
@@ -849,20 +1451,78 @@ impl EditorView {
         self.blocks.len() + 1
     }
 
-    fn animate_scroll_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+    fn animate_scroll_to_block(
+        &mut self,
+        block_idx: usize,
+        select_after_scroll: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let clamped_idx = block_idx.min(self.blocks.len().saturating_sub(1));
-        let start = self.block_list_state.logical_scroll_top();
-        let start_ix = start.item_ix;
-        let start_offset_px: f32 = start.offset_in_item.into();
-        if start_ix == clamped_idx && start_offset_px.abs() < 1.0 {
+
+        // On huge unmeasured documents (`> MEASURE_ALL_BLOCK_LIMIT`), jump directly once so
+        // dynamic item-height measurements during an animation never overshoot and snap back.
+        if !self.block_list_measures_all {
             self.scroll_anim_task = None;
+            self.block_list_state.scroll_to(ListOffset {
+                item_ix: clamped_idx,
+                offset_in_item: px(0.0),
+            });
+            if let Some(sel_range) = select_after_scroll
+                && self.mode == EditorMode::EditRender
+                && !self.read_only
+            {
+                self.activate_block_with_selection(clamped_idx, sel_range, window, cx);
+            }
             return;
         }
+
+        // Probe exact cumulative pixel Y for `clamped_idx` from the measured `SumTree`
+        // and clamp to `[0.0, max_scroll_y]` so we NEVER overshoot past the document bottom!
+        let saved = self.block_list_state.logical_scroll_top();
+        let start_y: f32 = (-self.block_list_state.scroll_px_offset_for_scrollbar().y).into();
+        let max_y: f32 = self.block_list_state.max_offset_for_scrollbar().y.into();
+        self.block_list_state.scroll_to(ListOffset {
+            item_ix: clamped_idx,
+            offset_in_item: px(0.0),
+        });
+        let raw_target_y: f32 = (-self.block_list_state.scroll_px_offset_for_scrollbar().y).into();
+        self.block_list_state.scroll_to(saved);
+
+        // If layout hasn't populated `max_y` yet on a fresh window, fall back cleanly to `scroll_to`.
+        let viewport_h: f32 = self.block_list_state.viewport_bounds().size.height.into();
+        if viewport_h <= 0.0 && max_y <= 0.0 {
+            self.scroll_anim_task = None;
+            self.block_list_state.scroll_to(ListOffset {
+                item_ix: clamped_idx,
+                offset_in_item: px(0.0),
+            });
+            if let Some(sel_range) = select_after_scroll
+                && self.mode == EditorMode::EditRender
+                && !self.read_only
+            {
+                self.activate_block_with_selection(clamped_idx, sel_range, window, cx);
+            }
+            return;
+        }
+
+        let target_y = compute_clamped_scroll_target_y(raw_target_y, max_y, 12.0);
+        if (target_y - start_y).abs() < 1.0 {
+            self.scroll_anim_task = None;
+            if let Some(sel_range) = select_after_scroll
+                && self.mode == EditorMode::EditRender
+                && !self.read_only
+            {
+                self.activate_block_with_selection(clamped_idx, sel_range, window, cx);
+            }
+            return;
+        }
+
         let started_at = Instant::now();
         let duration = SMOOTH_SCROLL_DURATION;
         let list_state = self.block_list_state.clone();
 
-        self.scroll_anim_task = Some(cx.spawn(async move |weak, cx| {
+        self.scroll_anim_task = Some(cx.spawn_in(window, async move |weak, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(8))
@@ -872,17 +1532,24 @@ impl EditorView {
                     .as_secs_f32()
                     / duration.as_secs_f32().max(0.001))
                 .clamp(0.0, 1.0);
-                let (ix, offset_px) =
-                    interpolate_list_scroll(start_ix, start_offset_px, clamped_idx, raw_t, 44.0);
-                list_state.scroll_to(ListOffset {
-                    item_ix: ix,
-                    offset_in_item: px(offset_px),
-                });
+                let y = interpolate_scroll_y(start_y, target_y, raw_t);
+                list_state.set_offset_from_scrollbar(point(px(0.0), px(-y)));
                 let done = raw_t >= 1.0;
                 let keep_going = weak
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         if done {
                             this.scroll_anim_task = None;
+                            if let Some(sel_range) = select_after_scroll.clone()
+                                && this.mode == EditorMode::EditRender
+                                && !this.read_only
+                            {
+                                this.activate_block_with_selection(
+                                    clamped_idx,
+                                    sel_range,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                         cx.notify();
                         !done
@@ -895,37 +1562,63 @@ impl EditorView {
         }));
     }
 
-    /// Smoothly scroll to a 1-based line (used by Outline clicks so the viewport glides instead of snapping).
+    /// Smoothly scroll to a 1-based line (used by Outline clicks) with zero overshoot/snap-back
+    /// and highlight/select the target heading title once scrolled there.
     pub fn smooth_scroll_to_line(
         &mut self,
         line_number: usize,
-        activate: bool,
+        _activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.mode == EditorMode::EditSource || self.file_kind != DocumentFileKind::Markdown {
-            self.navigate_to_position(line_number, 0, window, cx);
+            let lines = crate::editor::commands::all_line_bounds(&self.source);
+            let idx = line_number
+                .saturating_sub(1)
+                .min(lines.len().saturating_sub(1));
+            let (ls, le) = lines[idx];
+            let title_rel = heading_title_range_in_block(&self.source[ls..le]);
+            let sel = (ls + title_rel.start)..(ls + title_rel.end);
+            self.selection = sel.clone();
+            if is_html_preview_mode(Some(self.file_kind), self.file_path.as_deref(), self.mode)
+                && !self.read_only
+            {
+                self.set_mode(EditorMode::EditSource, window, cx);
+            }
+            if self.mode == EditorMode::EditSource {
+                self.source_editor.update(cx, |state, cx| {
+                    state.set_selected_range(sel, cx);
+                    state.focus(window, cx);
+                });
+            }
+            cx.notify();
             return;
         }
+
         let lines = crate::editor::commands::all_line_bounds(&self.source);
         let idx = line_number
             .saturating_sub(1)
             .min(lines.len().saturating_sub(1));
         let target = lines[idx].0;
-        self.selection = target..target;
         if let Some(block_idx) = self
             .blocks
             .iter()
             .position(|b| target >= b.range.start && target <= b.range.end)
         {
-            if !activate {
+            // Deactivate any other active block BEFORE measuring scroll offsets so
+            // block heights stay stable throughout the smooth scroll glide.
+            if self.active_block_index != Some(block_idx) {
                 self.commit_and_deactivate_active_block(window, cx);
             }
-            self.animate_scroll_to_block(block_idx, cx);
-            if activate && self.mode == EditorMode::EditRender && !self.read_only {
-                let rel = target.saturating_sub(self.blocks[block_idx].range.start);
-                self.activate_block(block_idx, Some(rel), window, cx);
-            }
+            let block_range = self.blocks[block_idx].range.clone();
+            let title_range = heading_title_range_in_block(&self.source[block_range.clone()]);
+            self.selection =
+                (block_range.start + title_range.start)..(block_range.start + title_range.end);
+            self.highlighted_outline_block = Some(block_idx);
+
+            let select_after =
+                (self.mode == EditorMode::EditRender && !self.read_only).then_some(title_range);
+            self.animate_scroll_to_block(block_idx, select_after, window, cx);
         }
         cx.notify();
     }
@@ -1008,11 +1701,12 @@ impl EditorView {
             .iter()
             .position(|b| target >= b.range.start && target <= b.range.end)
         {
-            self.animate_scroll_to_block(block_idx, cx);
-            if self.mode == EditorMode::EditRender && !self.read_only {
-                let rel = target.saturating_sub(self.blocks[block_idx].range.start);
-                self.activate_block(block_idx, Some(rel), window, cx);
-            }
+            let select_after =
+                (self.mode == EditorMode::EditRender && !self.read_only).then(|| {
+                    let rel = target.saturating_sub(self.blocks[block_idx].range.start);
+                    rel..rel
+                });
+            self.animate_scroll_to_block(block_idx, select_after, window, cx);
         }
         cx.notify();
     }
@@ -1081,32 +1775,48 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(block) = self.blocks.get(block_index) else {
+            return;
+        };
+        let block_len = block.range.len();
+        let caret = cursor_in_block.unwrap_or(block_len).min(block_len);
+        self.activate_block_with_selection(block_index, caret..caret, window, cx);
+    }
+
+    fn activate_block_with_selection(
+        &mut self,
+        block_index: usize,
+        selection_in_block: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only || self.mode != EditorMode::EditRender {
             return;
         }
-        if self.active_block_index == Some(block_index) {
-            return;
+        if self.active_block_index != Some(block_index) {
+            self.commit_and_deactivate_active_block(window, cx);
         }
-        self.commit_and_deactivate_active_block(window, cx);
 
         let Some(block) = self.blocks.get(block_index) else {
             return;
         };
         let block_text = self.source[block.range.clone()].to_string();
-        let caret = cursor_in_block
-            .unwrap_or(block_text.len())
-            .min(block_text.len());
+        let sel_start = clamp_char_boundary(&block_text, selection_in_block.start);
+        let sel_end = clamp_char_boundary(&block_text, selection_in_block.end).max(sel_start);
         let block_start = block.range.start;
 
+        if self.highlighted_outline_block != Some(block_index) {
+            self.highlighted_outline_block = None;
+        }
         self.active_block_index = Some(block_index);
-        self.active_block_last_cursor = caret;
+        self.active_block_last_cursor = sel_end;
         self.active_block_deco_fingerprint = None;
-        self.selection = (block_start + caret)..(block_start + caret);
+        self.selection = (block_start + sel_start)..(block_start + sel_end);
 
         self.suppress_editor_sync = true;
         self.active_block_editor.update(cx, |state, cx| {
             state.set_value(block_text, window, cx);
-            state.set_selected_range(caret..caret, cx);
+            state.set_selected_range(sel_start..sel_end, cx);
             state.focus(window, cx);
         });
         self.suppress_editor_sync = false;
@@ -1114,6 +1824,194 @@ impl EditorView {
         self.block_list_state
             .remeasure_items(block_index..block_index + 1);
         cx.notify();
+    }
+
+    /// Map a pointer click position inside an inactive rendered Markdown `TextView` block
+    /// to the exact UTF-8 char-boundary byte offset inside that block's raw Markdown source.
+    fn resolve_click_offset_in_block(
+        &self,
+        block_idx: usize,
+        click_pos: Point<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<usize> {
+        let block = self.blocks.get(block_idx)?;
+        let raw_block = &self.source[block.range.clone()];
+        if raw_block.is_empty() {
+            return Some(0);
+        }
+
+        let bounds = self
+            .rendered_block_bounds
+            .borrow()
+            .get(&block_idx)
+            .copied()
+            .or_else(|| self.block_list_state.bounds_for_item(block_idx))?;
+
+        let visual_map = build_visual_markdown_map(raw_block, &block.kind);
+        if visual_map.visible_text.is_empty() {
+            return Some(visual_map.raw_offset_for_visible(0));
+        }
+
+        let theme = cx.theme();
+        let body_px: f32 = theme.font_size.into();
+        let mono_px: f32 = theme.mono_font_size.into();
+        let default_line_h: f32 = window.line_height().into();
+
+        // Match `gpui-base`'s `TextView::markdown` rendering metrics for each block kind
+        let (font_family, font_size_px, line_height_px, font_weight, left_inset_px, top_inset_px) =
+            match &block.kind {
+                MarkdownBlockKind::Heading { level, .. } => {
+                    let (scale, lh_ratio) = match level {
+                        1 => (1.8_f32, 1.25_f32),
+                        2 => (4.0 / 3.0, 1.35),
+                        3 => (17.0 / 15.0, 1.35),
+                        4 => (1.0, 1.35),
+                        5 => (14.0 / 15.0, 1.35),
+                        _ => (13.0 / 15.0, 1.35),
+                    };
+                    let fs = body_px * scale;
+                    (
+                        theme.font_family.clone(),
+                        fs,
+                        fs * lh_ratio,
+                        FontWeight::SEMIBOLD,
+                        0.0_f32,
+                        0.0_f32,
+                    )
+                }
+                MarkdownBlockKind::ListItem { .. } => (
+                    theme.font_family.clone(),
+                    body_px,
+                    default_line_h.max(body_px * 1.4),
+                    FontWeight::NORMAL,
+                    body_px * 1.4,
+                    0.0,
+                ),
+                MarkdownBlockKind::Blockquote { depth } => (
+                    theme.font_family.clone(),
+                    body_px,
+                    default_line_h.max(body_px * 1.4),
+                    FontWeight::NORMAL,
+                    (2.0 + body_px * 0.9) * (*depth).max(1) as f32,
+                    0.0,
+                ),
+                MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter => (
+                    theme.mono_font_family.clone(),
+                    mono_px,
+                    mono_px * 1.6,
+                    FontWeight::NORMAL,
+                    16.0,
+                    12.0,
+                ),
+                _ => (
+                    theme.font_family.clone(),
+                    body_px,
+                    default_line_h.max(body_px * 1.4),
+                    FontWeight::NORMAL,
+                    0.0,
+                    0.0,
+                ),
+            };
+
+        let raw_local_x: f32 = (click_pos.x - bounds.origin.x).into();
+        let raw_local_y: f32 = (click_pos.y - bounds.origin.y).into();
+        let bounds_w: f32 = bounds.size.width.into();
+        let local_x = (raw_local_x - left_inset_px).max(0.0);
+        let local_y = (raw_local_y - top_inset_px).max(0.0);
+        let wrap_width = (bounds_w - left_inset_px).max(40.0);
+
+        let font = Font {
+            family: font_family,
+            weight: font_weight,
+            ..Default::default()
+        };
+        let text_color = theme.foreground;
+        let line_height = px(line_height_px.max(12.0));
+        let font_size = px(font_size_px.max(9.0));
+
+        let mut acc_y = 0.0_f32;
+        let mut vis_byte_offset = 0usize;
+        let logical_lines: Vec<&str> = visual_map.visible_text.split('\n').collect();
+        let mut chosen_visible_offset = visual_map.visible_text.len();
+
+        for (line_ix, &line_str) in logical_lines.iter().enumerate() {
+            let is_last_line = line_ix + 1 == logical_lines.len();
+            if line_str.is_empty() {
+                let row_h: f32 = line_height.into();
+                if local_y < acc_y + row_h || is_last_line {
+                    chosen_visible_offset = vis_byte_offset;
+                    break;
+                }
+                acc_y += row_h;
+                vis_byte_offset += 1;
+                continue;
+            }
+
+            let run = TextRun {
+                len: line_str.len(),
+                font: font.clone(),
+                color: text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_text(
+                SharedString::from(line_str.to_string()),
+                font_size,
+                &[run],
+                Some(px(wrap_width)),
+                None,
+            );
+
+            if let Ok(wrapped_lines) = shaped {
+                let mut line_total_h = 0.0_f32;
+                let mut found_in_line = false;
+                let mut sub_offset = 0usize;
+                for wl in &wrapped_lines {
+                    let h: f32 = wl.size(line_height).height.into();
+                    let rel_y = (local_y - (acc_y + line_total_h)).max(0.0);
+                    if local_y < acc_y + line_total_h + h || is_last_line {
+                        let clamped_y = rel_y.min((h - 0.5).max(0.0));
+                        let idx_in_wl = match wl.closest_index_for_position(
+                            point(px(local_x), px(clamped_y)),
+                            line_height,
+                        ) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        chosen_visible_offset = (vis_byte_offset + sub_offset + idx_in_wl)
+                            .min(visual_map.visible_text.len());
+                        found_in_line = true;
+                        break;
+                    }
+                    line_total_h += h;
+                    sub_offset += wl.unwrapped_layout.len;
+                }
+                if found_in_line {
+                    break;
+                }
+                acc_y += line_total_h.max(line_height_px);
+            } else {
+                // Fallback proportional estimate if text shaping fails
+                let row_h = line_height_px.max(12.0);
+                if local_y < acc_y + row_h || is_last_line {
+                    let est_char_w = (font_size_px * 0.52).max(4.0);
+                    let char_ix = (local_x / est_char_w).round() as usize;
+                    let byte_in_line = line_str
+                        .char_indices()
+                        .nth(char_ix)
+                        .map(|(b, _)| b)
+                        .unwrap_or(line_str.len());
+                    chosen_visible_offset = vis_byte_offset + byte_in_line;
+                    break;
+                }
+                acc_y += row_h;
+            }
+            vis_byte_offset += line_str.len() + 1;
+        }
+
+        let raw_offset = visual_map.raw_offset_for_visible(chosen_visible_offset);
+        Some(clamp_char_boundary(raw_block, raw_offset))
     }
 
     fn sync_active_block_into_document(
@@ -1192,6 +2090,9 @@ impl EditorView {
         let Some(block_idx) = self.active_block_index.take() else {
             return;
         };
+        if self.highlighted_outline_block == Some(block_idx) {
+            self.highlighted_outline_block = None;
+        }
         self.active_block_deco_fingerprint = None;
         if let Some(block) = self.blocks.get(block_idx) {
             let current_block_text = &self.source[block.range.clone()];
@@ -1493,7 +2394,7 @@ impl EditorView {
     }
 
     // -----------------------------------------------------------------------
-    // 9-Item Right-Click Context Menu (`EditorSurface.tsx` parity)
+    // Right-Click Context Menu (`Search`, `Cut`, `Copy`, `Paste` + Formatting)
     // -----------------------------------------------------------------------
 
     fn build_context_menu(&self, cx: &App) -> NativeMenu {
@@ -1503,35 +2404,75 @@ impl EditorView {
         let is_md_editable = editable
             && self.file_kind == DocumentFileKind::Markdown
             && !is_inside_fenced_code(&self.source, sel.start);
+        self.build_context_menu_with_state(has_selection, editable, is_md_editable)
+    }
 
-        let heading_submenu = NativeMenu::new()
-            .menu("Header 1", Box::new(SetHeading1))
-            .menu("Header 2", Box::new(SetHeading2))
-            .menu("Header 3", Box::new(SetHeading3));
+    fn build_context_menu_with_state(
+        &self,
+        has_selection: bool,
+        editable: bool,
+        is_md_editable: bool,
+    ) -> NativeMenu {
+        let specs = build_context_menu_spec(has_selection, editable, is_md_editable);
+        let mut menu = NativeMenu::new();
+        for item in specs {
+            menu = match item.kind {
+                EditorContextMenuItemKind::Search => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(ContentSearch))
+                }
+                EditorContextMenuItemKind::Cut => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(InputCut))
+                }
+                EditorContextMenuItemKind::Copy => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(InputCopy))
+                }
+                EditorContextMenuItemKind::Paste => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(InputPaste))
+                }
+                EditorContextMenuItemKind::SaveTemplate => menu.menu_with_disabled(
+                    item.label,
+                    item.disabled,
+                    Box::new(SaveSelectionAsTemplate),
+                ),
+                EditorContextMenuItemKind::SelectAll => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(InputSelectAll))
+                }
+                EditorContextMenuItemKind::Separator => menu.separator(),
+                EditorContextMenuItemKind::HeadingSubmenu => {
+                    let heading_submenu = NativeMenu::new()
+                        .menu("Header 1", Box::new(SetHeading1))
+                        .menu("Header 2", Box::new(SetHeading2))
+                        .menu("Header 3", Box::new(SetHeading3));
+                    menu.submenu(item.label, heading_submenu)
+                }
+                EditorContextMenuItemKind::Table => {
+                    menu.menu_with_disabled(item.label, item.disabled, Box::new(InsertTable))
+                }
+                EditorContextMenuItemKind::ChartSubmenu => {
+                    let chart_submenu = NativeMenu::new()
+                        .menu("Bar", Box::new(InsertChartBar))
+                        .menu("Line", Box::new(InsertChartLine))
+                        .menu("Area", Box::new(InsertChartArea))
+                        .menu("Pie", Box::new(InsertChartPie))
+                        .menu("Doughnut", Box::new(InsertChartDoughnut));
+                    menu.submenu(item.label, chart_submenu)
+                }
+            };
+        }
+        menu
+    }
 
-        let chart_submenu = NativeMenu::new()
-            .menu("Bar", Box::new(InsertChartBar))
-            .menu("Line", Box::new(InsertChartLine))
-            .menu("Area", Box::new(InsertChartArea))
-            .menu("Pie", Box::new(InsertChartPie))
-            .menu("Doughnut", Box::new(InsertChartDoughnut));
-
-        NativeMenu::new()
-            .menu("Search in notes", Box::new(ContentSearch))
-            .menu_with_disabled(
-                "Save selection as new template",
-                !editable || !has_selection,
-                Box::new(SaveSelectionAsTemplate),
-            )
-            .menu_with_disabled("Copy", !has_selection, Box::new(InputCopy))
-            .menu_with_disabled("Cut", !editable || !has_selection, Box::new(InputCut))
-            .menu_with_disabled("Paste", !editable, Box::new(InputPaste))
-            .separator()
-            .menu("Select All", Box::new(InputSelectAll))
-            .separator()
-            .submenu("Heading", heading_submenu)
-            .menu_with_disabled("Table", !is_md_editable, Box::new(InsertTable))
-            .submenu("Chart", chart_submenu)
+    /// Resolve currently selected text across active `Editor`/`Textarea` AND rendered `TextView`s.
+    fn selected_text_for_action(&self, window: &mut Window, cx: &mut App) -> Option<String> {
+        let sel = self.current_selection(cx);
+        if sel.start < sel.end && sel.end <= self.source.len() {
+            return Some(self.source[sel].to_string());
+        }
+        let rendered = TextSelection::selected_text(window, cx);
+        if !rendered.is_empty() {
+            return Some(rendered);
+        }
+        self.last_rendered_selection.clone()
     }
 
     // -----------------------------------------------------------------------
@@ -2004,6 +2945,7 @@ impl EditorView {
                 .when(is_quote, |el| {
                     el.border_l_2().border_color(border_color).pl_3()
                 })
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(active_editor)
                 .into_any_element();
 
@@ -2011,10 +2953,22 @@ impl EditorView {
         }
 
         let read_only = !is_write_mode;
+        let is_outline_highlighted = self.highlighted_outline_block == Some(block_idx);
+        let outline_highlight_bg = cx.theme().selection;
         let id_prefix = if is_write_mode {
             "live-md-block"
         } else {
             "read-md-block"
+        };
+
+        let is_drag_click = |event: &ClickEvent| -> bool {
+            if let ClickEvent::Mouse(mouse) = event {
+                let dx: f32 = (mouse.up.position.x - mouse.down.position.x).abs().into();
+                let dy: f32 = (mouse.up.position.y - mouse.down.position.y).abs().into();
+                dx > 4.0 || dy > 4.0
+            } else {
+                false
+            }
         };
 
         match self.blocks[i].kind.clone() {
@@ -2042,20 +2996,47 @@ impl EditorView {
                 );
                 let indent_px = ((indent_spaces / 2).min(6) as f32) * 20.0;
                 let item_el = if is_write_mode {
+                    let bounds_map = self.rendered_block_bounds.clone();
                     div()
+                        .on_children_prepainted(move |children_bounds, _, _| {
+                            if let Some(b) = children_bounds.first() {
+                                bounds_map.borrow_mut().insert(block_idx, *b);
+                            }
+                        })
                         .id(("live-block-rendered", block_idx))
                         .w_full()
                         .pl(px(indent_px))
+                        .when(is_outline_highlighted, |d| {
+                            d.rounded(px(4.0))
+                                .px(px(6.0))
+                                .mx(px(-6.0))
+                                .bg(outline_highlight_bg)
+                        })
                         .cursor_text()
                         .child(tv)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_block(block_idx, None, window, cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if is_drag_click(event) || TextSelection::has_selection(window, cx) {
+                                return;
+                            }
+                            let caret = this.resolve_click_offset_in_block(
+                                block_idx,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                            this.activate_block(block_idx, caret, window, cx);
                         }))
                         .into_any_element()
                 } else {
                     div()
                         .w_full()
                         .pl(px(indent_px))
+                        .when(is_outline_highlighted, |d| {
+                            d.rounded(px(4.0))
+                                .px(px(6.0))
+                                .mx(px(-6.0))
+                                .bg(outline_highlight_bg)
+                        })
                         .child(tv)
                         .into_any_element()
                 };
@@ -2075,14 +3056,44 @@ impl EditorView {
                     // Use `on_click` (not `on_mouse_down`) so interactive children inside `TextView`
                     // (task checkboxes, WikiLinks, external links, code copy buttons) receive clicks
                     // and stop propagation before block activation replaces the view with raw text.
+                    let bounds_map = self.rendered_block_bounds.clone();
                     div()
+                        .on_children_prepainted(move |children_bounds, _, _| {
+                            if let Some(b) = children_bounds.first() {
+                                bounds_map.borrow_mut().insert(block_idx, *b);
+                            }
+                        })
                         .id(("live-block-rendered", block_idx))
                         .w_full()
+                        .when(is_outline_highlighted, |d| {
+                            d.rounded(px(4.0))
+                                .px(px(6.0))
+                                .mx(px(-6.0))
+                                .bg(outline_highlight_bg)
+                        })
                         .cursor_text()
                         .child(tv)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.activate_block(block_idx, None, window, cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if is_drag_click(event) || TextSelection::has_selection(window, cx) {
+                                return;
+                            }
+                            let caret = this.resolve_click_offset_in_block(
+                                block_idx,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                            this.activate_block(block_idx, caret, window, cx);
                         }))
+                        .into_any_element()
+                } else if is_outline_highlighted {
+                    div()
+                        .w_full()
+                        .rounded(px(4.0))
+                        .px(px(6.0))
+                        .mx(px(-6.0))
+                        .bg(outline_highlight_bg)
+                        .child(tv)
                         .into_any_element()
                 } else {
                     tv.into_any_element()
@@ -2113,6 +3124,23 @@ impl EditorView {
             .on_scroll(cx.listener(|this, _, _, _| {
                 this.scroll_anim_task = None;
             }))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    let rendered_sel = TextSelection::selected_text(window, cx);
+                    let has_sel = !rendered_sel.is_empty();
+                    this.last_rendered_selection = has_sel.then_some(rendered_sel);
+                    // Focus EditorView so dispatched menu actions (`ContentSearch`, `InputCopy`)
+                    // reach EditorView's action handlers without clearing `TextSelection`.
+                    this.focus_handle.focus(window, cx);
+                    // On rendered `TextView` blocks (Read mode or inactive Write blocks), `Copy`
+                    // and `Search` work directly while `Cut`/`Paste` remain disabled until an
+                    // editable text input holds the selection.
+                    let menu = this.build_context_menu_with_state(has_sel, false, false);
+                    menu.show(event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 list(self.block_list_state.clone(), move |ix, _window, cx| {
                     editor_entity.update(cx, |this, cx| {
@@ -2723,16 +3751,18 @@ impl EditorView {
                 }
             }),
         )
-        .on_action(cx.listener(|this, _: &ContentSearch, _window, cx| {
-            let sel = this.current_selection(cx);
-            let query = if sel.start < sel.end && sel.end <= this.source.len() {
-                this.source[sel]
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                String::new()
-            };
+        .on_action(cx.listener(|this, _: &InputCopy, window, cx| {
+            if let Some(text) = this.selected_text_for_action(window, cx)
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ContentSearch, window, cx| {
+            let query = this
+                .selected_text_for_action(window, cx)
+                .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
             cx.emit(EditorViewEvent::SearchInNotesRequested { query });
         }))
         .on_action(cx.listener(|_this, _: &SaveDocument, _window, cx| {
@@ -3028,5 +4058,169 @@ mod tests {
         let avg = estimate_average_block_height(&blocks);
         assert!(avg > 80.0 && avg < 240.0, "unexpected avg height: {avg}");
         assert!(blocks.len() < MEASURE_ALL_BLOCK_LIMIT);
+    }
+
+    #[test]
+    fn visual_markdown_map_maps_paragraphs_headings_lists_and_inline_formatting_to_exact_source_bytes()
+     {
+        // Heading: `# Mission Overview` -> visible "Mission Overview", offset 0 maps to byte 2 ('M')
+        let h_raw = "## Mission **Overview**";
+        let h_map = build_visual_markdown_map(
+            h_raw,
+            &MarkdownBlockKind::Heading {
+                level: 2,
+                text: "Mission **Overview**".into(),
+            },
+        );
+        assert_eq!(h_map.visible_text, "Mission Overview");
+        assert_eq!(h_map.raw_offset_for_visible(0), 3); // 'M' after "## "
+        assert_eq!(h_map.raw_offset_for_visible(8), 13); // 'O' inside "**Overview**"
+        assert_eq!(
+            h_map.raw_offset_for_visible(h_map.visible_text.len()),
+            h_raw.len()
+        );
+
+        // List item & task item with inline link and code
+        let list_raw = "  - [ ] Read `spec.md` and [docs](https://example.com)";
+        let list_map =
+            build_visual_markdown_map(list_raw, &MarkdownBlockKind::ListItem { indent_spaces: 2 });
+        assert_eq!(list_map.visible_text, "Read spec.md and docs");
+        assert_eq!(
+            &list_raw[list_map.raw_offset_for_visible(0)..list_map.raw_offset_for_visible(0) + 4],
+            "Read"
+        );
+        assert_eq!(
+            &list_raw[list_map.raw_offset_for_visible(5)..list_map.raw_offset_for_visible(5) + 7],
+            "spec.md"
+        );
+        let docs_vis = list_map.visible_text.find("docs").unwrap();
+        let docs_raw = list_map.raw_offset_for_visible(docs_vis);
+        assert_eq!(&list_raw[docs_raw..docs_raw + 4], "docs");
+
+        // Blockquote with WikiLink alias and multi-byte Vietnamese UTF-8
+        let bq_raw = "> Khi ấn vào [[Note|đoạn này]] thì *vào* đúng chỗ";
+        let bq_map = build_visual_markdown_map(bq_raw, &MarkdownBlockKind::Blockquote { depth: 1 });
+        assert_eq!(bq_map.visible_text, "Khi ấn vào đoạn này thì vào đúng chỗ");
+        let alias_vis = bq_map.visible_text.find("đoạn này").unwrap();
+        let alias_raw = bq_map.raw_offset_for_visible(alias_vis);
+        assert!(bq_raw.is_char_boundary(alias_raw));
+        assert!(bq_raw[alias_raw..].starts_with("đoạn này"));
+        let italic_vis = bq_map.visible_text.find("vào đúng").unwrap();
+        let italic_raw = bq_map.raw_offset_for_visible(italic_vis);
+        assert!(bq_raw[italic_raw..].starts_with("vào"));
+
+        // Plain paragraph with snake_case_ident (underscores inside identifiers are preserved!)
+        let para_raw = "Use snake_case_var and **bold** text";
+        let para_map = build_visual_markdown_map(para_raw, &MarkdownBlockKind::Paragraph);
+        assert_eq!(para_map.visible_text, "Use snake_case_var and bold text");
+        let bold_vis = para_map.visible_text.find("bold").unwrap();
+        let bold_raw = para_map.raw_offset_for_visible(bold_vis);
+        assert_eq!(&para_raw[bold_raw..bold_raw + 4], "bold");
+    }
+
+    #[test]
+    fn context_menu_spec_surfaces_search_cut_copy_paste_for_selection_in_write_and_read_modes() {
+        // Write mode with active selection: Search, Cut, Copy, Paste all enabled at top
+        let write_sel = build_context_menu_spec(true, true, true);
+        let top4: Vec<(&str, bool)> = write_sel
+            .iter()
+            .take(4)
+            .map(|i| (i.label, i.disabled))
+            .collect();
+        assert_eq!(
+            top4,
+            vec![
+                ("Search", false),
+                ("Cut", false),
+                ("Copy", false),
+                ("Paste", false),
+            ]
+        );
+
+        // Read mode with active selection: Search & Copy enabled, Cut & Paste disabled
+        let read_sel = build_context_menu_spec(true, false, false);
+        let read_top4: Vec<(&str, bool)> = read_sel
+            .iter()
+            .take(4)
+            .map(|i| (i.label, i.disabled))
+            .collect();
+        assert_eq!(
+            read_top4,
+            vec![
+                ("Search", false),
+                ("Cut", true),
+                ("Copy", false),
+                ("Paste", true),
+            ]
+        );
+        assert!(!read_sel.iter().any(|i| matches!(
+            i.kind,
+            EditorContextMenuItemKind::HeadingSubmenu | EditorContextMenuItemKind::Table
+        )));
+
+        // No selection in Write mode: Copy/Cut disabled, Paste enabled
+        let write_empty = build_context_menu_spec(false, true, true);
+        let copy_item = write_empty
+            .iter()
+            .find(|i| i.kind == EditorContextMenuItemKind::Copy)
+            .unwrap();
+        let paste_item = write_empty
+            .iter()
+            .find(|i| i.kind == EditorContextMenuItemKind::Paste)
+            .unwrap();
+        assert!(copy_item.disabled);
+        assert!(!paste_item.disabled);
+    }
+
+    #[test]
+    fn outline_pixel_scroll_is_strictly_monotonic_with_zero_overshoot_and_selects_heading_title() {
+        // Clamped target never exceeds max_scroll_y even for headings near document bottom
+        assert_eq!(
+            compute_clamped_scroll_target_y(1850.0, 1200.0, 12.0),
+            1200.0
+        );
+        assert_eq!(compute_clamped_scroll_target_y(4.0, 1200.0, 12.0), 0.0);
+        assert_eq!(compute_clamped_scroll_target_y(512.0, 1200.0, 12.0), 500.0);
+
+        // Downward glide: strictly non-decreasing, never exceeds target_y
+        let mut prev = 100.0_f32;
+        for step in 0..=25 {
+            let t = step as f32 / 25.0;
+            let y = interpolate_scroll_y(100.0, 950.0, t);
+            assert!(
+                y >= prev,
+                "downward scroll went backward at t={t}: {y} < {prev}"
+            );
+            assert!(y <= 950.0, "downward scroll overshot target at t={t}: {y}");
+            prev = y;
+        }
+        assert_eq!(prev, 950.0);
+
+        // Upward glide: strictly non-increasing, never drops below target_y
+        let mut prev_up = 950.0_f32;
+        for step in 0..=25 {
+            let t = step as f32 / 25.0;
+            let y = interpolate_scroll_y(950.0, 120.0, t);
+            assert!(
+                y <= prev_up,
+                "upward scroll went forward at t={t}: {y} > {prev_up}"
+            );
+            assert!(y >= 120.0, "upward scroll overshot target at t={t}: {y}");
+            prev_up = y;
+        }
+        assert_eq!(prev_up, 120.0);
+
+        // Heading title selection ranges exclude leading `# ` and closing ` ##`
+        let h1 = "# Orbital Telemetry";
+        assert_eq!(&h1[heading_title_range_in_block(h1)], "Orbital Telemetry");
+
+        let h3 = "### Tiêu đề tiếng Việt ###";
+        assert_eq!(&h3[heading_title_range_in_block(h3)], "Tiêu đề tiếng Việt");
+
+        let setext = "Summary Section\n===============";
+        assert_eq!(
+            &setext[heading_title_range_in_block(setext)],
+            "Summary Section"
+        );
     }
 }

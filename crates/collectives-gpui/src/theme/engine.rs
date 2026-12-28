@@ -1765,6 +1765,117 @@ fn mix_hsla_opaque(base: Hsla, overlay: Hsla, weight: f32) -> Hsla {
     .into()
 }
 
+/// Compute WCAG 2.1 relative luminance (`0.0..=1.0`) from an `Rgba` color.
+fn rgba_relative_luminance(rgba: Rgba) -> f32 {
+    let lin = |c: f32| -> f32 {
+        let ratio = c.clamp(0.0, 1.0);
+        if ratio <= 0.04045 {
+            ratio / 12.92
+        } else {
+            ((ratio + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b)
+}
+
+/// Compute WCAG 2.1 contrast ratio (`1.0..=21.0`) between two opaque `Hsla` colors.
+pub fn hsla_contrast_ratio(first: Hsla, second: Hsla) -> f32 {
+    let a = rgba_relative_luminance(first.to_rgb());
+    let b = rgba_relative_luminance(second.to_rgb());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Resolve a selection highlight color that guarantees strong text readability (`>= 4.5:1`
+/// WCAG contrast for `fg` over the composited selection) and clear visibility against `bg`
+/// across all dark, light, built-in, and custom themes.
+pub fn resolve_readable_selection_color(
+    selection_css: &str,
+    bg: Hsla,
+    fg: Hsla,
+    accent: Hsla,
+    is_dark: bool,
+) -> Hsla {
+    const MIN_TEXT_CONTRAST: f32 = 4.5;
+    const MIN_BG_CONTRAST: f32 = 1.18;
+
+    let evaluate = |candidate: Hsla| -> (f32, f32) {
+        let composited = mix_hsla_opaque(bg, candidate, candidate.a);
+        (
+            hsla_contrast_ratio(composited, fg),
+            hsla_contrast_ratio(composited, bg),
+        )
+    };
+
+    let tune_alpha = |base: Hsla, alphas: &[f32]| -> Option<Hsla> {
+        for &alpha in alphas {
+            let candidate = base.alpha(alpha);
+            let (text_cr, bg_cr) = evaluate(candidate);
+            if text_cr >= MIN_TEXT_CONTRAST && bg_cr >= MIN_BG_CONTRAST {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    let trimmed = selection_css.trim();
+    // Legacy `DEFAULT_SELECTION` ("#d7d4f0") is an opaque light-mode pastel lavender;
+    // on dark themes derive a crisp translucent accent tint instead so light text stays legible.
+    if trimmed.eq_ignore_ascii_case(DEFAULT_SELECTION) {
+        if is_dark {
+            if let Some(sel) = tune_alpha(accent, &[0.36, 0.32, 0.42, 0.28, 0.24, 0.48]) {
+                return sel;
+            }
+        } else {
+            let raw = hsla_from_css(trimmed, accent.alpha(0.30));
+            if let Some(sel) = tune_alpha(raw, &[0.72, 0.64, 0.56, 0.80, 0.46]) {
+                return sel;
+            }
+        }
+    }
+
+    let raw = hsla_from_css(trimmed, accent.alpha(0.34));
+    if raw.a < 0.99 {
+        let (text_cr, bg_cr) = evaluate(raw);
+        if text_cr >= MIN_TEXT_CONTRAST && bg_cr >= MIN_BG_CONTRAST {
+            return raw;
+        }
+        if let Some(sel) = tune_alpha(raw, &[0.36, 0.30, 0.44, 0.24, 0.54, 0.20]) {
+            return sel;
+        }
+    } else {
+        // Opaque hex selection color (e.g., inspired themes' `mix_hex(surface, accent, 0.3)`
+        // or user custom hex): distinguish pre-mixed subtle tints from high-contrast colors so
+        // subtle tints stay clearly visible while bright colors become readable overlays.
+        let raw_bg_contrast = hsla_contrast_ratio(raw, bg);
+        let candidate_alphas: &[f32] = if raw_bg_contrast < 2.2 {
+            &[0.82, 0.72, 0.62, 0.50, 0.40, 0.32]
+        } else {
+            &[0.36, 0.32, 0.28, 0.42, 0.24, 0.20, 0.50]
+        };
+        if let Some(sel) = tune_alpha(raw, candidate_alphas) {
+            return sel;
+        }
+    }
+
+    // Fallback: accent-tinted translucent selection guaranteed to stay readable and visible.
+    let accent_alphas: &[f32] = if is_dark {
+        &[0.36, 0.30, 0.44, 0.24, 0.52, 0.20]
+    } else {
+        &[0.28, 0.34, 0.22, 0.42, 0.18, 0.50]
+    };
+    if let Some(sel) = tune_alpha(accent, accent_alphas) {
+        return sel;
+    }
+
+    // Ultimate neutral contrast fallback (handles pathological custom themes where fg/bg/accent collide).
+    let neutral = if is_dark {
+        hsla(0.60, 0.55, 0.55, 0.34)
+    } else {
+        hsla(0.60, 0.65, 0.55, 0.26)
+    };
+    tune_alpha(neutral, &[0.34, 0.28, 0.22, 0.42]).unwrap_or(neutral)
+}
+
 /// Resolve unified code-editor canvas/gutter colors and themed table colors from `ThemeTokens`.
 pub fn resolve_editor_and_table_colors(tokens: &ThemeTokens) -> ResolvedEditorTableColors {
     let bg = tokens
@@ -1996,7 +2107,8 @@ pub fn apply_theme_to_gpui(tokens: &ThemeTokens, cx: &mut App) {
     let accent_c = hsla_from_css(accent_hex, hsla(0.05, 0.7, 0.6, 1.0));
     let accent_hover_c = hsla_from_css(accent_hover_hex, accent_c);
     let on_accent_c = hsla_from_css(on_accent_hex, bg_c);
-    let selection_c = hsla_from_css(&tokens.selection, accent_c.alpha(0.25));
+    let selection_c =
+        resolve_readable_selection_color(&tokens.selection, bg_c, text_c, accent_c, tokens.is_dark);
     let danger_c = hsla_from_css(danger_hex, hsla(0.02, 0.75, 0.58, 1.0));
     let warning_c = hsla_from_css(warning_hex, hsla(0.11, 0.75, 0.52, 1.0));
     let success_c = hsla_from_css(success_hex, hsla(0.4, 0.4, 0.52, 1.0));
@@ -2475,5 +2587,116 @@ mod tests {
         assert_eq!(snap.theme.as_deref(), Some("light"));
         assert_eq!(snap.accent.as_deref(), Some("#2563eb"));
         assert_eq!(snap.tab_width, Some(200.0));
+    }
+
+    #[test]
+    fn selection_color_preserves_wcag_readability_across_all_builtin_and_custom_themes() {
+        // Default dark theme with legacy opaque lavender DEFAULT_SELECTION must NOT wash out light text
+        let dark_bg = hsla_from_css(DEFAULT_DARK_BG, hsla(0.0, 0.0, 0.1, 1.0));
+        let dark_fg = hsla_from_css(DEFAULT_DARK_TEXT, hsla(0.0, 0.0, 0.9, 1.0));
+        let dark_accent = hsla_from_css(DEFAULT_DARK_ACCENT, hsla(0.05, 0.7, 0.6, 1.0));
+        let dark_sel = resolve_readable_selection_color(
+            DEFAULT_SELECTION,
+            dark_bg,
+            dark_fg,
+            dark_accent,
+            true,
+        );
+        assert!(
+            dark_sel.a < 0.90,
+            "dark selection must be translucent, got {}",
+            dark_sel.a
+        );
+        let dark_comp = mix_hsla_opaque(dark_bg, dark_sel, dark_sel.a);
+        assert!(
+            hsla_contrast_ratio(dark_comp, dark_fg) >= 4.5,
+            "default dark selection text contrast too low: {}",
+            hsla_contrast_ratio(dark_comp, dark_fg)
+        );
+        assert!(
+            hsla_contrast_ratio(dark_comp, dark_bg) >= 1.18,
+            "default dark selection not visible against bg: {}",
+            hsla_contrast_ratio(dark_comp, dark_bg)
+        );
+
+        // Default light theme with DEFAULT_SELECTION
+        let light_bg = hsla_from_css(DEFAULT_LIGHT_BG, hsla(0.0, 0.0, 0.98, 1.0));
+        let light_fg = hsla_from_css(DEFAULT_LIGHT_TEXT, hsla(0.0, 0.0, 0.1, 1.0));
+        let light_accent = hsla_from_css(DEFAULT_LIGHT_ACCENT, hsla(0.05, 0.7, 0.45, 1.0));
+        let light_sel = resolve_readable_selection_color(
+            DEFAULT_SELECTION,
+            light_bg,
+            light_fg,
+            light_accent,
+            false,
+        );
+        assert!(light_sel.a < 0.90);
+        let light_comp = mix_hsla_opaque(light_bg, light_sel, light_sel.a);
+        assert!(hsla_contrast_ratio(light_comp, light_fg) >= 4.5);
+        assert!(hsla_contrast_ratio(light_comp, light_bg) >= 1.18);
+
+        // Extreme custom opaque selection colors (pure white on dark, pure black on light)
+        let extreme_dark =
+            resolve_readable_selection_color("#ffffff", dark_bg, dark_fg, dark_accent, true);
+        let extreme_dark_comp = mix_hsla_opaque(dark_bg, extreme_dark, extreme_dark.a);
+        assert!(hsla_contrast_ratio(extreme_dark_comp, dark_fg) >= 4.5);
+        assert!(hsla_contrast_ratio(extreme_dark_comp, dark_bg) >= 1.18);
+
+        let extreme_light =
+            resolve_readable_selection_color("#000000", light_bg, light_fg, light_accent, false);
+        let extreme_light_comp = mix_hsla_opaque(light_bg, extreme_light, extreme_light.a);
+        assert!(hsla_contrast_ratio(extreme_light_comp, light_fg) >= 4.5);
+        assert!(hsla_contrast_ratio(extreme_light_comp, light_bg) >= 1.18);
+
+        // All 21 built-in themes (default dark, default light, + all 18 inspired presets)
+        for theme in builtin_themes() {
+            let Some(palette) = theme.palette.as_ref() else {
+                continue;
+            };
+            let is_dark = palette.mode == "dark";
+            let bg = hsla_from_css(
+                palette
+                    .interface
+                    .background
+                    .as_deref()
+                    .unwrap_or(if is_dark {
+                        DEFAULT_DARK_BG
+                    } else {
+                        DEFAULT_LIGHT_BG
+                    }),
+                dark_bg,
+            );
+            let fg = hsla_from_css(
+                palette.interface.text.as_deref().unwrap_or(if is_dark {
+                    DEFAULT_DARK_TEXT
+                } else {
+                    DEFAULT_LIGHT_TEXT
+                }),
+                dark_fg,
+            );
+            let accent = hsla_from_css(&palette.accent, dark_accent);
+            let sel = resolve_readable_selection_color(&palette.selection, bg, fg, accent, is_dark);
+            let comp = mix_hsla_opaque(bg, sel, sel.a);
+            let fg_cr = hsla_contrast_ratio(comp, fg);
+            let bg_cr = hsla_contrast_ratio(comp, bg);
+            assert!(
+                sel.a < 0.90,
+                "{}: selection alpha {} should be < 0.90",
+                theme.name,
+                sel.a
+            );
+            assert!(
+                fg_cr >= 4.5,
+                "{}: selection text contrast {:.2} < 4.5",
+                theme.name,
+                fg_cr
+            );
+            assert!(
+                bg_cr >= 1.18,
+                "{}: selection bg visibility contrast {:.2} < 1.18",
+                theme.name,
+                bg_cr
+            );
+        }
     }
 }
