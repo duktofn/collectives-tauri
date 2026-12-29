@@ -203,8 +203,52 @@
 | TASK-179 | [Add native PDF rendering and text selection/copy for PDF and HTML views](tasks/archive/TASK-179.md) | Done | 2026-12-28 |
 | TASK-180 | [Preserve single-newline line breaks in rendered Markdown paragraphs and embeds](tasks/archive/TASK-180.md) | Done | 2026-12-28 |
 | TASK-181 | [Fix PDF infinite loading and broken scrolling in PdfView](tasks/archive/TASK-181.md) | Done | 2026-12-28 |
+| TASK-182 | [Fix Write-mode navigation, live block splitting, selection/deletion, tables, and Source wrap from USER_REVIEW](tasks/archive/TASK-182.md) | Done | 2026-12-29 |
+| TASK-183 | Release build 0.0.2 with synced manifests and changelog | On-Going | 2026-12-29 |
 
 ## Active
+
+## TASK-183 — Release build 0.0.2 with synced manifests and changelog
+
+**State:** On-Going
+**Current Step:** Step 1 — Sync versions to `0.0.2`, finalize `CHANGELOG.md`, and run `npm run release:build`
+
+### Description
+Bump Collectives version to `0.0.2` across `package.json`, `crates/collectives-gpui/Cargo.toml`, and `src-tauri/Cargo.toml`, populate `## [0.0.2]` in `CHANGELOG.md`, and build the Windows release artifacts into `release/0.0.2/`.
+
+### Scope
+- `package.json`
+- `crates/collectives-gpui/Cargo.toml`
+- `src-tauri/Cargo.toml`
+- `Cargo.lock`
+- `CHANGELOG.md`
+- `release/0.0.2/` (generated release output)
+
+### Related
+- `TASK-182`, `scripts/build-release.mjs`
+
+### Requirements
+- [ ] Version `0.0.2` is synced across `package.json`, `crates/collectives-gpui/Cargo.toml`, and `src-tauri/Cargo.toml`
+- [ ] `CHANGELOG.md` has `## [0.0.2]` in the required format with all `0.0.2` user-visible fixes
+- [ ] `npm run release:build` succeeds and writes `release/0.0.2/Collective-0.0.2.exe` and `release/0.0.2/changelog.md`
+
+### Steps
+- [ ] Step 1 — Sync version manifests and `CHANGELOG.md` for `0.0.2` → verify: versions match and `## [0.0.2]` is formatted per rules
+- [ ] Step 2 — Run `npm run release:build` and verify `release/0.0.2/Collective-0.0.2.exe` and `release/0.0.2/changelog.md` → verify: files exist and changelog contains only `0.0.2`
+- [ ] Step 3 — Run workspace checks and commit `TASK-183` → verify: clean commit recorded
+
+### Handoff
+- Branch: `GPUI`
+- Base commit: `176dfa9`
+- Uncommitted files: none
+- Next action: Start after `TASK-182` is verified and committed.
+- Blockers: Depends on `TASK-182`.
+
+### Verification
+Not verified.
+
+### Log
+- 2026-12-29 — Created alongside `TASK-182`.
 
 ## TASK-171 — Add left/right sub-options for dynamic hover-reveal sidebars
 
@@ -402,6 +446,8 @@ Not verified.
 Bản kế hoạch rebuild cũ đã được đóng: TASK-023–083 (61 task chưa bắt đầu) chuyển sang Cancelled theo yêu cầu chuẩn bị refactor lớn. TASK-014, TASK-022 và TASK-086 giữ Paused. Xem [bản review lưu trữ](tasks/plans/collectives-fix-rebuild-review.md).
 
 ## Commit log
+
+- TASK-182: `0ce15e0` (2026-12-29), fixed all five `USER_REVIEW.md` editor issues: capture-phase cross-block arrow navigation & Backspace/Delete merging + dynamic empty-document placeholder (eliminating `"Type..."`), Source-mode soft wrap + centered `note_width` column constraint, Write-mode rendered/multi-block/table selection & deletion (`Backspace`/`Delete`/`Ctrl+X`/`Ctrl+A`/typing) with inline-delimiter-safe range mapping, Obsidian-style borderless soft-wrapping `Textarea` table cell editing with `<br>` round-tripping + toolbar Delete table button + arrow exit events, and live structural block splitting on newlines after Headings and `![[...]]` media embeds; Windows `rustc 1.99.0` 175/175 `collectives-gpui --lib` + backend tests + fmt/clippy + debug build passed. Archived to `tasks/archive/TASK-182.md`.
 
 - TASK-181: `94dde6c` (2026-12-28), fixed broken PDF scrolling (constrained viewport with `absolute().inset_0()` inside `overflow_hidden()` flex parents and moved `context_menu` to outer host), added `PdfScrollObserver` + `on_scroll` live page scheduling, replaced redundant per-page full-PDF parsing with an 8 MiB-stack single-parse background worker sharing `hayro::Pdf`, `RenderCache`, and lazily parsed `pdf_oxide::PdfDocument` with visible-bitmap priority, and wrapped parser/renderer calls in `catch_unwind` + `failed_pages` Retry UI; Windows `rustc 1.99.0` 171/171 `collectives-gpui --lib` tests + fmt/clippy passed. Archived to `tasks/archive/TASK-181.md`.
 
