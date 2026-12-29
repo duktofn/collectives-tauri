@@ -8,15 +8,15 @@ use crate::editor::hscroll::{
 };
 use crate::shell::icons::UiIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
-    Styled as _, StyledText, Subscription, Task, TextAlign, UnderlineStyle, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontStyle, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled as _, StyledText, Subscription, Task, TextAlign, UnderlineStyle,
+    Window, div, prelude::FluentBuilder as _, px, relative, transparent_black,
 };
 use regex::Regex;
 use std::ops::Range;
@@ -27,6 +27,19 @@ const HOVER_LEAVE_GRACE: Duration = Duration::from_millis(160);
 
 static DELIMITER_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$").unwrap());
+static HTML_BR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+
+/// Convert stored GFM table cell Markdown (`<br>` line breaks) into editable multi-line text.
+pub fn table_cell_source_to_edit_text(source: &str) -> String {
+    HTML_BR_RE.replace_all(source, "\n").into_owned()
+}
+
+/// Convert multi-line edited cell text back to GFM table cell source (`\n` -> `<br>`, escaping `|`).
+pub fn table_cell_edit_text_to_source(value: &str) -> String {
+    let normalized_nl = value.replace("\r\n", "\n").replace('\r', "\n");
+    let with_br = normalized_nl.replace('\n', "<br>");
+    normalize_table_cell(&with_br)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlignment {
@@ -130,7 +143,7 @@ pub struct TableSourceDraft {
 
 impl TableSourceDraft {
     pub fn update_cell(&mut self, row: isize, col: usize, value: &str) -> bool {
-        let normalized = normalize_table_cell(&value.replace(['\r', '\n'], " "));
+        let normalized = table_cell_edit_text_to_source(value);
         if row < 0 {
             if let Some(slot) = self.headers.get_mut(col) {
                 if *slot == normalized {
@@ -507,6 +520,12 @@ pub enum TableWidgetEvent {
         to: usize,
         replacement: String,
     },
+    /// User requested deleting the entire table block (e.g. from the table toolbar).
+    DeleteRequested { from: usize, to: usize },
+    /// Cursor pressed Up on the first visual line of the header row to leave upward.
+    ExitUp { from: usize },
+    /// Cursor pressed Down on the last visual line of the last body row to leave downward.
+    ExitDown { to: usize },
 }
 
 /// Inline formatting kind extracted from a Markdown table cell for rendered display.
@@ -552,6 +571,8 @@ fn find_markdown_link_dest_end(s: &str) -> Option<usize> {
 pub fn parse_table_cell_inline_runs(
     source: &str,
 ) -> (String, Vec<(Range<usize>, TableInlineStyle)>) {
+    let normalized_br = HTML_BR_RE.replace_all(source, "\n");
+    let source = normalized_br.as_ref();
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut plain = String::with_capacity(len);
@@ -769,11 +790,12 @@ fn render_formatted_table_cell(
 pub struct InteractiveTableWidget {
     table: TableModel,
     read_only: bool,
+    selected: bool,
     scroll_handle: ScrollHandle,
     active_cell: Option<(isize, usize)>,
     hovered_cell: Option<(isize, usize)>,
     editing_cell: Option<(isize, usize)>,
-    cell_input: Option<Entity<InputState>>,
+    cell_input: Option<Entity<TextareaState>>,
     cell_subscription: Option<Subscription>,
     hide_controls_task: Option<Task<()>>,
 }
@@ -785,6 +807,7 @@ impl InteractiveTableWidget {
         Self {
             table,
             read_only,
+            selected: false,
             scroll_handle: ScrollHandle::new(),
             active_cell: None,
             hovered_cell: None,
@@ -802,6 +825,41 @@ impl InteractiveTableWidget {
             && self.read_only == read_only
     }
 
+    pub fn is_editing(&self) -> bool {
+        self.editing_cell.is_some()
+    }
+
+    pub fn set_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
+        if self.selected == selected {
+            return;
+        }
+        self.selected = selected;
+        if selected && self.editing_cell.is_some() {
+            self.commit_active_edit(cx);
+            self.editing_cell = None;
+            self.cell_input = None;
+            self.cell_subscription = None;
+        }
+        cx.notify();
+    }
+
+    pub fn start_editing_edge(
+        &mut self,
+        from_top: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let target_row = if from_top || self.table.rows.is_empty() {
+            -1
+        } else {
+            (self.table.rows.len() - 1) as isize
+        };
+        self.start_editing(target_row, 0, window, cx);
+    }
+
     pub fn sync_table(&mut self, table: TableModel, read_only: bool, cx: &mut Context<Self>) {
         if self.matches_table(&table, read_only) {
             return;
@@ -814,6 +872,33 @@ impl InteractiveTableWidget {
             self.cell_subscription = None;
         }
         cx.notify();
+    }
+
+    fn cell_cursor_visual_edge(&self, cx: &gpui_kit::App) -> (bool, bool) {
+        let Some(input) = self.cell_input.as_ref() else {
+            return (true, true);
+        };
+        let state = input.read(cx);
+        let text = state.value();
+        let sel = state.selected_range();
+        if text.is_empty() {
+            return (true, true);
+        }
+        if let (Some((cursor_bounds, line_height)), Some(text_bounds)) =
+            (state.cursor_layout(), state.text_bounds())
+        {
+            let lh: f32 = line_height.into();
+            if lh > 1.0 {
+                let rel_y: f32 = (cursor_bounds.origin.y - text_bounds.origin.y).into();
+                let visual_row = (rel_y / lh).round().max(0.0) as usize;
+                let total_rows = state.display_map().wrap_row_count().max(1);
+                return (visual_row == 0, visual_row + 1 >= total_rows);
+            }
+        }
+        let cursor = sel.start.min(text.len());
+        let on_first = !text[..cursor].contains('\n');
+        let on_last = !text[cursor..].contains('\n');
+        (on_first, on_last)
     }
 
     pub fn start_editing(
@@ -830,8 +915,9 @@ impl InteractiveTableWidget {
             return;
         }
         self.commit_active_edit(cx);
+        self.selected = false;
 
-        let initial = if row < 0 {
+        let initial_raw = if row < 0 {
             self.table
                 .headers
                 .get(col)
@@ -845,31 +931,55 @@ impl InteractiveTableWidget {
                 .map(|c| c.source.clone())
                 .unwrap_or_default()
         };
+        let initial = table_cell_source_to_edit_text(&initial_raw);
+        let initial_len = initial.len();
 
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-        input.update(cx, |state, cx| state.focus(window, cx));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 30)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .default_value(initial)
+        });
+        input.update(cx, |state, cx| {
+            state.set_selected_range(initial_len..initial_len, cx);
+            state.focus(window, cx);
+        });
 
         let sub =
             cx.subscribe_in(
                 &input,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => {
+                    InputEvent::PressEnter { shift, .. } => {
+                        if *shift {
+                            return;
+                        }
+                        let current = this.editing_cell;
                         this.commit_active_edit(cx);
+                        if let Some((cur_row, cur_col)) = current {
+                            let next_row = cur_row + 1;
+                            if (next_row as usize) < this.table.rows.len() {
+                                this.editing_cell = None;
+                                this.cell_input = None;
+                                this.cell_subscription = None;
+                                this.start_editing(next_row, cur_col, window, cx);
+                                return;
+                            }
+                        }
                         this.editing_cell = None;
                         this.cell_input = None;
+                        this.cell_subscription = None;
                         cx.notify();
                     }
                     InputEvent::Blur => {
                         this.commit_active_edit(cx);
                         this.editing_cell = None;
                         this.cell_input = None;
+                        this.cell_subscription = None;
                         cx.notify();
                     }
-                    InputEvent::Change => {
-                        let _ = window;
-                    }
-                    InputEvent::Focus => {}
+                    InputEvent::Change | InputEvent::Focus => {}
                 },
             );
 
@@ -980,6 +1090,9 @@ impl Render for InteractiveTableWidget {
         let link_color = theme.link;
         let accent_soft = theme.accent.opacity(0.08);
         let accent_cross = theme.accent.opacity(0.16);
+        let selection_tint = theme.selection.opacity(0.32);
+        let accent_border = theme.accent;
+        let is_selected = self.selected;
         let read_only = self.read_only;
         let wide_columns = self.table.layout_mode() == TableLayoutMode::HorizontalScroll;
         let active = if read_only {
@@ -990,6 +1103,16 @@ impl Render for InteractiveTableWidget {
         let col_count = self.table.column_count();
 
         let cell_min_width = if wide_columns { px(144.0) } else { px(64.0) };
+
+        let is_drag_click = |event: &ClickEvent| -> bool {
+            if let ClickEvent::Mouse(mouse) = event {
+                let dx: f32 = (mouse.up.position.x - mouse.down.position.x).abs().into();
+                let dy: f32 = (mouse.up.position.y - mouse.down.position.y).abs().into();
+                dx > 4.0 || dy > 4.0
+            } else {
+                false
+            }
+        };
 
         // Header cells
         let header_cells: Vec<TableHead> = self
@@ -1010,7 +1133,23 @@ impl Render for InteractiveTableWidget {
 
                 let content = if is_editing {
                     if let Some(input) = self.cell_input.as_ref() {
-                        Input::new(input).xsmall().into_any_element()
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .ml(px(-4.0))
+                            .mr(px(-4.0))
+                            .child(
+                                Textarea::new(input)
+                                    .xsmall()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .bg(transparent_black())
+                                    .font_family(body_font.clone())
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(relative(1.45)),
+                            )
+                            .into_any_element()
                     } else {
                         div()
                             .child(render_formatted_table_cell(
@@ -1025,6 +1164,7 @@ impl Render for InteractiveTableWidget {
                     div()
                         .id(("tbl-hdr", col_ix))
                         .w_full()
+                        .min_w_0()
                         .min_h(px(22.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(table_head_fg)
@@ -1040,19 +1180,17 @@ impl Render for InteractiveTableWidget {
                                 this.on_hover_cell(-1, col_ix, cx);
                             }
                         }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if !this.read_only {
-                                    cx.stop_propagation();
-                                    this.start_editing(-1, col_ix, window, cx);
-                                }
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if !this.read_only && !is_drag_click(event) {
+                                cx.stop_propagation();
+                                this.start_editing(-1, col_ix, window, cx);
+                            }
+                        }))
                         .into_any_element()
                 };
 
                 let mut head = TableHead::new()
+                    .items_start()
                     .min_w(cell_min_width)
                     .px_3()
                     .py_2()
@@ -1060,7 +1198,9 @@ impl Render for InteractiveTableWidget {
                         el.border_r_1().border_color(border_color)
                     })
                     .child(content);
-                if in_row && in_col {
+                if is_selected {
+                    head = head.bg(selection_tint);
+                } else if in_row && in_col {
                     head = head.bg(accent_cross);
                 } else if in_row || in_col {
                     head = head.bg(accent_soft);
@@ -1100,7 +1240,22 @@ impl Render for InteractiveTableWidget {
 
                         let content = if is_editing {
                             if let Some(input) = self.cell_input.as_ref() {
-                                Input::new(input).xsmall().into_any_element()
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .ml(px(-4.0))
+                                    .mr(px(-4.0))
+                                    .child(
+                                        Textarea::new(input)
+                                            .xsmall()
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .bg(transparent_black())
+                                            .font_family(body_font.clone())
+                                            .text_sm()
+                                            .line_height(relative(1.45)),
+                                    )
+                                    .into_any_element()
                             } else {
                                 div()
                                     .child(render_formatted_table_cell(
@@ -1112,6 +1267,7 @@ impl Render for InteractiveTableWidget {
                             div()
                                 .id(("tbl-cell", row_ix * 1024 + col_ix))
                                 .w_full()
+                                .min_w_0()
                                 .min_h(px(22.0))
                                 .text_color(body_fg)
                                 .text_align(align.to_text_align())
@@ -1123,19 +1279,19 @@ impl Render for InteractiveTableWidget {
                                         this.on_hover_cell(row_id, col_ix, cx);
                                     }
                                 }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if !this.read_only {
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        if !this.read_only && !is_drag_click(event) {
                                             cx.stop_propagation();
                                             this.start_editing(row_id, col_ix, window, cx);
                                         }
-                                    }),
-                                )
+                                    },
+                                ))
                                 .into_any_element()
                         };
 
                         let mut td = TableCell::new()
+                            .items_start()
                             .min_w(cell_min_width)
                             .px_3()
                             .py_2()
@@ -1143,7 +1299,9 @@ impl Render for InteractiveTableWidget {
                                 el.border_r_1().border_color(border_color)
                             })
                             .child(content);
-                        if in_row && in_col {
+                        if is_selected {
+                            td = td.bg(selection_tint);
+                        } else if in_row && in_col {
                             td = td.bg(accent_cross);
                         } else if in_row || in_col {
                             td = td.bg(accent_soft);
@@ -1179,6 +1337,12 @@ impl Render for InteractiveTableWidget {
             )
             .child(TableBody::new().children(body_rows));
 
+        let outer_border = if is_selected {
+            accent_border
+        } else {
+            border_color
+        };
+
         let table_scroll = if wide_columns {
             // Keep the rounded outer border fixed to the viewport while columns scroll smoothly
             // inside via `Shift + Wheel` (or horizontal trackpad swipe), letting plain vertical
@@ -1188,8 +1352,9 @@ impl Render for InteractiveTableWidget {
                 .relative()
                 .w_full()
                 .rounded_md()
-                .border_1()
-                .border_color(border_color)
+                .when(is_selected, |d| d.border_2())
+                .when(!is_selected, |d| d.border_1())
+                .border_color(outer_border)
                 .bg(table_bg)
                 .overflow_hidden()
                 .child(
@@ -1220,7 +1385,11 @@ impl Render for InteractiveTableWidget {
                 ))
                 .into_any_element()
         } else {
-            table_el = table_el.border_1().border_color(border_color).rounded_md();
+            table_el = table_el
+                .when(is_selected, |t| t.border_2())
+                .when(!is_selected, |t| t.border_1())
+                .border_color(outer_border)
+                .rounded_md();
             div().w_full().child(table_el).into_any_element()
         };
 
@@ -1338,6 +1507,27 @@ impl Render for InteractiveTableWidget {
                                             this.emit_draft_change(draft, cx);
                                         }
                                     })),
+                            )
+                            .child(divider())
+                            .child(
+                                Button::new(("tbl-del-table", self.table.from))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(
+                                        Icon::default()
+                                            .path(UiIcon::Trash.asset_path())
+                                            .text_color(theme.danger),
+                                    )
+                                    .tooltip("Delete table")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let from = this.table.from;
+                                        let to = this.table.to;
+                                        this.editing_cell = None;
+                                        this.cell_input = None;
+                                        this.cell_subscription = None;
+                                        cx.emit(TableWidgetEvent::DeleteRequested { from, to });
+                                    })),
                             ),
                     ),
                 )
@@ -1352,6 +1542,61 @@ impl Render for InteractiveTableWidget {
             .id(("tbl-container", self.table.from))
             .w_full()
             .my_3()
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if this.read_only {
+                    return;
+                }
+                let Some((cur_row, cur_col)) = this.editing_cell else {
+                    return;
+                };
+                let (on_first, _) = this.cell_cursor_visual_edge(cx);
+                if !on_first {
+                    return;
+                }
+                cx.stop_propagation();
+                this.commit_active_edit(cx);
+                if cur_row > -1 {
+                    this.editing_cell = None;
+                    this.cell_input = None;
+                    this.cell_subscription = None;
+                    this.start_editing(cur_row - 1, cur_col, window, cx);
+                } else {
+                    let from = this.table.from;
+                    this.editing_cell = None;
+                    this.cell_input = None;
+                    this.cell_subscription = None;
+                    cx.emit(TableWidgetEvent::ExitUp { from });
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if this.read_only {
+                    return;
+                }
+                let Some((cur_row, cur_col)) = this.editing_cell else {
+                    return;
+                };
+                let (_, on_last) = this.cell_cursor_visual_edge(cx);
+                if !on_last {
+                    return;
+                }
+                cx.stop_propagation();
+                this.commit_active_edit(cx);
+                let next_row = cur_row + 1;
+                if (next_row as usize) < this.table.rows.len() {
+                    this.editing_cell = None;
+                    this.cell_input = None;
+                    this.cell_subscription = None;
+                    this.start_editing(next_row, cur_col, window, cx);
+                } else {
+                    let to = this.table.to;
+                    this.editing_cell = None;
+                    this.cell_input = None;
+                    this.cell_subscription = None;
+                    cx.emit(TableWidgetEvent::ExitDown { to });
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.read_only || this.editing_cell.is_none() {
                     return;
@@ -1473,5 +1718,19 @@ mod tests {
                 show_right: false
             }
         );
+    }
+
+    #[test]
+    fn table_cell_multiline_br_roundtrip_and_rendering() {
+        let raw = "Line 1<br>Line 2<BR />**Bold**";
+        let editable = table_cell_source_to_edit_text(raw);
+        assert_eq!(editable, "Line 1\nLine 2\n**Bold**");
+
+        let serialized = table_cell_edit_text_to_source("Line 1\nLine 2 | pipe\n**Bold**");
+        assert_eq!(serialized, "Line 1<br>Line 2 \\| pipe<br>**Bold**");
+
+        let (plain, runs) = parse_table_cell_inline_runs("First<br>**Second**");
+        assert_eq!(plain, "First\nSecond");
+        assert_eq!(runs, vec![(6..12, TableInlineStyle::Bold)]);
     }
 }

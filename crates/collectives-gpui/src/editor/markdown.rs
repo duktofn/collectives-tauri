@@ -1041,14 +1041,15 @@ pub fn build_live_markdown_decorations_with_theme(
             continue;
         }
 
-        // WikiLink `[[...]]` live decorations
+        // WikiLink `[[...]]` and media embed `![[...]]` live decorations
         let mut scan_pos = 0usize;
         while let Some(rel) = line[scan_pos..].find("[[") {
             let start = scan_pos + rel;
             if let Some(end_rel) = line[start + 2..].find("]]") {
+                let is_embed = start > 0 && line.as_bytes()[start - 1] == b'!';
                 let close_from = start + 2 + end_rel;
                 let end = close_from + 2;
-                let abs_from = ls + start;
+                let abs_from = ls + if is_embed { start - 1 } else { start };
                 let abs_open_to = ls + start + 2;
                 let abs_close_from = ls + close_from;
                 let abs_to = ls + end;
@@ -1062,8 +1063,13 @@ pub fn build_live_markdown_decorations_with_theme(
                     },
                 ));
                 if abs_open_to < abs_close_from {
-                    decs.push(TextDecoration::new(
-                        abs_open_to..abs_close_from,
+                    let inner_style = if is_embed {
+                        HighlightStyle {
+                            color: Some(code_text),
+                            background_color: Some(code_bg),
+                            ..Default::default()
+                        }
+                    } else {
                         HighlightStyle {
                             color: Some(link_color),
                             underline: Some(UnderlineStyle {
@@ -1072,7 +1078,11 @@ pub fn build_live_markdown_decorations_with_theme(
                                 wavy: false,
                             }),
                             ..Default::default()
-                        },
+                        }
+                    };
+                    decs.push(TextDecoration::new(
+                        abs_open_to..abs_close_from,
+                        inner_style,
                     ));
                 }
                 decs.push(TextDecoration::new(

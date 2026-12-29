@@ -63,8 +63,9 @@ use crate::types::{
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Copy as InputCopy, Cut as InputCut, Editor, EditorState, InputEvent, Paste as InputPaste,
-    SelectAll as InputSelectAll, Textarea, TextareaState,
+    Backspace as InputBackspace, Copy as InputCopy, Cut as InputCut, Delete as InputDelete, Editor,
+    EditorState, Enter as InputEnter, InputEvent, MoveDown, MoveLeft, MoveRight, MoveUp,
+    Paste as InputPaste, SelectAll as InputSelectAll, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
@@ -73,10 +74,11 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity,
     EventEmitter, FocusHandle, Focusable, Font, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TextRun, Window, div, list,
-    point, prelude::FluentBuilder as _, px, relative, transparent_black,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TextRun, Window, div, list, point, prelude::FluentBuilder as _, px, relative,
+    transparent_black,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -466,6 +468,34 @@ impl VisualMarkdownMap {
             Err(idx) if idx >= self.char_map.len() => self.char_map.last().unwrap().1,
             Err(idx) => self.char_map[idx - 1].1,
         }
+    }
+
+    /// Map a non-empty UTF-8 byte span `vis_start..vis_end` inside `self.visible_text` to the
+    /// exact inclusive raw byte span in `raw_block`, stopping right after the last selected
+    /// visible character (so closing Markdown delimiters like `**` are never half-captured).
+    pub fn raw_range_for_visible_span(
+        &self,
+        raw_block: &str,
+        vis_start: usize,
+        vis_end: usize,
+    ) -> Range<usize> {
+        let start = clamp_char_boundary(raw_block, self.raw_offset_for_visible(vis_start));
+        if vis_end <= vis_start {
+            return start..start;
+        }
+        let clamped_vis_end = clamp_char_boundary(&self.visible_text, vis_end);
+        if let Some((last_vis, last_ch)) =
+            self.visible_text[..clamped_vis_end].char_indices().last()
+        {
+            let last_raw = self.raw_offset_for_visible(last_vis);
+            let end = clamp_char_boundary(
+                raw_block,
+                (last_raw + last_ch.len_utf8()).min(raw_block.len()),
+            );
+            return start..end.max(start);
+        }
+        let end = clamp_char_boundary(raw_block, self.raw_offset_for_visible(clamped_vis_end));
+        start..end.max(start)
     }
 }
 
@@ -937,6 +967,475 @@ pub fn build_context_menu_spec(
     items
 }
 
+/// Delete a byte range from `source`, collapsing any leftover triple-newline seams so
+/// removing whole blocks (tables, headings, embeds, paragraphs) leaves clean Markdown.
+pub fn delete_document_range(source: &str, range: Range<usize>) -> TextEditResult {
+    let from = clamp_char_boundary(source, range.start.min(range.end));
+    let to = clamp_char_boundary(source, range.start.max(range.end));
+    if from >= to {
+        return TextEditResult {
+            new_text: source.to_string(),
+            new_selection: from..from,
+            isolate_history: true,
+        };
+    }
+
+    let mut before = &source[..from];
+    let mut after = &source[to..];
+
+    // Collapse redundant blank lines at the deletion seam
+    if before.is_empty() {
+        after = after.trim_start_matches(['\r', '\n']);
+    } else if after.is_empty() {
+        before = before.trim_end_matches(['\r', '\n']);
+    } else {
+        let before_nls = before
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\n' || b == b'\r')
+            .filter(|&b| b == b'\n')
+            .count();
+        let after_nls = after
+            .bytes()
+            .take_while(|&b| b == b'\n' || b == b'\r')
+            .filter(|&b| b == b'\n')
+            .count();
+        if before_nls + after_nls >= 3 {
+            let excess = (before_nls + after_nls) - 2;
+            let mut stripped = 0usize;
+            while stripped < excess {
+                if let Some(rest) = after.strip_prefix("\r\n") {
+                    after = rest;
+                    stripped += 1;
+                } else if let Some(rest) = after.strip_prefix('\n') {
+                    after = rest;
+                    stripped += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut new_text = String::with_capacity(before.len() + after.len());
+    new_text.push_str(before);
+    let caret = new_text.len();
+    new_text.push_str(after);
+    TextEditResult {
+        new_text,
+        new_selection: caret..caret,
+        isolate_history: true,
+    }
+}
+
+/// Decide whether live typing inside an active Write-mode block introduced a structural
+/// boundary (such as pressing Enter after a Heading or `![[...]]` media embed, or adding
+/// a blank line / sibling block) that should immediately split into separate rendered blocks.
+pub fn should_resplit_active_block(prev_kind: &MarkdownBlockKind, new_block_text: &str) -> bool {
+    if !new_block_text.contains('\n') {
+        return false;
+    }
+    if matches!(
+        prev_kind,
+        MarkdownBlockKind::Heading { .. }
+            | MarkdownBlockKind::HorizontalRule
+            | MarkdownBlockKind::MediaEmbed(_)
+    ) {
+        return true;
+    }
+    if matches!(
+        prev_kind,
+        MarkdownBlockKind::FencedCode { .. } | MarkdownBlockKind::Frontmatter
+    ) {
+        return parse_markdown_blocks(new_block_text).len() > 1;
+    }
+    let sub_blocks = parse_markdown_blocks(new_block_text);
+    if sub_blocks.len() > 1 {
+        return true;
+    }
+    if new_block_text.ends_with('\n') || new_block_text.ends_with("\r\n") {
+        if new_block_text.ends_with("\n\n") || new_block_text.ends_with("\r\n\r\n") {
+            return true;
+        }
+        if let Some(first) = sub_blocks.first()
+            && matches!(
+                first.kind,
+                MarkdownBlockKind::Heading { .. }
+                    | MarkdownBlockKind::MediaEmbed(_)
+                    | MarkdownBlockKind::HorizontalRule
+                    | MarkdownBlockKind::ListItem { .. }
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse Markdown blocks and guarantee an editable block slot covering `caret` — inserting an
+/// ephemeral empty `Paragraph` block when `caret` sits on a blank or newly-created line so
+/// preceding Headings and `![[...]]` media embeds render immediately above the active cursor.
+pub fn build_blocks_with_caret_slot(source: &str, caret: usize) -> (Vec<MarkdownBlock>, usize) {
+    let caret = clamp_char_boundary(source, caret);
+    let mut blocks = parse_markdown_blocks(source);
+    if let Some(idx) = blocks
+        .iter()
+        .position(|b| b.range.start <= caret && caret <= b.range.end)
+    {
+        return (blocks, idx);
+    }
+
+    let insert_at = blocks
+        .iter()
+        .position(|b| b.range.start > caret)
+        .unwrap_or(blocks.len());
+    blocks.insert(
+        insert_at,
+        MarkdownBlock {
+            index: insert_at,
+            range: caret..caret,
+            kind: MarkdownBlockKind::Paragraph,
+        },
+    );
+    for (idx, blk) in blocks.iter_mut().enumerate() {
+        blk.index = idx;
+    }
+    (blocks, insert_at)
+}
+
+/// Compute the text edit when pressing `Backspace` at byte 0 of `blocks[block_idx]` in Write mode.
+/// Removes an empty line cleanly or merges adjacent text blocks without leaving phantom lines.
+pub fn merge_adjacent_blocks_on_backspace(
+    source: &str,
+    blocks: &[MarkdownBlock],
+    block_idx: usize,
+) -> Option<TextEditResult> {
+    let curr = blocks.get(block_idx)?;
+    if block_idx == 0 {
+        if curr.range.is_empty() && blocks.len() > 1 {
+            let next_start = blocks[1].range.start.min(source.len());
+            if next_start > 0 {
+                return Some(TextEditResult {
+                    new_text: source[next_start..].to_string(),
+                    new_selection: 0..0,
+                    isolate_history: true,
+                });
+            }
+        }
+        return None;
+    }
+
+    let prev = &blocks[block_idx - 1];
+    let sep_start = prev.range.end.min(source.len());
+    let sep_end = curr.range.start.min(source.len());
+    if sep_end <= sep_start {
+        return None;
+    }
+
+    let sep = &source[sep_start..sep_end];
+    let nl_count = sep.bytes().filter(|&b| b == b'\n').count();
+
+    // Removing a single preceding newline on an empty line or collapsing `\n\n` -> `\n`
+    if nl_count >= 2 || curr.range.is_empty() {
+        let cut_from = if sep.ends_with("\r\n") {
+            sep_end.saturating_sub(2)
+        } else if sep.ends_with('\n') {
+            sep_end.saturating_sub(1)
+        } else {
+            sep_start
+        };
+        let mut new_text = String::with_capacity(source.len());
+        new_text.push_str(&source[..cut_from]);
+        new_text.push_str(&source[sep_end..]);
+        return Some(TextEditResult {
+            new_text,
+            new_selection: cut_from..cut_from,
+            isolate_history: true,
+        });
+    }
+
+    // Do not text-merge directly into non-text widget blocks (tables, charts, HRs)
+    if matches!(
+        prev.kind,
+        MarkdownBlockKind::Table(_)
+            | MarkdownBlockKind::Chart { .. }
+            | MarkdownBlockKind::HorizontalRule
+    ) {
+        return None;
+    }
+
+    // Single newline between text blocks: join `curr` onto the end of `prev`
+    let mut new_text = String::with_capacity(source.len());
+    new_text.push_str(&source[..sep_start]);
+    new_text.push_str(&source[sep_end..]);
+    Some(TextEditResult {
+        new_text,
+        new_selection: sep_start..sep_start,
+        isolate_history: true,
+    })
+}
+
+/// Compute the text edit when pressing `Delete` at the end of `blocks[block_idx]` in Write mode.
+pub fn merge_adjacent_blocks_on_delete(
+    source: &str,
+    blocks: &[MarkdownBlock],
+    block_idx: usize,
+) -> Option<TextEditResult> {
+    let curr = blocks.get(block_idx)?;
+    let next = blocks.get(block_idx + 1)?;
+    let sep_start = curr.range.end.min(source.len());
+    let sep_end = next.range.start.min(source.len());
+    if sep_end <= sep_start {
+        return None;
+    }
+
+    let sep = &source[sep_start..sep_end];
+    let nl_count = sep.bytes().filter(|&b| b == b'\n').count();
+
+    if curr.range.is_empty() || nl_count >= 2 {
+        let cut_to = if sep.starts_with("\r\n") {
+            (sep_start + 2).min(sep_end)
+        } else if sep.starts_with('\n') {
+            (sep_start + 1).min(sep_end)
+        } else {
+            sep_end
+        };
+        let mut new_text = String::with_capacity(source.len());
+        new_text.push_str(&source[..sep_start]);
+        new_text.push_str(&source[cut_to..]);
+        return Some(TextEditResult {
+            new_text,
+            new_selection: sep_start..sep_start,
+            isolate_history: true,
+        });
+    }
+
+    if matches!(
+        next.kind,
+        MarkdownBlockKind::Table(_)
+            | MarkdownBlockKind::Chart { .. }
+            | MarkdownBlockKind::HorizontalRule
+    ) {
+        return None;
+    }
+
+    let mut new_text = String::with_capacity(source.len());
+    new_text.push_str(&source[..sep_start]);
+    new_text.push_str(&source[sep_end..]);
+    Some(TextEditResult {
+        new_text,
+        new_selection: sep_start..sep_start,
+        isolate_history: true,
+    })
+}
+
+/// Target byte offset within `block_text` when entering from above (`from_top = true`, first line)
+/// or below (`from_top = false`, last line), preserving horizontal character column.
+pub fn target_offset_in_block_for_column(
+    block_text: &str,
+    from_top: bool,
+    desired_char_col: usize,
+) -> usize {
+    if block_text.is_empty() {
+        return 0;
+    }
+    let lines = crate::editor::commands::all_line_bounds(block_text);
+    let (ls, le) = if from_top {
+        lines.first().copied().unwrap_or((0, block_text.len()))
+    } else {
+        lines.last().copied().unwrap_or((0, block_text.len()))
+    };
+    let line = &block_text[ls..le];
+    let rel_byte = line
+        .char_indices()
+        .nth(desired_char_col)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    clamp_char_boundary(block_text, ls + rel_byte)
+}
+
+/// Expand and refine a Write-mode rendered/drag selection into exact UTF-8 byte bounds in `source`.
+/// Handles single-block visible text selections (including headings/lists/inline formatting),
+/// multi-block selections, and atomic widget blocks (`Table`, `Chart`, `MediaEmbed`, `HorizontalRule`).
+pub fn resolve_rendered_selection_range(
+    source: &str,
+    blocks: &[MarkdownBlock],
+    drag_range: Option<Range<usize>>,
+    selected_visible_text: &str,
+) -> Option<Range<usize>> {
+    let trimmed_visible = selected_visible_text.trim();
+
+    // 1. If we have both a drag range and single-block `TextSelection` text, refine to exact
+    //    characters in that block (and expand to full block range if the entire visible text is selected).
+    if let Some(ref drag) = drag_range {
+        let mut lo = clamp_char_boundary(source, drag.start.min(drag.end));
+        let mut hi = clamp_char_boundary(source, drag.start.max(drag.end));
+
+        // Expand across any intersected widget blocks (Table, Chart, MediaEmbed, HR)
+        for blk in blocks {
+            let is_atomic = matches!(
+                blk.kind,
+                MarkdownBlockKind::Table(_)
+                    | MarkdownBlockKind::Chart { .. }
+                    | MarkdownBlockKind::MediaEmbed(_)
+                    | MarkdownBlockKind::HorizontalRule
+            );
+            if is_atomic && lo <= blk.range.end && hi >= blk.range.start {
+                lo = lo.min(blk.range.start);
+                hi = hi.max(blk.range.end);
+            }
+        }
+
+        // If selection falls inside a single text block and `TextSelection` gave us exact visible text,
+        // map that exact visible text via `VisualMarkdownMap` (fixes double-click / partial drag precision).
+        if !trimmed_visible.is_empty()
+            && !trimmed_visible.contains('\n')
+            && let Some(blk) = blocks
+                .iter()
+                .find(|b| lo >= b.range.start && hi <= b.range.end)
+            && !matches!(
+                blk.kind,
+                MarkdownBlockKind::Table(_)
+                    | MarkdownBlockKind::Chart { .. }
+                    | MarkdownBlockKind::MediaEmbed(_)
+                    | MarkdownBlockKind::HorizontalRule
+            )
+        {
+            let raw_block = &source[blk.range.clone()];
+            let vmap = build_visual_markdown_map(raw_block, &blk.kind);
+            if vmap.visible_text.trim() == trimmed_visible {
+                return Some(blk.range.clone());
+            }
+            if let Some(pos) = find_closest_substring(&vmap.visible_text, selected_visible_text, 0)
+                .or_else(|| find_closest_substring(&vmap.visible_text, trimmed_visible, 0))
+            {
+                let match_len = if vmap.visible_text[pos..].starts_with(selected_visible_text) {
+                    selected_visible_text.len()
+                } else {
+                    trimmed_visible.len()
+                };
+                let span = vmap.raw_range_for_visible_span(raw_block, pos, pos + match_len);
+                let mut raw_s = blk.range.start + span.start;
+                let mut raw_e = blk.range.start + span.end;
+                expand_matching_inline_delimiters(source, &mut raw_s, &mut raw_e);
+                if raw_s < raw_e {
+                    return Some(raw_s..raw_e);
+                }
+            }
+        }
+
+        // If selection starts right at the visible content start of a Heading/ListItem/Blockquote
+        // and covers to (or past) its end, include its leading `# ` / `- ` / `> ` syntax markers too.
+        if let Some(first_blk) = blocks
+            .iter()
+            .find(|b| lo >= b.range.start && lo < b.range.end)
+            && matches!(
+                first_blk.kind,
+                MarkdownBlockKind::Heading { .. }
+                    | MarkdownBlockKind::ListItem { .. }
+                    | MarkdownBlockKind::Blockquote { .. }
+            )
+        {
+            let raw_block = &source[first_blk.range.clone()];
+            let vmap = build_visual_markdown_map(raw_block, &first_blk.kind);
+            let visible_raw_start = first_blk.range.start + vmap.raw_offset_for_visible(0);
+            if lo <= visible_raw_start && hi >= first_blk.range.end {
+                lo = first_blk.range.start;
+            }
+        }
+
+        if lo < hi {
+            return Some(lo..hi);
+        }
+    }
+
+    // 2. Fallback when only `TextSelection::selected_text` is available (e.g. double-click/triple-click)
+    if !trimmed_visible.is_empty() {
+        // Try matching within a single block first
+        for blk in blocks {
+            if matches!(
+                blk.kind,
+                MarkdownBlockKind::Table(_)
+                    | MarkdownBlockKind::Chart { .. }
+                    | MarkdownBlockKind::MediaEmbed(_)
+                    | MarkdownBlockKind::HorizontalRule
+            ) {
+                continue;
+            }
+            let raw_block = &source[blk.range.clone()];
+            let vmap = build_visual_markdown_map(raw_block, &blk.kind);
+            if vmap.visible_text.trim() == trimmed_visible {
+                return Some(blk.range.clone());
+            }
+            if let Some(pos) = vmap
+                .visible_text
+                .find(selected_visible_text)
+                .or_else(|| vmap.visible_text.find(trimmed_visible))
+            {
+                let match_len = if vmap.visible_text[pos..].starts_with(selected_visible_text) {
+                    selected_visible_text.len()
+                } else {
+                    trimmed_visible.len()
+                };
+                let span = vmap.raw_range_for_visible_span(raw_block, pos, pos + match_len);
+                let mut raw_s = blk.range.start + span.start;
+                let mut raw_e = blk.range.start + span.end;
+                expand_matching_inline_delimiters(source, &mut raw_s, &mut raw_e);
+                if raw_s < raw_e {
+                    return Some(raw_s..raw_e);
+                }
+            }
+        }
+        // Fallback direct raw substring match
+        if let Some(pos) = source.find(selected_visible_text) {
+            return Some(pos..(pos + selected_visible_text.len()));
+        }
+    }
+
+    None
+}
+
+fn expand_matching_inline_delimiters(source: &str, start: &mut usize, end: &mut usize) {
+    loop {
+        let mut expanded = false;
+        for delim in ["***", "___", "**", "__", "~~", "`", "*", "_"] {
+            let dlen = delim.len();
+            if *start >= dlen
+                && *end + dlen <= source.len()
+                && source.is_char_boundary(*start - dlen)
+                && source.is_char_boundary(*end + dlen)
+                && &source[*start - dlen..*start] == delim
+                && &source[*end..*end + dlen] == delim
+            {
+                *start -= dlen;
+                *end += dlen;
+                expanded = true;
+                break;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+}
+
+fn find_closest_substring(haystack: &str, needle: &str, preferred: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut search = 0usize;
+    while let Some(rel) = haystack[search..].find(needle) {
+        let idx = search + rel;
+        let dist = idx.abs_diff(preferred);
+        if best.is_none_or(|(_, best_d)| dist < best_d) {
+            best = Some((idx, dist));
+        }
+        search = idx + needle.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    best.map(|(idx, _)| idx)
+}
+
 /// Primary GPUI Editor view hosting real-time Markdown Write (`EditRender`),
 /// Markdown Read (`View`), Source/Code (`EditSource`), and standalone HTML Preview (`View`).
 pub struct EditorView {
@@ -964,6 +1463,7 @@ pub struct EditorView {
     source_editor: Entity<EditorState>,
     source_editor_uses_custom_factory: bool,
     active_block_editor: Entity<TextareaState>,
+    active_block_placeholder_visible: bool,
     active_block_deco_fingerprint: Option<(u64, Range<usize>, bool)>,
     active_block_index: Option<usize>,
     active_block_last_cursor: usize,
@@ -976,6 +1476,12 @@ pub struct EditorView {
     /// Cached `TextSelection` text captured right when the right-click context menu opens on
     /// rendered `TextView` blocks (Read mode or inactive Write blocks).
     last_rendered_selection: Option<String>,
+    /// Document-level selection range for Write-mode drag selections (including across blocks
+    /// and atomic widgets like Tables/Charts/MediaEmbeds) and `Ctrl+A` whole-document selection.
+    doc_selection_range: Option<Range<usize>>,
+    drag_selecting: bool,
+    drag_anchor_pos: Option<Point<Pixels>>,
+    drag_head_pos: Option<Point<Pixels>>,
 
     // Cached interactive block widgets (keyed by block start byte)
     table_widgets: HashMap<usize, Entity<InteractiveTableWidget>>,
@@ -1035,7 +1541,7 @@ impl EditorView {
         let source_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .searchable(false)
-                .soft_wrap(false)
+                .soft_wrap(true)
                 .line_number(true)
                 .placeholder("Start writing…");
             state.set_highlighter_factory(collectives_highlighter_factory(), cx);
@@ -1045,11 +1551,12 @@ impl EditorView {
 
         // Native auto-grow `TextareaState` has ZERO code-editor gutter shift and ZERO internal
         // scrolling — matching Obsidian Live Preview geometry pixel-for-pixel.
+        // Placeholder is managed dynamically so emptied blocks in non-empty notes never show `"Type..."`.
         let active_block_editor = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 500)
                 .soft_wrap(true)
-                .placeholder("Type Markdown or '/' for commands…")
+                .placeholder("")
         });
         let media_viewer = cx.new(|_| MediaViewerView::new());
 
@@ -1152,6 +1659,7 @@ impl EditorView {
             source_editor,
             source_editor_uses_custom_factory: true,
             active_block_editor,
+            active_block_placeholder_visible: false,
             active_block_deco_fingerprint: None,
             active_block_index: None,
             active_block_last_cursor: 0,
@@ -1159,6 +1667,10 @@ impl EditorView {
             rendered_block_bounds: Rc::new(RefCell::new(HashMap::new())),
             highlighted_outline_block: None,
             last_rendered_selection: None,
+            doc_selection_range: None,
+            drag_selecting: false,
+            drag_anchor_pos: None,
+            drag_head_pos: None,
             table_widgets: HashMap::new(),
             chart_widgets: HashMap::new(),
             media_widgets: HashMap::new(),
@@ -1216,6 +1728,10 @@ impl EditorView {
         self.rendered_block_bounds.borrow_mut().clear();
         self.highlighted_outline_block = None;
         self.last_rendered_selection = None;
+        self.doc_selection_range = None;
+        self.drag_selecting = false;
+        self.drag_anchor_pos = None;
+        self.drag_head_pos = None;
         self.scroll_anim_task = None;
         self.slash_query = None;
         self.slash_items.clear();
@@ -1278,7 +1794,7 @@ impl EditorView {
             let new_source_editor = cx.new(|cx| {
                 let mut state = EditorState::new(window, cx)
                     .searchable(false)
-                    .soft_wrap(false)
+                    .soft_wrap(true)
                     .line_number(true)
                     .placeholder("Start writing…");
                 if needs_custom {
@@ -1353,6 +1869,10 @@ impl EditorView {
         self.rendered_block_bounds.borrow_mut().clear();
         self.highlighted_outline_block = None;
         self.last_rendered_selection = None;
+        self.doc_selection_range = None;
+        self.drag_selecting = false;
+        self.drag_anchor_pos = None;
+        self.drag_head_pos = None;
         self.scroll_anim_task = None;
         self.slash_query = None;
         self.slash_items.clear();
@@ -1480,6 +2000,10 @@ impl EditorView {
         self.rendered_block_bounds.borrow_mut().clear();
         self.highlighted_outline_block = None;
         self.last_rendered_selection = None;
+        self.doc_selection_range = None;
+        self.drag_selecting = false;
+        self.drag_anchor_pos = None;
+        self.drag_head_pos = None;
         self.mode = next;
         if self.file_kind == DocumentFileKind::Markdown && !self.read_only {
             self.last_markdown_mode = next;
@@ -1930,6 +2454,7 @@ impl EditorView {
         if self.highlighted_outline_block != Some(block_index) {
             self.highlighted_outline_block = None;
         }
+        self.set_doc_selection(None, cx);
         self.active_block_index = Some(block_index);
         self.active_block_last_cursor = sel_end;
         self.active_block_deco_fingerprint = None;
@@ -1942,10 +2467,317 @@ impl EditorView {
             state.focus(window, cx);
         });
         self.suppress_editor_sync = false;
+        self.sync_active_block_placeholder(window, cx);
         self.update_active_block_decorations(cx);
         self.block_list_state
             .remeasure_items(block_index..block_index + 1);
         cx.notify();
+    }
+
+    fn sync_active_block_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show = self.source.is_empty() && self.blocks.len() <= 1;
+        if self.active_block_placeholder_visible == show {
+            return;
+        }
+        self.active_block_placeholder_visible = show;
+        let desired = if show {
+            "Type Markdown or '/' for commands…"
+        } else {
+            ""
+        };
+        self.active_block_editor.update(cx, |state, cx| {
+            state.set_placeholder(desired, window, cx);
+        });
+    }
+
+    fn set_doc_selection(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        self.doc_selection_range = range.clone();
+        for (&table_from, widget) in &self.table_widgets {
+            let is_sel = range.as_ref().is_some_and(|r| {
+                self.blocks.iter().any(|b| {
+                    matches!(b.kind, MarkdownBlockKind::Table(ref t) if t.from == table_from)
+                        && r.start < b.range.end
+                        && r.end > b.range.start
+                })
+            });
+            widget.update(cx, |w, cx| w.set_selected(is_sel, cx));
+        }
+    }
+
+    fn clear_doc_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_selecting = false;
+        self.drag_anchor_pos = None;
+        self.drag_head_pos = None;
+        self.last_rendered_selection = None;
+        if TextSelection::has_selection(window, cx) {
+            TextSelection::clear(window, cx);
+        }
+        self.set_doc_selection(None, cx);
+    }
+
+    /// Re-segment the Markdown document around `abs_sel` and keep the caret actively focused
+    /// inside the block covering `abs_sel` (creating an ephemeral empty Paragraph slot when
+    /// `abs_sel` lands on a freshly inserted blank line after a Heading or `![[...]]` embed).
+    fn resegment_and_focus_caret(
+        &mut self,
+        abs_sel: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_scroll = self.block_list_state.logical_scroll_top();
+        let start = clamp_char_boundary(&self.source, abs_sel.start.min(abs_sel.end));
+        let end = clamp_char_boundary(&self.source, abs_sel.start.max(abs_sel.end));
+        let (new_blocks, target_idx) = build_blocks_with_caret_slot(&self.source, start);
+        self.blocks = new_blocks;
+        self.outline_headings = extract_outline_headings(&self.source);
+        self.sync_block_list_state(false, Some(prev_scroll));
+
+        let block_range = self.blocks[target_idx].range.clone();
+        let rel_start = start
+            .saturating_sub(block_range.start)
+            .min(block_range.len());
+        let rel_end = end.saturating_sub(block_range.start).min(block_range.len());
+        let block_text = self.source[block_range.clone()].to_string();
+
+        self.set_doc_selection(None, cx);
+        self.active_block_index = Some(target_idx);
+        self.active_block_last_cursor = rel_end;
+        self.active_block_deco_fingerprint = None;
+        self.selection = start..end;
+
+        self.suppress_editor_sync = true;
+        self.active_block_editor.update(cx, |state, cx| {
+            state.set_value(block_text, window, cx);
+            state.set_selected_range(rel_start..rel_end, cx);
+            state.focus(window, cx);
+        });
+        self.suppress_editor_sync = false;
+        self.sync_active_block_placeholder(window, cx);
+        self.update_active_block_decorations(cx);
+        self.block_list_state
+            .remeasure_items(target_idx..target_idx + 1);
+        self.block_list_state.scroll_to_reveal_item(target_idx);
+        cx.notify();
+    }
+
+    fn active_block_cursor_visual_edge(&self, cx: &App) -> (bool, bool) {
+        let state = self.active_block_editor.read(cx);
+        let text = state.value();
+        let sel = state.selected_range();
+        if text.is_empty() {
+            return (true, true);
+        }
+        if let (Some((cursor_bounds, line_height)), Some(text_bounds)) =
+            (state.cursor_layout(), state.text_bounds())
+        {
+            let lh: f32 = line_height.into();
+            if lh > 1.0 {
+                let rel_y: f32 = (cursor_bounds.origin.y - text_bounds.origin.y).into();
+                let visual_row = (rel_y / lh).round().max(0.0) as usize;
+                let total_rows = state.display_map().wrap_row_count().max(1);
+                return (visual_row == 0, visual_row + 1 >= total_rows);
+            }
+        }
+        let cursor = sel.start.min(text.len());
+        let on_first = !text[..cursor].contains('\n');
+        let on_last = !text[cursor..].contains('\n');
+        (on_first, on_last)
+    }
+
+    fn navigate_to_adjacent_block(
+        &mut self,
+        from_block_idx: usize,
+        direction: isize,
+        desired_char_col: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only || self.mode != EditorMode::EditRender {
+            return false;
+        }
+        let Some(target_idx) = from_block_idx.checked_add_signed(direction) else {
+            return false;
+        };
+        if target_idx >= self.blocks.len() {
+            return false;
+        }
+
+        // Remember target byte offset BEFORE committing, because committing an ephemeral empty
+        // block can shift block indices.
+        let target_start = self.blocks[target_idx].range.start;
+        let moving_down = direction > 0;
+        self.commit_and_deactivate_active_block(window, cx);
+
+        let resolved_idx = if moving_down {
+            self.blocks
+                .iter()
+                .position(|b| b.range.start >= target_start)
+                .or_else(|| self.blocks.len().checked_sub(1))
+        } else {
+            self.blocks
+                .iter()
+                .rposition(|b| b.range.start <= target_start)
+        };
+        let Some(idx) = resolved_idx else {
+            return false;
+        };
+
+        self.block_list_state.scroll_to_reveal_item(idx);
+
+        match &self.blocks[idx].kind {
+            MarkdownBlockKind::Table(table) => {
+                let table_clone = table.clone();
+                let widget = self.ensure_table_widget(&table_clone, self.read_only, window, cx);
+                widget.update(cx, |w, cx| w.start_editing_edge(moving_down, window, cx));
+                cx.notify();
+                true
+            }
+            _ => {
+                let block_text = &self.source[self.blocks[idx].range.clone()];
+                let offset = match desired_char_col {
+                    Some(col) => target_offset_in_block_for_column(block_text, moving_down, col),
+                    None if moving_down => 0,
+                    None => block_text.len(),
+                };
+                self.activate_block(idx, Some(offset), window, cx);
+                true
+            }
+        }
+    }
+
+    fn resolve_screen_point_to_doc_offset(
+        &self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
+        let bounds_map = self.rendered_block_bounds.borrow();
+        if bounds_map.is_empty() || self.blocks.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<(usize, Bounds<Pixels>)> = bounds_map
+            .iter()
+            .filter(|&(&idx, _)| idx < self.blocks.len())
+            .map(|(&idx, &b)| (idx, b))
+            .collect();
+        entries.sort_by(|a, b| {
+            let ay: f32 = a.1.origin.y.into();
+            let by: f32 = b.1.origin.y.into();
+            ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        drop(bounds_map);
+
+        let py: f32 = pos.y.into();
+        let first = entries.first()?;
+        let last = entries.last()?;
+        let first_top: f32 = first.1.origin.y.into();
+        let last_bottom: f32 = last.1.bottom().into();
+
+        if py < first_top {
+            let blk = &self.blocks[first.0];
+            return Some((first.0, blk.range.start));
+        }
+        if py > last_bottom {
+            let blk = &self.blocks[last.0];
+            return Some((last.0, blk.range.end));
+        }
+
+        // Exact vertical hit first, otherwise closest block center
+        let hit = entries
+            .iter()
+            .find(|(_, b)| {
+                let top: f32 = b.origin.y.into();
+                let bot: f32 = b.bottom().into();
+                py >= top && py <= bot
+            })
+            .copied()
+            .or_else(|| {
+                entries.iter().copied().min_by(|(_, a), (_, b)| {
+                    let ac: f32 = (a.origin.y + a.size.height * 0.5).into();
+                    let bc: f32 = (b.origin.y + b.size.height * 0.5).into();
+                    (ac - py)
+                        .abs()
+                        .partial_cmp(&(bc - py).abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })?;
+
+        let (blk_idx, bounds) = hit;
+        let blk = &self.blocks[blk_idx];
+        match &blk.kind {
+            MarkdownBlockKind::Table(_)
+            | MarkdownBlockKind::Chart { .. }
+            | MarkdownBlockKind::MediaEmbed(_)
+            | MarkdownBlockKind::HorizontalRule => {
+                let center_y: f32 = (bounds.origin.y + bounds.size.height * 0.5).into();
+                let off = if py < center_y {
+                    blk.range.start
+                } else {
+                    blk.range.end
+                };
+                Some((blk_idx, off))
+            }
+            _ => {
+                let rel = self
+                    .resolve_click_offset_in_block(blk_idx, pos, window, cx)
+                    .unwrap_or(0);
+                Some((blk_idx, (blk.range.start + rel).min(blk.range.end)))
+            }
+        }
+    }
+
+    fn delete_active_doc_selection(
+        &mut self,
+        replacement: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only || self.mode != EditorMode::EditRender {
+            return false;
+        }
+        let range = self.doc_selection_range.clone().or_else(|| {
+            let vis = TextSelection::selected_text(window, cx);
+            if vis.is_empty() {
+                None
+            } else {
+                resolve_rendered_selection_range(&self.source, &self.blocks, None, &vis)
+            }
+        });
+        let Some(range) = range else {
+            return false;
+        };
+        if range.start >= range.end || range.end > self.source.len() {
+            return false;
+        }
+
+        self.push_undo_snapshot();
+        self.clear_doc_selection(window, cx);
+
+        let (next_text, caret) = if let Some(rep) = replacement {
+            let from = clamp_char_boundary(&self.source, range.start);
+            let to = clamp_char_boundary(&self.source, range.end);
+            let mut updated = String::with_capacity(self.source.len() - (to - from) + rep.len());
+            updated.push_str(&self.source[..from]);
+            updated.push_str(rep);
+            updated.push_str(&self.source[to..]);
+            (updated, from + rep.len())
+        } else {
+            let res = delete_document_range(&self.source, range);
+            (res.new_text, res.new_selection.start)
+        };
+
+        self.source = next_text;
+        self.sync_source_editor_from_doc(window, cx);
+        self.emit_content_changed(cx);
+        if replacement.is_some() || !self.source.is_empty() {
+            self.resegment_and_focus_caret(caret..caret, window, cx);
+        } else {
+            self.active_block_index = None;
+            self.rebuild_derived_state();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+        true
     }
 
     /// Map a pointer click position inside an inactive rendered Markdown `TextView` block
@@ -2184,7 +3016,19 @@ impl EditorView {
             next_source.push_str(&self.source[block.range.end..]);
             let delta_end = block.range.start + new_block_text.len();
             self.source = next_source;
-            self.selection = (block.range.start + sel.start)..(block.range.start + sel.end);
+            let abs_sel = (block.range.start + sel.start)..(block.range.start + sel.end);
+            self.selection = abs_sel.clone();
+
+            // Live structural re-segmentation (`Issue 5`): pressing Enter after a Heading or
+            // `![[...]]` media embed, or adding a blank line / sibling block, splits immediately
+            // so the Heading/image renders above and new lines use clean body typography!
+            if should_resplit_active_block(&block.kind, &new_block_text) {
+                self.emit_content_changed(cx);
+                self.resegment_and_focus_caret(abs_sel, window, cx);
+                self.refresh_slash_menu(cx);
+                return;
+            }
+
             // Update active block end in place without tearing down the active editor mid-keystroke
             self.blocks[block_idx].range.end = delta_end;
             let shift: isize =
@@ -2193,9 +3037,27 @@ impl EditorView {
                 later.range.start = (later.range.start as isize + shift).max(0) as usize;
                 later.range.end = (later.range.end as isize + shift).max(0) as usize;
             }
+
+            // Live single-block kind update (e.g. typing `# ` turns Paragraph -> H1 live; deleting
+            // `# ` turns H1 -> Paragraph live) without collapsing MediaEmbed/Table/Chart mid-typing.
+            let single_parsed = parse_markdown_blocks(&new_block_text);
+            if single_parsed.len() == 1 {
+                let next_kind = &single_parsed[0].kind;
+                let keep_editable_inline = !matches!(
+                    next_kind,
+                    MarkdownBlockKind::Table(_)
+                        | MarkdownBlockKind::Chart { .. }
+                        | MarkdownBlockKind::MediaEmbed(_)
+                );
+                if keep_editable_inline && self.blocks[block_idx].kind != *next_kind {
+                    self.blocks[block_idx].kind = next_kind.clone();
+                }
+            }
+
             if may_affect_outline {
                 self.outline_headings = extract_outline_headings(&self.source);
             }
+            self.sync_active_block_placeholder(window, cx);
             self.block_list_state
                 .remeasure_items(block_idx..block_idx + 1);
             self.emit_content_changed(cx);
@@ -2597,8 +3459,15 @@ impl EditorView {
         menu
     }
 
-    /// Resolve currently selected text across active `Editor`/`Textarea` AND rendered `TextView`s.
+    /// Resolve currently selected text across active `Editor`/`Textarea`, `doc_selection_range`,
+    /// AND rendered `TextView`s.
     fn selected_text_for_action(&self, window: &mut Window, cx: &mut App) -> Option<String> {
+        if let Some(ref range) = self.doc_selection_range
+            && range.start < range.end
+            && range.end <= self.source.len()
+        {
+            return Some(self.source[range.clone()].to_string());
+        }
         let sel = self.current_selection(cx);
         if sel.start < sel.end && sel.end <= self.source.len() {
             return Some(self.source[sel].to_string());
@@ -2618,35 +3487,81 @@ impl EditorView {
         &mut self,
         table: &crate::editor::table::TableModel,
         read_only: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InteractiveTableWidget> {
         let key = table.from;
+        let is_selected = self
+            .doc_selection_range
+            .as_ref()
+            .is_some_and(|r| r.start < table.to && r.end > table.from);
         if let Some(existing) = self.table_widgets.get(&key) {
             if !existing.read(cx).matches_table(table, read_only) {
                 existing.update(cx, |w, cx| w.sync_table(table.clone(), read_only, cx));
             }
+            existing.update(cx, |w, cx| w.set_selected(is_selected, cx));
             return existing.clone();
         }
         let widget = cx.new(|_| InteractiveTableWidget::new(table.clone(), read_only));
-        let sub = cx.subscribe(&widget, |this, _, event: &TableWidgetEvent, cx| {
-            let TableWidgetEvent::TableChanged {
-                from,
-                to,
-                replacement,
-            } = event;
-            if this.read_only || *from > *to || *to > this.source.len() {
-                return;
-            }
-            this.push_undo_snapshot();
-            let mut next = String::with_capacity(this.source.len() + replacement.len());
-            next.push_str(&this.source[..*from]);
-            next.push_str(replacement);
-            next.push_str(&this.source[*to..]);
-            this.source = next;
-            this.rebuild_derived_state();
-            this.emit_content_changed(cx);
-            cx.notify();
-        });
+        widget.update(cx, |w, cx| w.set_selected(is_selected, cx));
+        let sub = cx.subscribe_in(
+            &widget,
+            window,
+            |this, _, event: &TableWidgetEvent, window, cx| match event {
+                TableWidgetEvent::TableChanged {
+                    from,
+                    to,
+                    replacement,
+                } => {
+                    if this.read_only || *from > *to || *to > this.source.len() {
+                        return;
+                    }
+                    this.push_undo_snapshot();
+                    let mut next = String::with_capacity(this.source.len() + replacement.len());
+                    next.push_str(&this.source[..*from]);
+                    next.push_str(replacement);
+                    next.push_str(&this.source[*to..]);
+                    this.source = next;
+                    this.rebuild_derived_state();
+                    this.emit_content_changed(cx);
+                    cx.notify();
+                }
+                TableWidgetEvent::DeleteRequested { from, to } => {
+                    if this.read_only || *from > *to || *to > this.source.len() {
+                        return;
+                    }
+                    this.push_undo_snapshot();
+                    let res = delete_document_range(&this.source, *from..*to);
+                    this.clear_doc_selection(window, cx);
+                    this.replace_document(res.new_text, res.new_selection, window, cx);
+                }
+                TableWidgetEvent::ExitUp { from } => {
+                    if let Some(prev_idx) = this
+                        .blocks
+                        .iter()
+                        .rposition(|b| b.range.end <= *from && b.range.start < *from)
+                    {
+                        let len = this.blocks[prev_idx].range.len();
+                        this.activate_block(prev_idx, Some(len), window, cx);
+                    }
+                }
+                TableWidgetEvent::ExitDown { to } => {
+                    if let Some(next_idx) = this.blocks.iter().position(|b| b.range.start >= *to) {
+                        this.activate_block(next_idx, Some(0), window, cx);
+                    } else if !this.read_only {
+                        // Table is the last block: insert a clean line below so the user can keep typing
+                        let mut next = this.source.clone();
+                        if !next.ends_with('\n') {
+                            next.push('\n');
+                        }
+                        let caret = next.len();
+                        this.source = next;
+                        this.emit_content_changed(cx);
+                        this.resegment_and_focus_caret(caret..caret, window, cx);
+                    }
+                }
+            },
+        );
         self.widget_subscriptions.push(sub);
         self.table_widgets.insert(key, widget.clone());
         widget
@@ -2843,21 +3758,29 @@ impl EditorView {
         }
 
         let sel = if self.mode == EditorMode::EditRender && self.active_block_index.is_none() {
-            let end = self.source.len();
-            end..end
+            if let Some(ref doc_sel) = self.doc_selection_range {
+                doc_sel.clone()
+            } else {
+                let end = self.source.len();
+                end..end
+            }
         } else {
             self.current_selection(cx)
         };
         let start = clamp_char_boundary(&self.source, sel.start);
         let end = clamp_char_boundary(&self.source, sel.end);
 
-        let needs_leading_nl =
-            start > 0 && !self.source[..start].ends_with('\n') && self.active_block_index.is_none();
-        let insert_str = if needs_leading_nl {
-            format!("\n{embed_block}")
-        } else {
-            embed_block
-        };
+        let needs_leading_nl = start > 0 && !self.source[..start].ends_with('\n');
+        let needs_trailing_nl =
+            self.mode == EditorMode::EditRender && !self.source[end..].starts_with('\n');
+        let mut insert_str = String::new();
+        if needs_leading_nl {
+            insert_str.push('\n');
+        }
+        insert_str.push_str(&embed_block);
+        if needs_trailing_nl {
+            insert_str.push('\n');
+        }
 
         self.push_undo_snapshot();
         let mut next = String::with_capacity(self.source.len() + insert_str.len());
@@ -2866,12 +3789,16 @@ impl EditorView {
         next.push_str(&self.source[end..]);
         let new_caret = start + insert_str.len();
 
-        // In Write mode, deactivate active block after pasting so the image/video renders immediately!
+        // In Write mode, re-segment immediately so the pasted image/media renders above while
+        // the caret stays ready on the line right below it!
         if self.mode == EditorMode::EditRender {
-            self.active_block_index = None;
-            self.active_block_deco_fingerprint = None;
+            self.source = next;
+            self.sync_source_editor_from_doc(window, cx);
+            self.emit_content_changed(cx);
+            self.resegment_and_focus_caret(new_caret..new_caret, window, cx);
+        } else {
+            self.replace_document(next, new_caret..new_caret, window, cx);
         }
-        self.replace_document(next, new_caret..new_caret, window, cx);
         cx.emit(EditorViewEvent::MediaFilesPasted { paths: saved_paths });
         true
     }
@@ -3213,7 +4140,13 @@ impl EditorView {
 
             // Cancel `Size::XSmall`'s 4px horizontal input padding so text aligns at exact 0.0px
             // with the rendered `TextView::markdown` (zero indentation jump, zero inner scrollbar).
+            let active_bounds_map = self.rendered_block_bounds.clone();
             let active_wrapper = div()
+                .on_children_prepainted(move |children_bounds, _, _| {
+                    if let Some(b) = children_bounds.first() {
+                        active_bounds_map.borrow_mut().insert(block_idx, *b);
+                    }
+                })
                 .id(("live-block-active", block_idx))
                 .w_full()
                 .when(list_indent_px > 0.0, |el| el.pl(px(list_indent_px)))
@@ -3226,6 +4159,175 @@ impl EditorView {
                 .when(is_quote, |el| {
                     el.border_l_2().border_color(border_color).pl_3()
                 })
+                .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
+                    if !this.slash_items.is_empty() {
+                        this.slash_selected_index = this
+                            .slash_selected_index
+                            .checked_sub(1)
+                            .unwrap_or(this.slash_items.len() - 1);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let (on_first, _) = this.active_block_cursor_visual_edge(cx);
+                    if !on_first || active_idx == 0 {
+                        return;
+                    }
+                    let char_col = {
+                        let st = this.active_block_editor.read(cx);
+                        let val = st.value();
+                        let cur = st.selected_range().start.min(val.len());
+                        let ls = val[..cur].rfind('\n').map(|n| n + 1).unwrap_or(0);
+                        val[ls..cur].chars().count()
+                    };
+                    if this.navigate_to_adjacent_block(active_idx, -1, Some(char_col), window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
+                    if !this.slash_items.is_empty() {
+                        this.slash_selected_index =
+                            (this.slash_selected_index + 1) % this.slash_items.len();
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let (_, on_last) = this.active_block_cursor_visual_edge(cx);
+                    if !on_last || active_idx + 1 >= this.blocks.len() {
+                        return;
+                    }
+                    let char_col = {
+                        let st = this.active_block_editor.read(cx);
+                        let val = st.value();
+                        let cur = st.selected_range().start.min(val.len());
+                        let ls = val[..cur].rfind('\n').map(|n| n + 1).unwrap_or(0);
+                        val[ls..cur].chars().count()
+                    };
+                    if this.navigate_to_adjacent_block(active_idx, 1, Some(char_col), window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveLeft, window, cx| {
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let sel = this.active_block_editor.read(cx).selected_range();
+                    if sel.start == 0
+                        && sel.end == 0
+                        && active_idx > 0
+                        && this.navigate_to_adjacent_block(active_idx, -1, None, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveRight, window, cx| {
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let (sel, len) = {
+                        let st = this.active_block_editor.read(cx);
+                        (st.selected_range(), st.value().len())
+                    };
+                    if sel.start == len
+                        && sel.end == len
+                        && active_idx + 1 < this.blocks.len()
+                        && this.navigate_to_adjacent_block(active_idx, 1, None, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &InputBackspace, window, cx| {
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let sel = this.active_block_editor.read(cx).selected_range();
+                    if sel.start == 0 && sel.end == 0 {
+                        if let Some(res) = merge_adjacent_blocks_on_backspace(
+                            &this.source,
+                            &this.blocks,
+                            active_idx,
+                        ) {
+                            this.push_undo_snapshot();
+                            this.source = res.new_text;
+                            this.sync_source_editor_from_doc(window, cx);
+                            this.emit_content_changed(cx);
+                            this.resegment_and_focus_caret(res.new_selection, window, cx);
+                            cx.stop_propagation();
+                        }
+                    } else if sel.start == sel.end {
+                        let abs_sel = this.current_selection(cx);
+                        if !in_fenced_code_body(&this.source, &abs_sel)
+                            && let Some(res) = markdown_asymmetric_backspace(&this.source, abs_sel)
+                        {
+                            this.push_undo_snapshot();
+                            this.source = res.new_text;
+                            this.sync_source_editor_from_doc(window, cx);
+                            this.emit_content_changed(cx);
+                            this.resegment_and_focus_caret(res.new_selection, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &InputDelete, window, cx| {
+                    let Some(active_idx) = this.active_block_index else {
+                        return;
+                    };
+                    let (sel, len) = {
+                        let st = this.active_block_editor.read(cx);
+                        (st.selected_range(), st.value().len())
+                    };
+                    if sel.start == len
+                        && sel.end == len
+                        && let Some(res) =
+                            merge_adjacent_blocks_on_delete(&this.source, &this.blocks, active_idx)
+                    {
+                        this.push_undo_snapshot();
+                        this.source = res.new_text;
+                        this.sync_source_editor_from_doc(window, cx);
+                        this.emit_content_changed(cx);
+                        this.resegment_and_focus_caret(res.new_selection, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, action: &InputEnter, window, cx| {
+                    if !this.slash_items.is_empty() {
+                        let idx = this.slash_selected_index;
+                        this.accept_slash_item(idx, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if action.secondary || action.shift || this.read_only {
+                        return;
+                    }
+                    let abs_sel = this.current_selection(cx);
+                    if let Some(res) =
+                        handle_smart_enter(&this.source, abs_sel, true, this.read_only)
+                    {
+                        this.push_undo_snapshot();
+                        this.source = res.new_text;
+                        this.sync_source_editor_from_doc(window, cx);
+                        this.emit_content_changed(cx);
+                        this.resegment_and_focus_caret(res.new_selection, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(move |this, _: &InputSelectAll, window, cx| {
+                    if this.source.is_empty() {
+                        return;
+                    }
+                    this.commit_and_deactivate_active_block(window, cx);
+                    let full = 0..this.source.len();
+                    this.set_doc_selection(Some(full), cx);
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(active_editor)
                 .into_any_element();
@@ -3235,7 +4337,16 @@ impl EditorView {
 
         let read_only = !is_write_mode;
         let is_outline_highlighted = self.highlighted_outline_block == Some(block_idx);
+        let is_doc_selected = is_write_mode
+            && self
+                .doc_selection_range
+                .as_ref()
+                .is_some_and(|r| r.start < block_range.end && r.end > block_range.start);
+        let has_native_text_sel = TextSelection::has_selection(window, cx);
+        let show_block_sel_bg = is_doc_selected && !has_native_text_sel;
         let outline_highlight_bg = cx.theme().selection;
+        let doc_sel_bg = cx.theme().selection.opacity(0.32);
+        let doc_sel_border = cx.theme().accent;
         let id_prefix = if is_write_mode {
             "live-md-block"
         } else {
@@ -3254,15 +4365,41 @@ impl EditorView {
 
         match self.blocks[i].kind.clone() {
             MarkdownBlockKind::Table(table) => {
-                let widget = self.ensure_table_widget(&table, read_only, cx);
-                wrap_item(widget.into_any_element(), top_margin, is_first)
+                let widget = self.ensure_table_widget(&table, read_only, window, cx);
+                let bounds_map = self.rendered_block_bounds.clone();
+                let wrapped = div()
+                    .on_children_prepainted(move |children_bounds, _, _| {
+                        if let Some(b) = children_bounds.first() {
+                            bounds_map.borrow_mut().insert(block_idx, *b);
+                        }
+                    })
+                    .w_full()
+                    .child(widget)
+                    .into_any_element();
+                wrap_item(wrapped, top_margin, is_first)
             }
             MarkdownBlockKind::Chart {
                 yaml_range, yaml, ..
             } => {
                 let widget =
                     self.ensure_chart_widget(block_range, yaml_range, &yaml, read_only, cx);
-                wrap_item(widget.into_any_element(), top_margin, is_first)
+                let bounds_map = self.rendered_block_bounds.clone();
+                let wrapped = div()
+                    .on_children_prepainted(move |children_bounds, _, _| {
+                        if let Some(b) = children_bounds.first() {
+                            bounds_map.borrow_mut().insert(block_idx, *b);
+                        }
+                    })
+                    .w_full()
+                    .when(is_doc_selected, |d| {
+                        d.rounded_md()
+                            .border_2()
+                            .border_color(doc_sel_border)
+                            .bg(doc_sel_bg)
+                    })
+                    .child(widget)
+                    .into_any_element();
+                wrap_item(wrapped, top_margin, is_first)
             }
             MarkdownBlockKind::MediaEmbed(spec) => {
                 let widget = self.ensure_media_widget(
@@ -3274,7 +4411,23 @@ impl EditorView {
                     window,
                     cx,
                 );
-                wrap_item(widget.into_any_element(), top_margin, is_first)
+                let bounds_map = self.rendered_block_bounds.clone();
+                let wrapped = div()
+                    .on_children_prepainted(move |children_bounds, _, _| {
+                        if let Some(b) = children_bounds.first() {
+                            bounds_map.borrow_mut().insert(block_idx, *b);
+                        }
+                    })
+                    .w_full()
+                    .when(is_doc_selected, |d| {
+                        d.rounded_md()
+                            .border_2()
+                            .border_color(doc_sel_border)
+                            .bg(doc_sel_bg)
+                    })
+                    .child(widget)
+                    .into_any_element();
+                wrap_item(wrapped, top_margin, is_first)
             }
             MarkdownBlockKind::ListItem { indent_spaces } => {
                 let raw_slice = self.source[block_range.clone()].to_string();
@@ -3304,6 +4457,9 @@ impl EditorView {
                                 .px(px(6.0))
                                 .mx(px(-6.0))
                                 .bg(outline_highlight_bg)
+                        })
+                        .when(!is_outline_highlighted && show_block_sel_bg, |d| {
+                            d.rounded(px(4.0)).px(px(4.0)).mx(px(-4.0)).bg(doc_sel_bg)
                         })
                         .cursor_text()
                         .child(tv)
@@ -3380,6 +4536,9 @@ impl EditorView {
                                 .mx(px(-6.0))
                                 .bg(outline_highlight_bg)
                         })
+                        .when(!is_outline_highlighted && show_block_sel_bg, |d| {
+                            d.rounded(px(4.0)).px(px(4.0)).mx(px(-4.0)).bg(doc_sel_bg)
+                        })
                         .cursor_text()
                         .child(tv)
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -3443,19 +4602,147 @@ impl EditorView {
             .on_scroll(cx.listener(|this, _, _, _| {
                 this.scroll_anim_task = None;
             }))
+            .when(is_write_mode && !self.read_only, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        let any_table_editing =
+                            this.table_widgets.values().any(|w| w.read(cx).is_editing());
+                        if !any_table_editing {
+                            this.set_doc_selection(None, cx);
+                            this.drag_selecting = true;
+                            this.drag_anchor_pos = Some(event.position);
+                            this.drag_head_pos = Some(event.position);
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    if !this.drag_selecting {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.drag_selecting = false;
+                        return;
+                    }
+                    this.drag_head_pos = Some(event.position);
+                    let Some(anchor) = this.drag_anchor_pos else {
+                        return;
+                    };
+                    let dx: f32 = (event.position.x - anchor.x).abs().into();
+                    let dy: f32 = (event.position.y - anchor.y).abs().into();
+                    if dx <= 5.0 && dy <= 5.0 {
+                        return;
+                    }
+                    let a_hit = this.resolve_screen_point_to_doc_offset(anchor, window, cx);
+                    let b_hit = this.resolve_screen_point_to_doc_offset(event.position, window, cx);
+                    if let (Some((a_blk, a_off)), Some((b_blk, b_off))) = (a_hit, b_hit) {
+                        // If dragging started inside an active block and stays inside it,
+                        // let the `Textarea` handle intra-block text selection natively!
+                        if let Some(active_idx) = this.active_block_index {
+                            if a_blk == active_idx && b_blk == active_idx {
+                                return;
+                            }
+                            // Drag crossed out of active block into another block: promote to
+                            // full multi-block document selection!
+                            this.commit_and_deactivate_active_block(window, cx);
+                        }
+                        let lo = a_off.min(b_off);
+                        let hi = a_off.max(b_off);
+                        let vis = TextSelection::selected_text(window, cx);
+                        let resolved = resolve_rendered_selection_range(
+                            &this.source,
+                            &this.blocks,
+                            Some(lo..hi),
+                            &vis,
+                        );
+                        if resolved != this.doc_selection_range {
+                            this.set_doc_selection(resolved, cx);
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                        let was_dragging = this.drag_selecting;
+                        this.drag_selecting = false;
+                        let anchor = this.drag_anchor_pos.take();
+                        this.drag_head_pos = None;
+                        if !was_dragging {
+                            return;
+                        }
+
+                        let has_native_sel = TextSelection::has_selection(window, cx);
+                        let dragged = anchor.is_some_and(|a| {
+                            let dx: f32 = (event.position.x - a.x).abs().into();
+                            let dy: f32 = (event.position.y - a.y).abs().into();
+                            dx > 5.0 || dy > 5.0
+                        });
+                        if !dragged && !has_native_sel {
+                            return;
+                        }
+
+                        let drag_span = if let Some(a) = anchor {
+                            let a_hit = this.resolve_screen_point_to_doc_offset(a, window, cx);
+                            let b_hit =
+                                this.resolve_screen_point_to_doc_offset(event.position, window, cx);
+                            match (a_hit, b_hit) {
+                                (Some((a_blk, a_off)), Some((b_blk, b_off))) => {
+                                    if let Some(active_idx) = this.active_block_index
+                                        && a_blk == active_idx
+                                        && b_blk == active_idx
+                                    {
+                                        return;
+                                    }
+                                    Some(a_off.min(b_off)..a_off.max(b_off))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        let vis = TextSelection::selected_text(window, cx);
+                        if let Some(range) = resolve_rendered_selection_range(
+                            &this.source,
+                            &this.blocks,
+                            drag_span,
+                            &vis,
+                        ) {
+                            this.set_doc_selection(Some(range), cx);
+                            if this.active_block_index.is_none() {
+                                this.focus_handle.focus(window, cx);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     let rendered_sel = TextSelection::selected_text(window, cx);
-                    let has_sel = !rendered_sel.is_empty();
-                    this.last_rendered_selection = has_sel.then_some(rendered_sel);
-                    // Focus EditorView so dispatched menu actions (`ContentSearch`, `InputCopy`)
+                    if is_write_mode
+                        && !this.read_only
+                        && this.doc_selection_range.is_none()
+                        && !rendered_sel.is_empty()
+                    {
+                        let resolved = resolve_rendered_selection_range(
+                            &this.source,
+                            &this.blocks,
+                            None,
+                            &rendered_sel,
+                        );
+                        this.set_doc_selection(resolved, cx);
+                    }
+                    let has_sel = !rendered_sel.is_empty() || this.doc_selection_range.is_some();
+                    this.last_rendered_selection =
+                        (!rendered_sel.is_empty()).then_some(rendered_sel);
+                    // Focus EditorView so dispatched menu actions (`ContentSearch`, `InputCopy`, `InputCut`)
                     // reach EditorView's action handlers without clearing `TextSelection`.
                     this.focus_handle.focus(window, cx);
-                    // On rendered `TextView` blocks (Read mode or inactive Write blocks), `Copy`
-                    // and `Search` work directly while `Cut`/`Paste` remain disabled until an
-                    // editable text input holds the selection.
-                    let menu = this.build_context_menu_with_state(has_sel, false, false);
+                    let editable = is_write_mode && !this.read_only;
+                    let menu = this.build_context_menu_with_state(has_sel, editable, editable);
                     menu.show(event.position, window, cx);
                     cx.stop_propagation();
                 }),
@@ -3485,58 +4772,70 @@ impl EditorView {
         let weak_paste = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
         let editor_bg = cx.theme().background;
+        let note_width_px = self.theme_tokens.note_width.max(480.0);
+        let centered_max_width = if self.theme_tokens.note_layout_wide {
+            None
+        } else {
+            Some(px(note_width_px))
+        };
 
-        div()
+        let editor_el = Editor::new(&self.source_editor)
             .size_full()
             .bg(editor_bg)
-            .child(
-                Editor::new(&self.source_editor)
-                    .size_full()
-                    .bg(editor_bg)
-                    .appearance(false)
-                    .bordered(false)
-                    .readonly(read_only)
-                    .context_menu(move |_menu, _window, cx| {
-                        weak_menu
-                            .read_with(cx, |this, cx| this.build_context_menu(cx))
-                            .unwrap_or_default()
-                    })
-                    .on_paste(move |item, window, cx| {
-                        let handled_media = weak_paste
-                            .update(cx, |this, cx| this.try_paste_media(Some(item), window, cx))
-                            .unwrap_or(false);
-                        if handled_media {
-                            return true;
+            .appearance(false)
+            .bordered(false)
+            .readonly(read_only)
+            .context_menu(move |_menu, _window, cx| {
+                weak_menu
+                    .read_with(cx, |this, cx| this.build_context_menu(cx))
+                    .unwrap_or_default()
+            })
+            .on_paste(move |item, window, cx| {
+                let handled_media = weak_paste
+                    .update(cx, |this, cx| this.try_paste_media(Some(item), window, cx))
+                    .unwrap_or(false);
+                if handled_media {
+                    return true;
+                }
+                let Some(clip_text) = item.text() else {
+                    return false;
+                };
+                weak_paste
+                    .update(cx, |this, cx| {
+                        let sel = this.current_selection(cx);
+                        if let Some(res) = smart_url_paste(
+                            &this.source,
+                            sel,
+                            &clip_text,
+                            is_markdown,
+                            this.read_only,
+                        ) {
+                            this.push_undo_snapshot();
+                            this.replace_document(res.new_text, res.new_selection, window, cx);
+                            true
+                        } else {
+                            false
                         }
-                        let Some(clip_text) = item.text() else {
-                            return false;
-                        };
-                        weak_paste
-                            .update(cx, |this, cx| {
-                                let sel = this.current_selection(cx);
-                                if let Some(res) = smart_url_paste(
-                                    &this.source,
-                                    sel,
-                                    &clip_text,
-                                    is_markdown,
-                                    this.read_only,
-                                ) {
-                                    this.push_undo_snapshot();
-                                    this.replace_document(
-                                        res.new_text,
-                                        res.new_selection,
-                                        window,
-                                        cx,
-                                    );
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false)
-                    }),
-            )
-            .into_any_element()
+                    })
+                    .unwrap_or(false)
+            });
+
+        if let Some(max_w) = centered_max_width {
+            div()
+                .size_full()
+                .bg(editor_bg)
+                .px(px(40.0))
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(max_w).h_full().child(editor_el))
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .bg(editor_bg)
+                .child(editor_el)
+                .into_any_element()
+        }
     }
 
     fn render_mode_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3812,6 +5111,69 @@ impl EditorView {
         let mods = &event.keystroke.modifiers;
         let primary = mods.control || mods.platform;
         let is_md = self.file_kind == DocumentFileKind::Markdown;
+
+        // Write-mode rendered/multi-block/table selection keyboard handling (`Issue 3` & `Issue 4`):
+        // Supports Backspace/Delete, Ctrl+X (Cut), Ctrl+C (Copy), Ctrl+A (Select All), Escape,
+        // and typing directly to replace selected rendered blocks or tables.
+        if is_md && self.mode == EditorMode::EditRender && self.active_block_index.is_none() {
+            if key == "escape"
+                && (self.doc_selection_range.is_some() || TextSelection::has_selection(window, cx))
+            {
+                self.clear_doc_selection(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if primary && !mods.alt && !mods.shift && key == "a" && !self.source.is_empty() {
+                self.set_doc_selection(Some(0..self.source.len()), cx);
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if primary
+                && !mods.alt
+                && !mods.shift
+                && key == "x"
+                && let Some(text) = self.selected_text_for_action(window, cx)
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if self.delete_active_doc_selection(None, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if primary
+                && !mods.alt
+                && !mods.shift
+                && key == "c"
+                && let Some(text) = self.selected_text_for_action(window, cx)
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+                return;
+            }
+            if (key == "backspace" || key == "delete")
+                && !primary
+                && !mods.alt
+                && self.delete_active_doc_selection(None, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if !primary
+                && !mods.alt
+                && let Some(ch_str) = event.keystroke.key_char.as_deref()
+                && !ch_str.is_empty()
+                && (self.doc_selection_range.is_some() || TextSelection::has_selection(window, cx))
+                && self.delete_active_doc_selection(Some(ch_str), window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         // Ctrl+V when Write mode has no active block: paste clipboard image/media directly into note
         if primary
@@ -4121,6 +5483,46 @@ impl EditorView {
                 }
             }),
         )
+        .on_action(cx.listener(|this, _: &InputCut, window, cx| {
+            if this.read_only || this.mode == EditorMode::View {
+                return;
+            }
+            if this.mode == EditorMode::EditRender
+                && this.active_block_index.is_none()
+                && let Some(text) = this.selected_text_for_action(window, cx)
+                && !text.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.delete_active_doc_selection(None, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &InputPaste, window, cx| {
+            if this.read_only || this.mode == EditorMode::View {
+                return;
+            }
+            if this.mode == EditorMode::EditRender && this.active_block_index.is_none() {
+                let clip = cx.read_from_clipboard();
+                if this.try_paste_media(clip.as_ref(), window, cx) {
+                    return;
+                }
+                if let Some(text) = clip.as_ref().and_then(ClipboardItem::text)
+                    && !text.is_empty()
+                {
+                    let _ = this.delete_active_doc_selection(Some(&text), window, cx);
+                }
+            }
+        }))
+        .on_action(cx.listener(|this, _: &InputSelectAll, window, cx| {
+            if this.file_kind == DocumentFileKind::Markdown
+                && this.mode == EditorMode::EditRender
+                && !this.source.is_empty()
+            {
+                this.commit_and_deactivate_active_block(window, cx);
+                this.set_doc_selection(Some(0..this.source.len()), cx);
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+        }))
         .on_action(cx.listener(|this, _: &InputCopy, window, cx| {
             let text =
                 if is_html_preview_mode(Some(this.file_kind), this.file_path.as_deref(), this.mode)
@@ -4745,5 +6147,154 @@ mod tests {
             &setext[heading_title_range_in_block(setext)],
             "Summary Section"
         );
+    }
+
+    #[test]
+    fn issue_1_cross_block_column_mapping_and_backspace_delete_merging() {
+        // Preserves column when arrowing between H1 and multi-line paragraph
+        assert_eq!(
+            target_offset_in_block_for_column("Hello\nWorld", true, 3),
+            3
+        );
+        assert_eq!(
+            target_offset_in_block_for_column("Hello\nWorld", false, 3),
+            9
+        );
+        assert_eq!(
+            target_offset_in_block_for_column("Tiếng Việt", true, 5),
+            "Tiếng".len()
+        );
+
+        // Backspace at byte 0 of empty line after Heading removes the empty line cleanly
+        let doc_empty = "# Issue 1\n";
+        let (blocks, idx) = build_blocks_with_caret_slot(doc_empty, doc_empty.len());
+        assert_eq!(idx, 1);
+        assert!(blocks[1].range.is_empty());
+        let merged = merge_adjacent_blocks_on_backspace(doc_empty, &blocks, idx).unwrap();
+        assert_eq!(merged.new_text, "# Issue 1");
+        assert_eq!(merged.new_selection, 9..9);
+
+        // Backspace at byte 0 of paragraph after blank line collapses `\n\n` -> `\n` first, then joins
+        let doc_gap = "# Heading\n\nBody";
+        let blocks_gap = parse_markdown_blocks(doc_gap);
+        let step1 = merge_adjacent_blocks_on_backspace(doc_gap, &blocks_gap, 1).unwrap();
+        assert_eq!(step1.new_text, "# Heading\nBody");
+        let blocks_tight = parse_markdown_blocks(&step1.new_text);
+        let step2 = merge_adjacent_blocks_on_backspace(&step1.new_text, &blocks_tight, 1).unwrap();
+        assert_eq!(step2.new_text, "# HeadingBody");
+        assert_eq!(step2.new_selection, 9..9);
+
+        // Delete at end of empty leading line removes it and lands on the next block
+        let doc_lead = "\nSecond line";
+        let (lead_blocks, lead_idx) = build_blocks_with_caret_slot(doc_lead, 0);
+        assert_eq!(lead_idx, 0);
+        let del = merge_adjacent_blocks_on_delete(doc_lead, &lead_blocks, 0).unwrap();
+        assert_eq!(del.new_text, "Second line");
+        assert_eq!(del.new_selection, 0..0);
+    }
+
+    #[test]
+    fn issue_3_and_4_rendered_selection_resolves_single_block_multi_block_and_tables_and_deletes_cleanly()
+     {
+        let doc = "# Heading\n\nIntro **bold** text.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nOutro line.";
+        let blocks = parse_markdown_blocks(doc);
+        let table_blk = blocks
+            .iter()
+            .find(|b| matches!(b.kind, MarkdownBlockKind::Table(_)))
+            .expect("table block must exist");
+
+        // 1. Selecting an entire formatted word (`bold`) inside `**bold**` consumes its matching
+        //    markers cleanly instead of leaving orphan `****` or unbalanced `**`.
+        let full_bold =
+            resolve_rendered_selection_range(doc, &blocks, None, "bold").expect("matches bold");
+        assert_eq!(&doc[full_bold.clone()], "**bold**");
+        let after_bold = delete_document_range(doc, full_bold);
+        assert!(after_bold.new_text.contains("Intro  text."));
+
+        // Selecting a partial slice (`ol`) inside `**bold**` deletes ONLY those exact bytes.
+        let part_bold =
+            resolve_rendered_selection_range(doc, &blocks, None, "ol").expect("matches ol");
+        assert_eq!(&doc[part_bold.clone()], "ol");
+        let after_part = delete_document_range(doc, part_bold);
+        assert!(after_part.new_text.contains("Intro **bd** text."));
+
+        // 2. Selecting full visible heading title includes the leading `# ` marker so no orphan `# ` remains
+        let full_h1 = resolve_rendered_selection_range(doc, &blocks, None, "Heading")
+            .expect("matches full heading");
+        assert_eq!(&doc[full_h1.clone()], "# Heading");
+        let after_h1 = delete_document_range(doc, full_h1);
+        assert!(after_h1.new_text.starts_with("Intro **bold** text."));
+
+        // 3. Dragging across a table encloses the entire table range and deletes it cleanly
+        let mid_table = (table_blk.range.start + table_blk.range.end) / 2;
+        let table_sel = resolve_rendered_selection_range(
+            doc,
+            &blocks,
+            Some(mid_table.saturating_sub(2)..(mid_table + 2)),
+            "",
+        )
+        .expect("encloses table");
+        assert_eq!(table_sel, table_blk.range);
+        let after_table = delete_document_range(doc, table_sel);
+        assert!(!after_table.new_text.contains("| A | B |"));
+        assert!(
+            after_table
+                .new_text
+                .contains("Intro **bold** text.\n\nOutro line."),
+            "unexpected table deletion result: {:?}",
+            after_table.new_text
+        );
+    }
+
+    #[test]
+    fn issue_5_splits_heading_and_media_embed_blocks_immediately_on_newline() {
+        // Pressing Enter after `# Issue 5` must split so the next line is a normal Paragraph (not H1!)
+        let h1_kind = MarkdownBlockKind::Heading {
+            level: 1,
+            text: "Issue 5".into(),
+        };
+        assert!(!should_resplit_active_block(&h1_kind, "# Issue 5"));
+        assert!(should_resplit_active_block(&h1_kind, "# Issue 5\n"));
+        assert!(should_resplit_active_block(
+            &h1_kind,
+            "# Issue 5\nKhi type xuống dòng"
+        ));
+
+        let after_h1_enter = "# Issue 5\n";
+        let (blocks, active_idx) =
+            build_blocks_with_caret_slot(after_h1_enter, after_h1_enter.len());
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(
+            blocks[0].kind,
+            MarkdownBlockKind::Heading { level: 1, .. }
+        ));
+        assert_eq!(blocks[1].kind, MarkdownBlockKind::Paragraph);
+        assert_eq!(active_idx, 1);
+
+        // Pressing Enter after `![[Pasted image 20261229004720.png]]` splits it into a rendered MediaEmbed block
+        assert!(should_resplit_active_block(
+            &MarkdownBlockKind::Paragraph,
+            "![[Pasted image 20261229004720.png]]\n"
+        ));
+        let img_doc = "Khi type\n\n![[Pasted image 20261229004720.png]]\n";
+        let (img_blocks, img_active) = build_blocks_with_caret_slot(img_doc, img_doc.len());
+        assert_eq!(img_blocks.len(), 3);
+        assert!(matches!(
+            img_blocks[1].kind,
+            MarkdownBlockKind::MediaEmbed(ref spec) if spec.target == "Pasted image 20261229004720.png"
+        ));
+        assert_eq!(img_blocks[2].kind, MarkdownBlockKind::Paragraph);
+        assert_eq!(img_active, 2);
+
+        // Plain single newline inside a normal paragraph stays in the same paragraph block
+        assert!(!should_resplit_active_block(
+            &MarkdownBlockKind::Paragraph,
+            "Line 1\nLine 2"
+        ));
+        // Double newline (blank line) inside a paragraph splits cleanly into a new block
+        assert!(should_resplit_active_block(
+            &MarkdownBlockKind::Paragraph,
+            "Line 1\n\n"
+        ));
     }
 }
