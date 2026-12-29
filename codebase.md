@@ -1,12 +1,12 @@
 # Codebase Context
-Last Updated: 2026-12-28
-Last Reviewed Commit: ba67448
+Last Updated: 2026-12-29
+Last Reviewed Commit: 9baceb8
 
 # Project Overview
 Collectives is a local-first Markdown, code, and HTML knowledge-management desktop application for Windows and Linux. Collections organize local file entries, lazy external folder references (`FolderRef`), and virtual groups (`Group`). On branch `GPUI`, the entire desktop frontend is native GPU-accelerated Rust (`crates/collectives-gpui`) communicating in-process with the Tauri-decoupled Rust backend (`src-tauri` / `tauri_app_lib`) without WebView dependencies (`DEC-026`).
 
 # Tech Stack
-- App version: `0.4.0` (`Cargo.toml`, `package.json`).
+- App version: `0.0.2` (`Cargo.toml`, `package.json`).
 - Rust workspace (`Cargo.toml`, `rust-toolchain.toml` pinned to `1.99.0`, `[profile.dev.package.libz-ng-sys] opt-level = 1` per `DEC-009`):
   - `crates/collectives-gpui`: `gpui-kit` `0.10.0` (`gpui-pre` `0.3.12`, `gpui-component` `0.10.0`, `gpui-base` `0.10.0`, `gpui-kit-assets` `0.10.0`, `syntect`; DirectX 11 + DirectWrite on Windows, Wayland + X11 on Linux), `rfd` `0.15`, `open` `5`, `pulldown-cmark` `0.12`, `serde_yaml` `0.9`, `blake3` `1.5`, `regex` `1`, `html5ever` `0.27`, `markup5ever_rcdom` `0.3`, `image` `0.25`, `rodio` `0.23`, `hayro` `0.10.0`, `pdf_oxide` `0.3.82`, and `windows` `0.62` (Windows-only Media Foundation / clipboard / Win32 APIs).
   - `src-tauri` (`tauri_app_lib`): pure-Rust default build (`rusqlite` `0.32` bundled SQLite WAL, `notify` `6`, `blake3` `1.5`, `zip` `2.1`, `file-id` `0.2`, `serde` `1`, `tokio` `1`, `uuid` `1`). Legacy Tauri v2 (`tauri`, `tauri-plugin-*`, `tauri-build`, `src/ipc/`) is gated behind optional feature `tauri-runtime` (`default = []`).
