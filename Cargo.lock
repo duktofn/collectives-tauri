@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "collectives-gpui"
-version = "0.4.0"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -8718,7 +8718,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "0.4.0"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",

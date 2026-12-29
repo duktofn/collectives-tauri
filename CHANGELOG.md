@@ -7,6 +7,36 @@
 
 ### Major changes
 
+### Feature changes
+
+### Bug fixes
+
+## [0.0.2]
+
+**Version:** 0.0.2
+**Release date:** 2026-12-29
+
+### Major changes
+
+### Feature changes
+
+- Upgrade Markdown table editing in Write mode to Obsidian-style borderless multi-line wrapping cell editing with `<br>` line-break support (`Shift+Enter`), arrow-key navigation across rows and adjacent blocks, drag-selection highlighting, and a toolbar **Delete table** button.
+- Enable soft line wrapping and centered note-column width constraints in Source mode so long lines wrap cleanly and follow the centered editor width setting.
+
+### Bug fixes
+
+- Fix Write-mode keyboard navigation across blocks of different formats (such as headings and paragraphs) so Up/Down/Left/Right arrow keys move smoothly between lines, and pressing Backspace/Delete merges or removes empty lines cleanly without leaving behind a `"Type..."` placeholder.
+- Fix text selection and deletion in Write mode so highlighting and pressing Backspace, Delete, Cut, or typing works consistently across active blocks, inactive rendered blocks, multi-block selections, `Ctrl+A`, and Markdown tables.
+- Fix pressing Enter after a heading in Write mode so the new line starts cleanly as normal body text instead of staying styled as a heading.
+- Fix `![[...]]` media embeds in Write mode so moving off or pressing Enter after an embed line renders the image immediately instead of keeping it as raw underlined link text.
+
+## [0.0.1]
+
+**Version:** 0.0.1
+**Release date:** 2026-12-29
+
+### Major changes
+
 - Rewrite the entire Collectives desktop interface in native GPU-accelerated Rust using GPUI for Windows and Linux, eliminating WebView runtime dependencies while preserving all collections, notes, themes, custom templates, Quick Notes, and SQLite workspaces.
 
 ### Feature changes
