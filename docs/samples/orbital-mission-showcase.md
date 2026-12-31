@@ -69,7 +69,7 @@ Hệ thống tản nhiệt bức xạ hoạt động tự động khi nhiệt đ
 ### Checklist kiểm tra trước khi chuyển quỹ đạo (test `Enter` nối tiếp & `Ctrl+Enter` bật/tắt)
 - [x] Xác nhận áp suất khoang trung tâm ở mức 101.3 kPa
 - [x] Hoàn tất sao lưu nhật ký cảm biến vòng #412
-- [ ] Hiệu chỉnh góc nghiêng tấm pin mặt trời +4.5°
+- [x] Hiệu chỉnh góc nghiêng tấm pin mặt trời +4.5°
   - [ ] Kiểm tra mô-men trục xoay trái
   - [x] Xác minh cảm biến giới hạn hành trình
 - [ ] Gửi gói báo cáo tổng hợp về trạm mặt đất
@@ -167,18 +167,61 @@ echo "Helios-7 telemetry sync OK"
 
 ```chart
 type: bar
+data:
+  labels:
+  - GNC
+  - Tản nhiệt
+  - Liên lạc
+  - Khoa học
+  - Sinh hoạt
+  datasets:
+  - label: Chu kỳ ngày
+    data:
+    - 420.0
+    - 685.0
+    - 310.0
+    - 940.0
+    - 520.0
+    backgroundColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
+    - '#8b5cf6'
+    borderColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
+    - '#8b5cf6'
+  - label: Chu kỳ tối
+    data:
+    - 410.0
+    - 490.0
+    - 240.0
+    - 610.0
+    - 480.0
+    backgroundColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
+    - '#8b5cf6'
+    borderColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
+    - '#8b5cf6'
 options:
   plugins:
     title:
       display: true
       text: Công suất tiêu thụ theo phân hệ (W)
-data:
-  labels: [GNC, Tản nhiệt, Liên lạc, Khoa học, Sinh hoạt]
-  datasets:
-    - label: Chu kỳ ngày
-      data: [420, 685, 310, 940, 520]
-    - label: Chu kỳ tối
-      data: [410, 490, 240, 610, 480]
+    legend:
+      display: true
+collectives:
+  showPercentages: true
 ```
 
 ### 7.2 Biểu đồ Đường (`line`) — Độ cao Quỹ đạo qua 6 Tuần (km)
@@ -201,49 +244,103 @@ data:
 
 ```chart
 type: line
+data:
+  labels:
+  - 0m
+  - 15m
+  - 30m
+  - 45m
+  - 60m
+  - 75m
+  - 90m
+  datasets:
+  - label: Pin chính (%)
+    data:
+    - 96.0
+    - 99.0
+    - 98.0
+    - 86.0
+    - 74.0
+    - 83.0
+    - 95.0
+    borderColor: '#4f8ef7'
+    backgroundColor: '#4f8ef7'
+    fill: true
 options:
   plugins:
     title:
       display: true
       text: Mức pin lưu trữ theo vòng quỹ đạo (%)
-data:
-  labels: [0m, 15m, 30m, 45m, 60m, 75m, 90m]
-  datasets:
-    - label: Pin chính (%)
-      fill: true
-      data: [96, 99, 98, 86, 74, 83, 95]
+    legend:
+      display: true
+collectives:
+  showPercentages: true
 ```
 
 ### 7.4 Biểu đồ Tròn (`pie`) — Tỷ trọng Băng thông Truyền dữ liệu
 
 ```chart
 type: pie
+data:
+  labels:
+  - Ảnh quang học
+  - Dữ liệu cảm biến
+  - Video HD
+  - Nhật ký hệ thống
+  datasets:
+  - label: Băng thông
+    data:
+    - 42.0
+    - 28.0
+    - 20.0
+    - 10.0
+    backgroundColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
 options:
   plugins:
     title:
       display: true
       text: Tỷ trọng băng thông dữ liệu (%)
-data:
-  labels: [Ảnh quang học, Dữ liệu cảm biến, Video HD, Nhật ký hệ thống]
-  datasets:
-    - label: Băng thông
-      data: [42, 28, 20, 10]
+    legend:
+      display: true
+collectives:
+  showPercentages: true
 ```
 
 ### 7.5 Biểu đồ Vành khuyên (`doughnut`) — Phân bổ Thời gian Thí nghiệm
 
 ```chart
 type: doughnut
+data:
+  labels:
+  - Vật liệu vi trọng lực
+  - Sinh học thực vật
+  - Quan sát Trái đất
+  - Bảo trì
+  datasets:
+  - label: Giờ mỗi tuần
+    data:
+    - 18.0
+    - 12.0
+    - 14.0
+    - 8.0
+    backgroundColor:
+    - '#4f8ef7'
+    - '#f59e0b'
+    - '#10b981'
+    - '#ec4899'
 options:
   plugins:
     title:
       display: true
       text: Phân bổ thời gian thí nghiệm (giờ/tuần)
-data:
-  labels: [Vật liệu vi trọng lực, Sinh học thực vật, Quan sát Trái đất, Bảo trì]
-  datasets:
-    - label: Giờ mỗi tuần
-      data: [18, 12, 14, 8]
+    legend:
+      display: true
+collectives:
+  showPercentages: true
 ```
 
 ---
